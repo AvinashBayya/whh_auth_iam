@@ -1,0 +1,67 @@
+// Database test run: fresh test database -> migrations -> SQL isolation tests -> integration tests.
+// Needs only Node and a reachable PostgreSQL 16+ (no psql), so it runs the same on Windows, Linux
+// and CI. Defaults match docker-compose.yml.
+//
+//   IAM_DB_PORT         port of the docker-compose database (default 5433)
+//   OWNER_DATABASE_URL  owner role (not the app role), pointing at any existing database; overrides the port
+//   TEST_DB             name of the throwaway database; must contain "test"
+//   IAM_APP_PASSWORD    password to give the runtime role for this run
+import { readdir, readFile } from "node:fs/promises";
+import { spawnSync } from "node:child_process";
+import { fileURLToPath } from "node:url";
+import path from "node:path";
+import pg from "pg";
+import { migrate } from "./migrate.mjs";
+
+const root = path.join(path.dirname(fileURLToPath(import.meta.url)), "..");
+const port = process.env.IAM_DB_PORT ?? "5433";
+const ownerUrl = new URL(process.env.OWNER_DATABASE_URL ?? `postgres://iam_owner:iam_owner_dev@127.0.0.1:${port}/postgres`);
+const testDb = process.env.TEST_DB ?? "iam_test";
+const appPassword = process.env.IAM_APP_PASSWORD ?? "iam_app_dev";
+if (!/test/i.test(testDb) || !/^[a-z0-9_]+$/.test(testDb)) {
+  console.error(`Refusing to run: TEST_DB "${testDb}" must contain "test" and use only a-z, 0-9 and _`);
+  process.exit(1);
+}
+const urlFor = (user, password, db) => {
+  const u = new URL(ownerUrl); u.username = user; u.password = password; u.pathname = `/${db}`; return u.toString();
+};
+const ownerTestUrl = urlFor(ownerUrl.username, decodeURIComponent(ownerUrl.password), testDb);
+
+async function run(connectionString, fn) {
+  const db = new pg.Client({ connectionString });
+  await db.connect();
+  try { return await fn(db); } finally { await db.end(); }
+}
+
+console.log(`1/4 fresh database ${testDb}`);
+await run(ownerUrl.toString(), async (db) => {
+  await db.query(`DROP DATABASE IF EXISTS ${testDb} WITH (FORCE)`);
+  await db.query(`CREATE DATABASE ${testDb}`);
+});
+
+console.log("2/4 migrations");
+await migrate(ownerTestUrl, (m) => console.log(`  ${m}`));
+await run(ownerTestUrl, (db) => db.query(`ALTER ROLE iam_app PASSWORD '${appPassword.replace(/'/g, "''")}'`));
+
+console.log("3/4 SQL tests");
+const sqlDir = path.join(root, "db", "tests");
+for (const f of (await readdir(sqlDir)).filter((x) => x.endsWith(".sql")).sort()) {
+  const notices = [];
+  await run(ownerTestUrl, async (db) => {
+    db.on("notice", (n) => notices.push(n.message));
+    await db.query(await readFile(path.join(sqlDir, f), "utf8"));
+  });
+  if (!notices.some((n) => n.includes("PASSED"))) {
+    console.error(`  ${f}: did not report PASSED`); process.exit(1);
+  }
+  console.log(`  ${f}: ${notices.find((n) => n.includes("PASSED"))}`);
+}
+
+console.log("4/4 integration tests (as the runtime role iam_app)");
+const testDir = path.join(root, "apps", "api", "tests");
+const testFiles = (await readdir(testDir)).filter((f) => f.endsWith(".test.ts")).sort().map((f) => path.join(testDir, f));
+const r = spawnSync(process.execPath, ["--test", "--test-reporter=spec", ...testFiles], {
+  cwd: root, stdio: "inherit",
+  env: { ...process.env, DATABASE_URL: urlFor("iam_app", appPassword, testDb), NODE_ENV: "test" },
+});
+process.exit(r.status ?? 1);

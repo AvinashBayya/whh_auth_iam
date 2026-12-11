@@ -1,0 +1,55 @@
+name: ci
+on:
+  push:
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_PASSWORD: postgres_ci
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 2s --health-timeout 3s --health-retries 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - name: Unit tests, no-outside-calls check, type check
+        run: npm test
+      - name: Create the non-superuser owner role
+        env:
+          PGPASSWORD: postgres_ci
+        run: psql -h 127.0.0.1 -U postgres -v ON_ERROR_STOP=1 -f docker/initdb/01-owner.sql
+      - name: Migration, isolation tests, integration tests (non-superuser owner)
+        env:
+          OWNER_DATABASE_URL: postgres://iam_owner:iam_owner_dev@127.0.0.1:5432/postgres
+        run: npm run test:db
+      - name: Same suite with a superuser owner
+        env:
+          OWNER_DATABASE_URL: postgres://postgres:postgres_ci@127.0.0.1:5432/postgres
+          TEST_DB: iam_test_su
+        run: npm run test:db
+      - name: Migration by an owner that did not create the runtime role warns and still applies
+        env:
+          PGPASSWORD: postgres_ci
+        run: |
+          psql -h 127.0.0.1 -U postgres -v ON_ERROR_STOP=1 \
+            -c "CREATE ROLE iam_other LOGIN NOSUPERUSER PASSWORD 'iam_other_ci'" \
+            -c "CREATE DATABASE iam_test_other OWNER iam_other"
+          MIGRATION_DATABASE_URL=postgres://iam_other:iam_other_ci@127.0.0.1:5432/iam_test_other \
+            node scripts/migrate.mjs | tee migrate.log
+          grep -q "warning: Could not grant iam_app" migrate.log
+          grep -q "applied 001_init.sql" migrate.log
+      - name: Dependency audit
+        run: npm audit --audit-level=high

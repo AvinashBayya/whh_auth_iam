@@ -1,0 +1,25 @@
+{
+  "name": "whh-auth-iam",
+  "private": true,
+  "type": "module",
+  "engines": { "node": ">=22.18" },
+  "scripts": {
+    "test": "npm run test:unit && npm run check:egress && npm run typecheck",
+    "test:unit": "node packages/core/tests/primitives.test.mjs && node packages/core/tests/config.test.mjs",
+    "test:db": "node scripts/db-test.mjs",
+    "test:all": "npm test && npm run test:db",
+    "check:egress": "node scripts/check-no-egress.mjs",
+    "typecheck": "tsc --noEmit",
+    "db:up": "docker compose up -d --wait db",
+    "db:migrate": "node scripts/migrate.mjs",
+    "db:down": "docker compose down"
+  },
+  "dependencies": {
+    "pg": "^8.13.0"
+  },
+  "devDependencies": {
+    "@types/node": "^22.10.0",
+    "@types/pg": "^8.11.10",
+    "typescript": "^5.7.0"
+  }
+}

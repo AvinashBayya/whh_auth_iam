@@ -1,0 +1,48 @@
+// Request authentication. TESTED by apps/api/tests/db.integration.test.ts.
+// Pipeline: cookie token -> auth_session_lookup() (the only way to find a session before the tenant
+// is known) -> tenant from that row -> tenant must be active -> load the user INSIDE withTenant()
+// -> run the handler INSIDE the same tenant transaction.
+import { createHash } from "node:crypto";
+import type { PoolClient } from "pg";
+import { pool, withTenant } from "./tenant-db.ts";
+
+export type Role = "owner" | "admin" | "member" | "auditor";
+export type SessionScope = "full" | "enroll_only";
+export type AuthContext = {
+  tenantId: string; userId: string; sessionId: string; role: Role; scope: SessionScope;
+  mfaVerifiedAt: Date | null; authTime: Date;
+};
+
+/** Marks "not signed in" so it can never be confused with a handler's own return value. */
+export const UNAUTHENTICATED = Symbol("unauthenticated");
+
+export const hashToken = (rawToken: string): Buffer => createHash("sha256").update(rawToken).digest();
+
+export async function withAuth<T>(
+  rawToken: string | undefined,
+  handler: (ctx: AuthContext, db: PoolClient) => Promise<T>,
+): Promise<T | typeof UNAUTHENTICATED> {
+  if (!rawToken) return UNAUTHENTICATED;
+  const s = (await pool.query("SELECT * FROM auth_session_lookup($1)", [hashToken(rawToken)])).rows[0];
+  if (!s) return UNAUTHENTICATED;
+  const t = (await pool.query("SELECT status FROM tenants WHERE id = $1", [s.tenant_id])).rows[0];
+  if (!t || t.status !== "active") return UNAUTHENTICATED;
+  return withTenant(s.tenant_id, async (db) => {
+    const u = (await db.query("SELECT role, status FROM users WHERE id = $1 AND tenant_id = $2",
+      [s.user_id, s.tenant_id])).rows[0];
+    if (!u || u.status !== "active") return UNAUTHENTICATED;
+    return handler({ tenantId: s.tenant_id, userId: s.user_id, sessionId: s.id, role: u.role,
+      scope: s.scope, mfaVerifiedAt: s.mfa_verified_at, authTime: s.auth_time }, db);
+  });
+}
+
+// Authorization = static role -> permission map (deny by default) + explicit object-ownership checks.
+export const PERMISSIONS: Record<Role, ReadonlySet<string>> = {
+  owner:   new Set(["tenant:manage", "user:read", "user:invite", "user:update", "user:disable", "role:assign",
+                    "mfa:read:any", "mfa:reset:any", "audit:read", "oidc:manage", "policy:update"]),
+  admin:   new Set(["user:read", "user:invite", "user:update", "user:disable", "mfa:read:any", "mfa:reset:any",
+                    "audit:read", "oidc:manage", "policy:update"]),
+  member:  new Set([]), // own-account actions are checked by object ownership, not by role
+  auditor: new Set(["user:read", "audit:read"]),
+};
+export const can = (role: Role, perm: string): boolean => PERMISSIONS[role]?.has(perm) ?? false;

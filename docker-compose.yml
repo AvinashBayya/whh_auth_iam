@@ -1,0 +1,21 @@
+# Local development database only. The passwords here are for a throwaway local container and
+# must never be used anywhere else.
+services:
+  db:
+    image: postgres:16
+    environment:
+      POSTGRES_PASSWORD: postgres_dev
+    ports:
+      # Reachable from this machine only. Port 5433 by default so it does not clash with another
+      # PostgreSQL already on 5432; set IAM_DB_PORT to change it.
+      - "127.0.0.1:${IAM_DB_PORT:-5433}:5432"
+    volumes:
+      - ./docker/initdb:/docker-entrypoint-initdb.d:ro
+      - iam_pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+volumes:
+  iam_pgdata:

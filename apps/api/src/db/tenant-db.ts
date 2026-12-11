@@ -1,0 +1,102 @@
+// Database access rules for the whole service. TESTED by apps/api/tests/db.integration.test.ts.
+//
+// 1. The tenant id always comes from a trusted server-side source (the session row or the slug in
+//    the path), never from a request body, query string or token claim.
+// 2. set_config(..., true) is transaction-local, so it is safe behind a transaction-mode pooler.
+//    Never use session-level SET or set_config(..., false).
+// 3. Things that must survive a failed request (failure audit events, rate-limit counts) are
+//    written in their OWN transaction, after the request transaction has ended.
+// 4. An audit insert locks the tenant's chain head until its transaction ends. So inside a request
+//    transaction the audit insert is the LAST statement before COMMIT, and nothing may open a
+//    second connection that writes audit events while the first is still open.
+import pg from "pg";
+import type { PoolClient } from "pg";
+
+export const pool = new pg.Pool({
+  connectionString: process.env.DATABASE_URL, // the iam_app role only
+  max: Number(process.env.DB_POOL_MAX ?? 10),
+});
+
+export type AuditEvent = {
+  actorUserId?: string | null;
+  action: string;
+  resourceType: string;
+  resourceId?: string | null;
+  outcome: "success" | "failure";
+  ip?: string | null;
+  userAgent?: string | null;
+  metadata?: Record<string, unknown>; // never secrets, codes, tokens or passwords
+};
+
+const AUDIT_SQL = `INSERT INTO audit_events
+  (tenant_id, actor_user_id, action, resource_type, resource_id, outcome, ip, user_agent, metadata)
+  VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)`;
+
+const auditParams = (tenantId: string, e: AuditEvent) => [
+  tenantId, e.actorUserId ?? null, e.action, e.resourceType, e.resourceId ?? null, e.outcome,
+  e.ip ?? null, e.userAgent ?? null, JSON.stringify(e.metadata ?? {}),
+];
+
+/** Write an audit event inside an open tenant transaction. Call it last, just before the commit. */
+export async function auditInTx(db: PoolClient, tenantId: string, event: AuditEvent): Promise<void> {
+  await db.query(AUDIT_SQL, auditParams(tenantId, event));
+}
+
+/**
+ * Run `fn` in one transaction scoped to `tenantId`. Commits on success, rolls back on error.
+ * `auditOnFailure` returns the event to record when `fn` throws; it is written in its own
+ * transaction AFTER the rollback, so the record of the failure is kept.
+ */
+export async function withTenant<T>(
+  tenantId: string,
+  fn: (db: PoolClient) => Promise<T>,
+  opts: { auditOnFailure?: (err: unknown) => AuditEvent | null } = {},
+): Promise<T> {
+  const db = await pool.connect();
+  let failure: unknown;
+  try {
+    await db.query("BEGIN");
+    await db.query("SELECT set_config('app.tenant_id', $1, true)", [tenantId]);
+    const out = await fn(db);
+    await db.query("COMMIT");
+    return out;
+  } catch (err) {
+    failure = err;
+    await db.query("ROLLBACK").catch(() => {});
+    throw err;
+  } finally {
+    db.release();
+    if (failure !== undefined && opts.auditOnFailure) {
+      const event = opts.auditOnFailure(failure);
+      // Never let a logging problem hide the original error.
+      if (event) await recordAudit(tenantId, event).catch(() => {});
+    }
+  }
+}
+
+/** Write one audit event in its own committed transaction. Not for use inside withTenant(). */
+export async function recordAudit(tenantId: string, event: AuditEvent): Promise<void> {
+  const db = await pool.connect();
+  try {
+    await db.query("BEGIN");
+    // If rule 4 above is ever broken this fails after 5 s instead of hanging forever.
+    await db.query("SET LOCAL lock_timeout = '5s'");
+    await db.query("SELECT set_config('app.tenant_id', $1, true)", [tenantId]);
+    await db.query(AUDIT_SQL, auditParams(tenantId, event));
+    await db.query("COMMIT");
+  } catch (err) {
+    await db.query("ROLLBACK").catch(() => {});
+    throw err;
+  } finally {
+    db.release();
+  }
+}
+
+/**
+ * Count one hit against a rate-limit bucket, in its own committed statement, and say whether the
+ * caller is still within the limit. Bucket keys must contain hashes, never raw emails.
+ */
+export async function rateLimitHit(bucketKey: string, windowSeconds: number, max: number): Promise<boolean> {
+  const r = await pool.query("SELECT rate_limit_hit($1, $2, $3) AS ok", [bucketKey, windowSeconds, max]);
+  return r.rows[0].ok === true;
+}
