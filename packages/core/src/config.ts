@@ -51,6 +51,7 @@ export type AppConfig = Readonly<{
   argon2: { m: number; t: number; p: number };
   session: {
     cookieName: string;
+    mfaCookieName: string;
     idleSeconds: number;
     absoluteSeconds: number;
     stepUpSeconds: number;
@@ -62,6 +63,9 @@ export type AppConfig = Readonly<{
     loginWindowSeconds: number;
     loginPerIpPerMin: number;
     resetPerEmailPerHour: number;
+    resetPerIpPerHour: number;
+    mfaPerIpPerMin: number;
+    mfaPerAccount: number;
     signupPerIpPerHour: number;
     invitesPerTenantPerHour: number;
   };
@@ -250,9 +254,12 @@ export function loadConfig(env: Record<string, string | undefined> = process.env
   // ---- sessions
   const session = {
     cookieName: r.str("SESSION_COOKIE_NAME", { def: strict ? "__Host-sid" : "sid", pattern: /^[A-Za-z0-9_-]{1,64}$/ }),
+    // Holds the MFA challenge token between the password step and the second factor.
+    mfaCookieName: r.str("MFA_COOKIE_NAME", { def: strict ? "__Host-mfa" : "mfa", pattern: /^[A-Za-z0-9_-]{1,64}$/ }),
     idleSeconds: r.int("SESSION_IDLE_SECONDS", { min: 300, max: 86400, def: 3600 }),
     absoluteSeconds: r.int("SESSION_ABSOLUTE_SECONDS", { min: 900, max: 2592000, def: 86400 }),
-    stepUpSeconds: r.int("STEP_UP_SECONDS", { min: 60, max: 3600, def: 900 }),
+    // How long a second-factor check counts as fresh for a sensitive action (stage 2: 5 minutes).
+    stepUpSeconds: r.int("STEP_UP_SECONDS", { min: 60, max: 3600, def: 300 }),
     mfaChallengeTtlSeconds: r.int("MFA_CHALLENGE_TTL_SECONDS", { min: 60, max: 900, def: 300 }),
     mfaChallengeMaxAttempts: r.int("MFA_CHALLENGE_MAX_ATTEMPTS", { min: 1, max: 10, def: 5 }),
   };
@@ -261,6 +268,12 @@ export function loadConfig(env: Record<string, string | undefined> = process.env
   }
   if (strict && session.cookieName && !session.cookieName.startsWith("__Host-")) {
     problems.push(`SESSION_COOKIE_NAME must start with __Host- in ${nodeEnv}`);
+  }
+  if (strict && session.mfaCookieName && !session.mfaCookieName.startsWith("__Host-")) {
+    problems.push(`MFA_COOKIE_NAME must start with __Host- in ${nodeEnv}`);
+  }
+  if (session.cookieName && session.mfaCookieName && session.cookieName === session.mfaCookieName) {
+    problems.push("MFA_COOKIE_NAME must differ from SESSION_COOKIE_NAME");
   }
   if (session.idleSeconds && session.idleSeconds > 3600) {
     warnings.push("SESSION_IDLE_SECONDS > 3600 exceeds the NIST AAL2 recommendation (1 hour inactivity)");
@@ -275,6 +288,10 @@ export function loadConfig(env: Record<string, string | undefined> = process.env
     loginWindowSeconds: r.int("RL_LOGIN_WINDOW_SECONDS", { min: 60, max: 86400, def: 900 }),
     loginPerIpPerMin: r.int("RL_LOGIN_PER_IP_PER_MIN", { min: 1, max: 600, def: 20 }),
     resetPerEmailPerHour: r.int("RL_RESET_PER_EMAIL_PER_HOUR", { min: 1, max: 20, def: 3 }),
+    resetPerIpPerHour: r.int("RL_RESET_PER_IP_PER_HOUR", { min: 1, max: 1000, def: 10 }),
+    mfaPerIpPerMin: r.int("RL_MFA_PER_IP_PER_MIN", { min: 1, max: 600, def: 20 }),
+    // Second-factor attempts per account in one RL_LOGIN_WINDOW_SECONDS window, whatever the outcome.
+    mfaPerAccount: r.int("RL_MFA_PER_ACCOUNT", { min: 3, max: 100, def: 10 }),
     signupPerIpPerHour: r.int("RL_SIGNUP_PER_IP_PER_HOUR", { min: 1, max: 100, def: 5 }),
     invitesPerTenantPerHour: r.int("RL_INVITES_PER_TENANT_PER_HOUR", { min: 1, max: 500, def: 20 }),
   };
@@ -335,6 +352,7 @@ export function loadConfig(env: Record<string, string | undefined> = process.env
     argon2: { m: argon.m!, t: argon.t!, p: argon.p! },
     session: {
       cookieName: session.cookieName!,
+      mfaCookieName: session.mfaCookieName!,
       idleSeconds: session.idleSeconds!,
       absoluteSeconds: session.absoluteSeconds!,
       stepUpSeconds: session.stepUpSeconds!,
@@ -346,6 +364,9 @@ export function loadConfig(env: Record<string, string | undefined> = process.env
       loginWindowSeconds: rateLimits.loginWindowSeconds!,
       loginPerIpPerMin: rateLimits.loginPerIpPerMin!,
       resetPerEmailPerHour: rateLimits.resetPerEmailPerHour!,
+      resetPerIpPerHour: rateLimits.resetPerIpPerHour!,
+      mfaPerIpPerMin: rateLimits.mfaPerIpPerMin!,
+      mfaPerAccount: rateLimits.mfaPerAccount!,
       signupPerIpPerHour: rateLimits.signupPerIpPerHour!,
       invitesPerTenantPerHour: rateLimits.invitesPerTenantPerHour!,
     },

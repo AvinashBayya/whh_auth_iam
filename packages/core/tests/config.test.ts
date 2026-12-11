@@ -112,6 +112,22 @@ assert.equal(loadConfig({ ...dev(), DEPLOYMENT_MODE: "local" }).deploymentMode, 
 fails({ ...dev(), DEPLOYMENT_MODE: "cloud" }, "DEPLOYMENT_MODE");
 fails({ ...dev(), DEPLOYMENT_MODE: "local", PASSWORD_BLOCKLIST_API_URL: "https://x.example" }, "not allowed");
 
+// stage 2: second-factor settings
+assert.equal(cfg.session.stepUpSeconds, 300);
+assert.equal(cfg.session.mfaChallengeTtlSeconds, 300);
+assert.equal(cfg.session.mfaChallengeMaxAttempts, 5);
+assert.equal(cfg.session.mfaCookieName, "mfa");
+assert.equal(loadConfig(prod()).session.mfaCookieName, "__Host-mfa");
+assert.equal(cfg.rateLimits.mfaPerIpPerMin, 20);
+assert.equal(cfg.rateLimits.mfaPerAccount, 10);
+assert.equal(cfg.rateLimits.resetPerIpPerHour, 10);
+fails({ ...prod(), MFA_COOKIE_NAME: "mfa" }, "MFA_COOKIE_NAME must start with __Host-");
+fails({ ...dev(), MFA_COOKIE_NAME: "sid" }, "must differ from SESSION_COOKIE_NAME");
+fails({ ...dev(), STEP_UP_SECONDS: "30" }, "STEP_UP_SECONDS");
+fails({ ...dev(), STEP_UP_SECONDS: "0" }, "STEP_UP_SECONDS");
+fails({ ...dev(), MFA_CHALLENGE_MAX_ATTEMPTS: "0" }, "MFA_CHALLENGE_MAX_ATTEMPTS");
+fails({ ...dev(), RL_MFA_PER_ACCOUNT: "100000" }, "RL_MFA_PER_ACCOUNT");
+
 // summary leaks nothing
 const dumped = JSON.stringify(summarize(loadConfig(dev())));
 for (const secret of [dev().DATABASE_URL.split(":")[2].split("@")[0], cfg.keys.recoveryPepper.toString("base64"), cfg.keys.csrfSecret.toString("base64"), cfg.keys.byVersion[1].toString("base64")]) {
