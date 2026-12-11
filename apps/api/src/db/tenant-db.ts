@@ -9,12 +9,18 @@
 // 4. An audit insert locks the tenant's chain head until its transaction ends. So inside a request
 //    transaction the audit insert is the LAST statement before COMMIT, and nothing may open a
 //    second connection that writes audit events while the first is still open.
+// 5. More generally: never take a second pooled connection (pool.query, rateLimitHit, recordAudit,
+//    another withTenant) while a withTenant()/withAuth() transaction is open. Enough concurrent
+//    requests doing that hold every connection while waiting for one more, and nothing ever
+//    finishes. Do the first piece of work, let its transaction end, then do the next.
 import pg from "pg";
 import type { PoolClient } from "pg";
 
 export const pool = new pg.Pool({
   connectionString: process.env.DATABASE_URL, // the iam_app role only
   max: Number(process.env.DB_POOL_MAX ?? 10),
+  // If rule 5 is ever broken, waiting requests fail after 10 s instead of hanging forever.
+  connectionTimeoutMillis: 10_000,
 });
 
 export type AuditEvent = {

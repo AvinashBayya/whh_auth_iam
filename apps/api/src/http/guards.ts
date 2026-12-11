@@ -3,8 +3,9 @@ import type { FastifyRequest } from "fastify";
 import type { PoolClient } from "pg";
 import type { AppConfig } from "../../../../packages/core/src/config.ts";
 import { can, UNAUTHENTICATED, withAuth, type AuthContext } from "../db/auth-context.ts";
+import { rateLimitHit } from "../db/tenant-db.ts";
 import { parseCookie, verifyCsrfToken } from "./cookies.ts";
-import { csrfFailed, forbidden, mfaEnrollmentRequired, unauthenticated } from "./errors.ts";
+import { csrfFailed, forbidden, mfaEnrollmentRequired, rateLimited, unauthenticated } from "./errors.ts";
 
 export function sha256Hex(value: string): string {
   return createHash("sha256").update(value).digest("hex");
@@ -31,13 +32,39 @@ export function requireAllowedOrigin(req: FastifyRequest, cfg: AppConfig): void 
   }
 }
 
+export type RateLimitSpec = { key: string; windowSeconds: number; max: number };
+
 export type AuthGuardOptions = {
   csrf?: boolean;
   fullScope?: boolean;
   permission?: string;
+  /**
+   * A rate limit that depends on who is calling. It is counted AFTER the guards pass and BEFORE
+   * the handler's transaction is opened, on its own connection. Never call rateLimitHit() from
+   * inside a handler: that takes a second pooled connection while the first is held, and enough
+   * concurrent requests then exhaust the pool for good (docs/STAGE-1-AUDIT.md, H-1).
+   */
+  rateLimit?: (ctx: AuthContext) => RateLimitSpec;
 };
 
 export async function runWithAuth<T>(
+  req: FastifyRequest,
+  cfg: AppConfig,
+  opts: AuthGuardOptions,
+  handler: (ctx: AuthContext, db: PoolClient) => Promise<T>,
+): Promise<T> {
+  if (opts.rateLimit) {
+    // Guards only; this transaction ends before the counter is touched.
+    const ctx = await guarded(req, cfg, opts, async (c) => c);
+    const spec = opts.rateLimit(ctx);
+    if (!(await rateLimitHit(spec.key, spec.windowSeconds, spec.max))) {
+      throw rateLimited(spec.windowSeconds);
+    }
+  }
+  return guarded(req, cfg, opts, handler);
+}
+
+async function guarded<T>(
   req: FastifyRequest,
   cfg: AppConfig,
   opts: AuthGuardOptions,

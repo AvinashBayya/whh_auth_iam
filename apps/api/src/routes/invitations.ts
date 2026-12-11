@@ -38,13 +38,17 @@ export function invitationRoutes(deps: InvitationDeps): FastifyPluginAsyncZod {
         const created = await runWithAuth(
           req,
           cfg,
-          { csrf: true, fullScope: true, permission: "user:invite" },
+          {
+            csrf: true,
+            fullScope: true,
+            permission: "user:invite",
+            rateLimit: (ctx) => ({
+              key: `invites:tenant:${ctx.tenantId}`,
+              windowSeconds: 3600,
+              max: cfg.rateLimits.invitesPerTenantPerHour,
+            }),
+          },
           async (ctx, db) => {
-            const rlKey = `invites:tenant:${ctx.tenantId}`;
-            if (!(await rateLimitHit(rlKey, 3600, cfg.rateLimits.invitesPerTenantPerHour))) {
-              throw rateLimited(3600);
-            }
-
             // Serialize quota checks per tenant.
             await db.query("SELECT tenant_id FROM tenant_policies WHERE tenant_id = $1 FOR UPDATE", [ctx.tenantId]);
 
