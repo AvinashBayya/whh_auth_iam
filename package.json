@@ -5,7 +5,7 @@
   "engines": { "node": ">=22.18" },
   "scripts": {
     "test": "npm run test:unit && npm run check:egress && npm run typecheck",
-    "test:unit": "node packages/core/tests/primitives.test.mjs && node packages/core/tests/config.test.mjs",
+    "test:unit": "node packages/core/tests/primitives.test.ts && node packages/core/tests/config.test.ts",
     "test:db": "node scripts/db-test.mjs",
     "test:all": "npm test && npm run test:db",
     "check:egress": "node scripts/check-no-egress.mjs",
