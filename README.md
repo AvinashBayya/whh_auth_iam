@@ -8,14 +8,13 @@ The product name is a placeholder until it is chosen.
 
 ## Status
 
-Stage 0 (foundation) is complete. Nothing here serves HTTP yet. Stage 1 builds the first endpoints
-from `docs/api/stage-1-contract.md`.
+Stage 1 (accounts and login) is complete. Stage 2 adds TOTP MFA enrollment, verification, recovery codes, and password reset.
 
 | Stage | What | State |
 |---|---|---|
 | 0 | Foundation: repository, database, tests, CI | Done |
-| 1 | Accounts and login | Next |
-| 2 | Second factor (codes, recovery, password reset) | |
+| 1 | Accounts and login | Done |
+| 2 | Second factor (codes, recovery, password reset) | Next |
 | 3 | Product sign-in (OIDC) | |
 | 4 | Admin console | |
 | 5 | Our authenticator app | |
@@ -29,7 +28,8 @@ Needs Node 22.18 or newer, and Docker for the local database.
 npm ci
 npm test            # unit tests, no-outside-calls check, type check
 npm run db:up       # start PostgreSQL 16 in Docker
-npm run test:db     # fresh test database, migration, isolation tests, integration tests
+npm run test:db     # fresh test database, migration, isolation, integration & acceptance tests
+npm run test:acceptance  # run Stage 1 acceptance tests only
 ```
 
 The Docker database listens on port 5433, so it does not clash with another PostgreSQL on 5432.
