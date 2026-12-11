@@ -7,17 +7,20 @@ import { clearSessionCookieHeader, sessionCookieHeader } from "../http/cookies.t
 import { invalidCredentials, rateLimited } from "../http/errors.ts";
 import { clientIp, clientUserAgent, requireAllowedOrigin, runWithAuth, sha256Hex } from "../http/guards.ts";
 import { loginBodySchema, pathSlugParamsSchema } from "../http/schemas.ts";
+import type { Clock } from "../security/clock.ts";
+import { clearAuthFailuresInTx, recordAuthFailure, reserveAuthAttempt } from "../security/lockout.ts";
 import { hashPassword, needsRehash, verifyPassword } from "../security/passwords.ts";
 
 export type AuthDeps = {
   config: AppConfig;
   dummyHash: string;
+  clock: Clock;
 };
 
 type LoginFailureReason = "unknown_user" | "bad_password" | "locked" | "not_active";
 
 export function authRoutes(deps: AuthDeps): FastifyPluginAsyncZod {
-  const { config: cfg, dummyHash } = deps;
+  const { config: cfg, dummyHash, clock } = deps;
 
   return async (app) => {
     app.post(
@@ -57,16 +60,14 @@ export function authRoutes(deps: AuthDeps): FastifyPluginAsyncZod {
           throw invalidCredentials();
         }
 
-        // Phase 1: read user & policy in a tenant transaction, verify password (never holding a DB connection open across Argon2id? Wait: verify runs fast, or read-first then write).
+        // Read the user and the policy first; the password is verified with no connection held.
         const lookup = await withTenant(tenant.id, async (db) => {
           const uRes = await db.query<{
             id: string;
             password_hash: string | null;
             status: string;
-            failed_login_count: number;
-            locked_until: Date | null;
           }>(
-            `SELECT id, password_hash, status, failed_login_count, locked_until
+            `SELECT id, password_hash, status
                FROM users
               WHERE tenant_id = $1 AND email = $2`,
             [tenant.id, normalizedEmail],
@@ -131,7 +132,9 @@ export function authRoutes(deps: AuthDeps): FastifyPluginAsyncZod {
           throw invalidCredentials();
         }
 
-        if (user.locked_until && user.locked_until.getTime() > Date.now()) {
+        // Reserve the attempt BEFORE verifying. This one statement both checks the lock and
+        // counts the attempt, so concurrent guesses cannot all slip past the limit.
+        if (!(await reserveAuthAttempt(tenant.id, user.id, cfg.rateLimits, clock()))) {
           await verifyPassword(dummyHash, password);
           await recordAudit(tenant.id, {
             actorUserId: user.id,
@@ -148,35 +151,7 @@ export function authRoutes(deps: AuthDeps): FastifyPluginAsyncZod {
 
         const ok = await verifyPassword(user.password_hash, password);
         if (!ok) {
-          const acctKey = `login:acct:${tenant.id}:${sha256Hex(normalizedEmail)}`;
-          const withinLimit = await rateLimitHit(
-            acctKey,
-            cfg.rateLimits.loginWindowSeconds,
-            cfg.rateLimits.loginFailsPerAccount - 1,
-          );
-          const shouldLock = !withinLimit;
-          const lockInfo = await withTenant(tenant.id, async (db) => {
-            const upd = await db.query<{ failed_login_count: number }>(
-              `UPDATE users
-                  SET failed_login_count = failed_login_count + 1, updated_at = now()
-                WHERE id = $1 AND tenant_id = $2
-               RETURNING failed_login_count`,
-              [user.id, tenant.id],
-            );
-            const fails = upd.rows[0]?.failed_login_count ?? 1;
-            let lockedSeconds: number | null = null;
-            if (shouldLock) {
-              const lockOrdinal = Math.max(0, Math.floor((fails - 1) / cfg.rateLimits.loginFailsPerAccount));
-              lockedSeconds = Math.min(900 * 2 ** lockOrdinal, 86400);
-              await db.query(
-                `UPDATE users
-                    SET locked_until = now() + make_interval(secs => $1), updated_at = now()
-                  WHERE id = $2 AND tenant_id = $3`,
-                [lockedSeconds, user.id, tenant.id],
-              );
-            }
-            return { lockedSeconds };
-          });
+          const lockInfo = await recordAuthFailure(tenant.id, user.id, cfg.rateLimits, clock());
 
           await recordAudit(tenant.id, {
             actorUserId: user.id,
@@ -215,11 +190,10 @@ export function authRoutes(deps: AuthDeps): FastifyPluginAsyncZod {
         const scope = policy.mfa_required && !hasConfirmedMfa ? "enroll_only" : "full";
 
         const created = await withTenant(tenant.id, async (db) => {
+          await clearAuthFailuresInTx(db, tenant.id, user.id);
           await db.query(
             `UPDATE users
-                SET failed_login_count = 0,
-                    locked_until = NULL,
-                    last_login_at = now(),
+                SET last_login_at = now(),
                     password_hash = COALESCE($1, password_hash),
                     updated_at = now()
               WHERE id = $2 AND tenant_id = $3`,

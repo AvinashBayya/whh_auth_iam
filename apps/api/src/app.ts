@@ -9,6 +9,7 @@ import { invitationRoutes } from "./routes/invitations.ts";
 import { meRoutes } from "./routes/me.ts";
 import { signupRoutes } from "./routes/signup.ts";
 import { userRoutes } from "./routes/users.ts";
+import { systemClock, type Clock } from "./security/clock.ts";
 import { createDummyHash, loadBlocklist } from "./security/passwords.ts";
 
 export type BuildAppOptions = {
@@ -16,6 +17,8 @@ export type BuildAppOptions = {
   mailer?: Mailer;
   blocklist?: ReadonlySet<string>;
   dummyHash?: string;
+  /** Source of time for security decisions. Defaults to the system clock; tests inject their own. */
+  clock?: Clock;
 };
 
 export async function buildApp(opts: BuildAppOptions) {
@@ -23,6 +26,7 @@ export async function buildApp(opts: BuildAppOptions) {
   const mailer = opts.mailer ?? createMailer(cfg);
   const blocklist = opts.blocklist ?? loadBlocklist(cfg.passwordBlocklist.path);
   const dummyHash = opts.dummyHash ?? (await createDummyHash(cfg.argon2));
+  const clock = opts.clock ?? systemClock;
 
   const app = Fastify({
     bodyLimit: 16 * 1024,
@@ -73,7 +77,7 @@ export async function buildApp(opts: BuildAppOptions) {
 
   await app.register(healthRoutes);
   await app.register(signupRoutes({ config: cfg, mailer, blocklist }));
-  await app.register(authRoutes({ config: cfg, dummyHash }));
+  await app.register(authRoutes({ config: cfg, dummyHash, clock }));
   await app.register(meRoutes(cfg));
   await app.register(invitationRoutes({ config: cfg, mailer, blocklist }));
   await app.register(userRoutes(cfg));
