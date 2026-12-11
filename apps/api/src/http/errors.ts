@@ -1,0 +1,108 @@
+import type { FastifyError, FastifyReply, FastifyRequest } from "fastify";
+import { hasZodFastifySchemaValidationErrors } from "fastify-type-provider-zod";
+
+export class HttpError extends Error {
+  statusCode: number;
+  code: string;
+  fields?: Record<string, string>;
+  headers?: Record<string, string>;
+
+  constructor(
+    statusCode: number,
+    code: string,
+    message: string,
+    opts: { fields?: Record<string, string>; headers?: Record<string, string> } = {},
+  ) {
+    super(message);
+    this.name = "HttpError";
+    this.statusCode = statusCode;
+    this.code = code;
+    this.fields = opts.fields;
+    this.headers = opts.headers;
+  }
+}
+
+export const invalidRequest = (message: string, fields?: Record<string, string>) =>
+  new HttpError(400, "invalid_request", message, { fields });
+
+export const invalidToken = (message = "Token is invalid or has expired.") =>
+  new HttpError(400, "invalid_token", message);
+
+export const weakPassword = (message: string) =>
+  new HttpError(400, "weak_password", message);
+
+export const invalidCredentials = () =>
+  new HttpError(401, "invalid_credentials", "Invalid credentials.");
+
+export const unauthenticated = () =>
+  new HttpError(401, "unauthenticated", "Authentication is required.");
+
+export const forbidden = (message = "You do not have permission to perform this action.") =>
+  new HttpError(403, "forbidden", message);
+
+export const mfaEnrollmentRequired = () =>
+  new HttpError(403, "mfa_enrollment_required", "MFA enrollment is required before continuing.");
+
+export const csrfFailed = (message = "CSRF verification failed.") =>
+  new HttpError(403, "csrf_failed", message);
+
+export const quotaExceeded = (message = "Organisation user quota has been reached.") =>
+  new HttpError(403, "quota_exceeded", message);
+
+export const notFound = (message = "Resource not found.") =>
+  new HttpError(404, "not_found", message);
+
+export const slugTaken = () =>
+  new HttpError(409, "slug_taken", "That organisation address is already in use.");
+
+export const alreadyMember = () =>
+  new HttpError(409, "already_member", "That email already has an account in this organisation.");
+
+export const rateLimited = (retryAfterSeconds: number) =>
+  new HttpError(429, "rate_limited", "Too many requests. Please try again later.", {
+    headers: { "Retry-After": String(Math.max(1, Math.ceil(retryAfterSeconds))) },
+  });
+
+function formatErrorBody(code: string, message: string, fields?: Record<string, string>) {
+  const error: { code: string; message: string; fields?: Record<string, string> } = { code, message };
+  if (code === "invalid_request" && fields && Object.keys(fields).length > 0) {
+    error.fields = fields;
+  }
+  return { error };
+}
+
+export function errorHandler(err: FastifyError | Error, _req: FastifyRequest, reply: FastifyReply) {
+  if (err instanceof HttpError) {
+    if (err.headers) {
+      for (const [k, v] of Object.entries(err.headers)) reply.header(k, v);
+    }
+    return reply.status(err.statusCode).send(formatErrorBody(err.code, err.message, err.fields));
+  }
+
+  if (hasZodFastifySchemaValidationErrors(err)) {
+    const fields: Record<string, string> = {};
+    for (const issue of err.validation) {
+      const path = issue.instancePath.replace(/^\//, "").replaceAll("/", ".") || "_";
+      if (!fields[path]) fields[path] = issue.message ?? "Invalid value";
+    }
+    return reply.status(400).send(formatErrorBody("invalid_request", "Request validation failed.", fields));
+  }
+
+  const fastifyErr = err as FastifyError;
+  if (fastifyErr.code === "FST_ERR_CTP_BODY_TOO_LARGE") {
+    return reply.status(413).send(formatErrorBody("payload_too_large", "Request body exceeds 16 KB limit."));
+  }
+  if (fastifyErr.code === "FST_ERR_CTP_INVALID_MEDIA_TYPE") {
+    return reply.status(415).send(formatErrorBody("unsupported_media_type", "Content-Type must be application/json."));
+  }
+  if (
+    fastifyErr.code === "FST_ERR_CTP_INVALID_JSON" ||
+    fastifyErr.code === "FST_ERR_CTP_EMPTY_JSON_BODY" ||
+    err instanceof SyntaxError
+  ) {
+    return reply.status(400).send(formatErrorBody("invalid_request", "Malformed JSON request body."));
+  }
+
+  reply.log.error({ err: { name: err.name, message: err.message } }, "unhandled request error");
+  return reply.status(500).send(formatErrorBody("internal_error", "An unexpected error occurred."));
+}

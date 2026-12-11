@@ -10,7 +10,7 @@ export type Role = "owner" | "admin" | "member" | "auditor";
 export type SessionScope = "full" | "enroll_only";
 export type AuthContext = {
   tenantId: string; userId: string; sessionId: string; role: Role; scope: SessionScope;
-  mfaVerifiedAt: Date | null; authTime: Date;
+  mfaVerifiedAt: Date | null; authTime: Date; idleExpiresAt: Date; absoluteExpiresAt: Date;
 };
 
 /** Marks "not signed in" so it can never be confused with a handler's own return value. */
@@ -31,8 +31,28 @@ export async function withAuth<T>(
     const u = (await db.query("SELECT role, status FROM users WHERE id = $1 AND tenant_id = $2",
       [s.user_id, s.tenant_id])).rows[0];
     if (!u || u.status !== "active") return UNAUTHENTICATED;
-    return handler({ tenantId: s.tenant_id, userId: s.user_id, sessionId: s.id, role: u.role,
-      scope: s.scope, mfaVerifiedAt: s.mfa_verified_at, authTime: s.auth_time }, db);
+    // Slide idle_expires_at forward at most once per minute per session.
+    const refreshed = (await db.query<{ idle_expires_at: Date }>(
+      `UPDATE sessions s
+          SET last_seen_at = now(),
+              idle_expires_at = LEAST(now() + make_interval(secs => p.session_idle_seconds), s.absolute_expires_at)
+         FROM tenant_policies p
+        WHERE s.id = $1 AND s.tenant_id = $2 AND p.tenant_id = $2
+          AND s.last_seen_at <= now() - interval '60 seconds'
+       RETURNING s.idle_expires_at`,
+      [s.id, s.tenant_id],
+    )).rows[0];
+    return handler({
+      tenantId: s.tenant_id,
+      userId: s.user_id,
+      sessionId: s.id,
+      role: u.role,
+      scope: s.scope,
+      mfaVerifiedAt: s.mfa_verified_at,
+      authTime: s.auth_time,
+      idleExpiresAt: refreshed?.idle_expires_at ?? s.idle_expires_at,
+      absoluteExpiresAt: s.absolute_expires_at,
+    }, db);
   });
 }
 
