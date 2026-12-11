@@ -27,22 +27,24 @@ export function userRoutes(cfg: AppConfig): FastifyPluginAsyncZod {
             }>;
 
             if (after) {
-              const cursorRes = await db.query<{ created_at: Date }>(
-                "SELECT created_at FROM users WHERE id = $1 AND tenant_id = $2",
+              const cursorExists = await db.query(
+                "SELECT 1 FROM users WHERE id = $1 AND tenant_id = $2",
                 [after, ctx.tenantId],
               );
-              const cursor = cursorRes.rows[0];
-              if (!cursor) {
+              if (cursorExists.rowCount !== 1) {
                 throw notFound();
               }
               rows = (
                 await db.query(
                   `SELECT id, email, role, status, last_login_at, created_at
                      FROM users
-                    WHERE tenant_id = $1 AND (created_at, id) > ($2, $3)
+                    WHERE tenant_id = $1
+                      AND (created_at, id) > (
+                        SELECT created_at, id FROM users WHERE id = $2 AND tenant_id = $1
+                      )
                     ORDER BY created_at ASC, id ASC
-                    LIMIT $4`,
-                  [ctx.tenantId, cursor.created_at, after, limit + 1],
+                    LIMIT $3`,
+                  [ctx.tenantId, after, limit + 1],
                 )
               ).rows;
             } else {

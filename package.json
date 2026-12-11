@@ -14,6 +14,7 @@
     "test": "npm run test:unit && npm run check:egress && npm run typecheck",
     "test:unit": "node packages/core/tests/primitives.test.ts && node packages/core/tests/config.test.ts",
     "test:db": "node scripts/db-test.mjs",
+    "test:acceptance": "node scripts/db-test.mjs --only=stage1.acceptance.test.ts",
     "test:all": "npm test && npm run test:db",
     "check:egress": "node scripts/check-no-egress.mjs",
     "typecheck": "tsc --noEmit",

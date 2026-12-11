@@ -47,7 +47,7 @@ export const createInvitationBodySchema = z.strictObject({
   role: z.enum(["admin", "member", "auditor"]),
 });
 
-export const usersQuerySchema = z.strictObject({
+export const usersQuerySchema = z.object({
   limit: z.coerce.number().int().min(1).max(100).default(50),
   after: z.string().uuid("must be a UUID").optional(),
 });
