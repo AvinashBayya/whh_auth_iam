@@ -1,0 +1,82 @@
+import Fastify from "fastify";
+import { serializerCompiler, validatorCompiler } from "fastify-type-provider-zod";
+import type { AppConfig } from "../../../packages/core/src/config.ts";
+import { createMailer, type Mailer } from "./email/mailer.ts";
+import { errorHandler } from "./http/errors.ts";
+import { authRoutes } from "./routes/auth.ts";
+import { healthRoutes } from "./routes/health.ts";
+import { invitationRoutes } from "./routes/invitations.ts";
+import { meRoutes } from "./routes/me.ts";
+import { signupRoutes } from "./routes/signup.ts";
+import { userRoutes } from "./routes/users.ts";
+import { createDummyHash, loadBlocklist } from "./security/passwords.ts";
+
+export type BuildAppOptions = {
+  config: AppConfig;
+  mailer?: Mailer;
+  blocklist?: ReadonlySet<string>;
+  dummyHash?: string;
+};
+
+export async function buildApp(opts: BuildAppOptions) {
+  const cfg = opts.config;
+  const mailer = opts.mailer ?? createMailer(cfg);
+  const blocklist = opts.blocklist ?? loadBlocklist(cfg.passwordBlocklist.path);
+  const dummyHash = opts.dummyHash ?? (await createDummyHash(cfg.argon2));
+
+  const app = Fastify({
+    bodyLimit: 16 * 1024,
+    logger: cfg.nodeEnv === "test"
+      ? false
+      : {
+          level: cfg.logLevel,
+          redact: {
+            paths: [
+              "req.headers.cookie",
+              "req.headers.authorization",
+              "req.headers['x-csrf-token']",
+              "res.headers['set-cookie']",
+            ],
+            censor: "[REDACTED]",
+          },
+        },
+  });
+
+  app.setValidatorCompiler(validatorCompiler);
+  app.setSerializerCompiler(serializerCompiler);
+  app.removeContentTypeParser("text/plain");
+  app.setErrorHandler(errorHandler);
+  app.setNotFoundHandler((_req, reply) => {
+    return reply.status(404).send({
+      error: { code: "not_found", message: "Route not found." },
+    });
+  });
+
+  // Security headers and CORS preflight/response headers on allowed origins.
+  const allowedOrigins = new Set([cfg.origins.app, ...cfg.origins.cors]);
+  app.addHook("onRequest", async (req, reply) => {
+    reply.header("X-Content-Type-Options", "nosniff");
+    reply.header("Referrer-Policy", "strict-origin-when-cross-origin");
+    reply.header("Content-Security-Policy", "default-src 'self'; frame-ancestors 'none'");
+    const origin = req.headers.origin;
+    if (typeof origin === "string" && allowedOrigins.has(origin)) {
+      reply.header("Access-Control-Allow-Origin", origin);
+      reply.header("Access-Control-Allow-Credentials", "true");
+      reply.header("Vary", "Origin");
+      if (req.method === "OPTIONS") {
+        reply.header("Access-Control-Allow-Methods", "GET, POST, PATCH, DELETE, OPTIONS");
+        reply.header("Access-Control-Allow-Headers", "Content-Type, X-CSRF-Token");
+        return reply.status(204).send();
+      }
+    }
+  });
+
+  await app.register(healthRoutes);
+  await app.register(signupRoutes({ config: cfg, mailer, blocklist }));
+  await app.register(authRoutes({ config: cfg, dummyHash }));
+  await app.register(meRoutes(cfg));
+  await app.register(invitationRoutes({ config: cfg, mailer, blocklist }));
+  await app.register(userRoutes(cfg));
+
+  return app;
+}

@@ -2,11 +2,19 @@
   "name": "whh-auth-iam",
   "private": true,
   "type": "module",
-  "engines": { "node": ">=22.18" },
+  "bin": {
+    "iam": "./apps/api/src/cli/bootstrap.ts"
+  },
+  "engines": {
+    "node": ">=22.18"
+  },
   "scripts": {
+    "start": "node apps/api/src/server.ts",
+    "bootstrap": "node apps/api/src/cli/bootstrap.ts",
     "test": "npm run test:unit && npm run check:egress && npm run typecheck",
-    "test:unit": "node packages/core/tests/primitives.test.mjs && node packages/core/tests/config.test.mjs",
+    "test:unit": "node packages/core/tests/primitives.test.ts && node packages/core/tests/config.test.ts",
     "test:db": "node scripts/db-test.mjs",
+    "test:acceptance": "node scripts/db-test.mjs --only=stage1.acceptance.test.ts",
     "test:all": "npm test && npm run test:db",
     "check:egress": "node scripts/check-no-egress.mjs",
     "typecheck": "tsc --noEmit",
@@ -15,10 +23,16 @@
     "db:down": "docker compose down"
   },
   "dependencies": {
-    "pg": "^8.13.0"
+    "@node-rs/argon2": "2.2.2",
+    "fastify": "5.12.8",
+    "fastify-type-provider-zod": "7.0.0",
+    "nodemailer": "10.6.6",
+    "pg": "^8.13.0",
+    "zod": "4.6.7"
   },
   "devDependencies": {
     "@types/node": "^22.10.0",
+    "@types/nodemailer": "8.0.2",
     "@types/pg": "^8.11.10",
     "typescript": "^5.7.0"
   }

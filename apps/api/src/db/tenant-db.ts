@@ -100,3 +100,35 @@ export async function rateLimitHit(bucketKey: string, windowSeconds: number, max
   const r = await pool.query("SELECT rate_limit_hit($1, $2, $3) AS ok", [bucketKey, windowSeconds, max]);
   return r.rows[0].ok === true;
 }
+
+export type TenantSummary = {
+  id: string;
+  slug: string;
+  name: string;
+  status: "pending" | "active" | "suspended" | "deleted";
+};
+
+/** Resolve an organisation from the /t/{slug} path before a tenant context exists. */
+export async function findTenantBySlug(slug: string): Promise<TenantSummary | null> {
+  const r = await pool.query<TenantSummary>(
+    "SELECT id, slug, name, status FROM tenants WHERE slug = $1",
+    [slug],
+  );
+  return r.rows[0] ?? null;
+}
+
+/** Used by local-mode CLI bootstrap to ensure at most one organisation exists. */
+export async function hasAnyTenant(): Promise<boolean> {
+  const r = await pool.query<{ exists: boolean }>("SELECT EXISTS (SELECT 1 FROM tenants) AS exists");
+  return r.rows[0]?.exists === true;
+}
+
+/** Database readiness probe for GET /readyz. */
+export async function isDbReady(): Promise<boolean> {
+  try {
+    await pool.query("SELECT 1");
+    return true;
+  } catch {
+    return false;
+  }
+}

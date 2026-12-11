@@ -13,7 +13,12 @@ import path from "node:path";
 const root = path.join(path.dirname(fileURLToPath(import.meta.url)), "..");
 // Every runtime dependency is listed here with the reason it is allowed. Adding one is a decision.
 const ALLOWED_DEPENDENCIES = {
+  "@node-rs/argon2": "Argon2id password hashing (native binding, offline-installable)",
+  fastify: "HTTP server framework",
+  "fastify-type-provider-zod": "Zod schema validation integration for Fastify",
+  nodemailer: "Outbound email delivery over SMTP in hosted mode (or configured local SMTP)",
   pg: "PostgreSQL driver; connects only to the configured database",
+  zod: "Request and input schema validation",
 };
 const RULES = [
   [/\bfrom\s+["'](node:)?(http|https|http2|net|tls|dns|dgram)["']/, "imports a network module"],

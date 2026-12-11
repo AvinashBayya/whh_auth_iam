@@ -14,6 +14,7 @@ import pg from "pg";
 import { migrate } from "./migrate.mjs";
 
 const root = path.join(path.dirname(fileURLToPath(import.meta.url)), "..");
+const onlyArg = process.argv.find((a) => a.startsWith("--only="))?.slice("--only=".length);
 const port = process.env.IAM_DB_PORT ?? "5433";
 const ownerUrl = new URL(process.env.OWNER_DATABASE_URL ?? `postgres://iam_owner:iam_owner_dev@127.0.0.1:${port}/postgres`);
 const testDb = process.env.TEST_DB ?? "iam_test";
@@ -33,35 +34,52 @@ async function run(connectionString, fn) {
   try { return await fn(db); } finally { await db.end(); }
 }
 
-console.log(`1/4 fresh database ${testDb}`);
-await run(ownerUrl.toString(), async (db) => {
-  await db.query(`DROP DATABASE IF EXISTS ${testDb} WITH (FORCE)`);
-  await db.query(`CREATE DATABASE ${testDb}`);
-});
-
-console.log("2/4 migrations");
-await migrate(ownerTestUrl, (m) => console.log(`  ${m}`));
-await run(ownerTestUrl, (db) => db.query(`ALTER ROLE iam_app PASSWORD '${appPassword.replace(/'/g, "''")}'`));
-
-console.log("3/4 SQL tests");
-const sqlDir = path.join(root, "db", "tests");
-for (const f of (await readdir(sqlDir)).filter((x) => x.endsWith(".sql")).sort()) {
-  const notices = [];
-  await run(ownerTestUrl, async (db) => {
-    db.on("notice", (n) => notices.push(n.message));
-    await db.query(await readFile(path.join(sqlDir, f), "utf8"));
+async function resetAndMigrate(quiet = false) {
+  if (!quiet) console.log(`1/4 fresh database ${testDb}`);
+  await run(ownerUrl.toString(), async (db) => {
+    await db.query(`DROP DATABASE IF EXISTS ${testDb} WITH (FORCE)`);
+    await db.query(`CREATE DATABASE ${testDb}`);
   });
-  if (!notices.some((n) => n.includes("PASSED"))) {
-    console.error(`  ${f}: did not report PASSED`); process.exit(1);
-  }
-  console.log(`  ${f}: ${notices.find((n) => n.includes("PASSED"))}`);
+  if (!quiet) console.log("2/4 migrations");
+  await migrate(ownerTestUrl, quiet ? () => {} : (m) => console.log(`  ${m}`));
+  await run(ownerTestUrl, (db) => db.query(`ALTER ROLE iam_app PASSWORD '${appPassword.replace(/'/g, "''")}'`));
 }
 
-console.log("4/4 integration tests (as the runtime role iam_app)");
+await resetAndMigrate(false);
+
+if (!onlyArg) {
+  console.log("3/4 SQL tests");
+  const sqlDir = path.join(root, "db", "tests");
+  for (const f of (await readdir(sqlDir)).filter((x) => x.endsWith(".sql")).sort()) {
+    const notices = [];
+    await run(ownerTestUrl, async (db) => {
+      db.on("notice", (n) => notices.push(n.message));
+      await db.query(await readFile(path.join(sqlDir, f), "utf8"));
+    });
+    if (!notices.some((n) => n.includes("PASSED"))) {
+      console.error(`  ${f}: did not report PASSED`); process.exit(1);
+    }
+    console.log(`  ${f}: ${notices.find((n) => n.includes("PASSED"))}`);
+  }
+}
+
+console.log("4/4 integration & acceptance tests (as the runtime role iam_app)");
 const testDir = path.join(root, "apps", "api", "tests");
-const testFiles = (await readdir(testDir)).filter((f) => f.endsWith(".test.ts")).sort().map((f) => path.join(testDir, f));
-const r = spawnSync(process.execPath, ["--test", "--test-reporter=spec", ...testFiles], {
-  cwd: root, stdio: "inherit",
-  env: { ...process.env, DATABASE_URL: urlFor("iam_app", appPassword, testDb), NODE_ENV: "test" },
-});
-process.exit(r.status ?? 1);
+let testFiles = (await readdir(testDir)).filter((f) => f.endsWith(".test.ts")).sort();
+if (onlyArg) {
+  testFiles = testFiles.filter((f) => f === onlyArg);
+  if (testFiles.length === 0) {
+    console.error(`No test file matched --only=${onlyArg}`);
+    process.exit(1);
+  }
+}
+
+for (const [idx, f] of testFiles.entries()) {
+  if (idx > 0) await resetAndMigrate(true);
+  console.log(`  running ${f}`);
+  const r = spawnSync(process.execPath, ["--test", "--test-reporter=spec", path.join(testDir, f)], {
+    cwd: root, stdio: "inherit",
+    env: { ...process.env, DATABASE_URL: urlFor("iam_app", appPassword, testDb), NODE_ENV: "test" },
+  });
+  if ((r.status ?? 1) !== 0) process.exit(r.status ?? 1);
+}

@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { randomBytes } from "node:crypto";
-import { loadConfig, summarize, ConfigError } from "../src/config.mjs";
-import { seal, open } from "../src/secret-box.mjs";
+import { loadConfig, summarize, ConfigError } from "../src/config.ts";
+import { seal, open } from "../src/secret-box.ts";
 
 const k = () => randomBytes(32).toString("base64");
 const dev = () => ({
@@ -21,8 +21,10 @@ const prod = () => ({
   SESSION_COOKIE_NAME: "__Host-sid", EMAIL_PROVIDER: "smtp", EMAIL_FROM: "no-reply@mail.example.org",
   SMTP_HOST: "smtp.mail.example.org", SMTP_PORT: "587", SMTP_USER: "u", SMTP_PASS: "p",
 });
-const fails = (env, needle) => {
-  try { loadConfig(env); } catch (e) {
+const fails = (env: Record<string, string | undefined>, needle: string): ConfigError => {
+  try {
+    loadConfig(env);
+  } catch (e) {
     assert.ok(e instanceof ConfigError, "expected ConfigError, got " + e);
     assert.ok(e.problems.some((p) => p.includes(needle)), `expected a problem containing "${needle}", got:\n${e.message}`);
     return e;
@@ -50,7 +52,8 @@ fails({ ...dev(), MASTER_KEY_V1: "not base64 !!!" }, "base64");
 fails({ ...dev(), MASTER_KEY_V1: Buffer.alloc(32).toString("base64") }, "no entropy");
 fails({ ...dev(), RECOVERY_PEPPER: "CHANGE_ME" }, "placeholder");
 fails({ ...dev(), ACTIVE_KEY_VERSION: "2" }, "no matching MASTER_KEY");
-const same = k(); fails({ ...dev(), MASTER_KEY_V1: same, RECOVERY_PEPPER: same }, "must all be different");
+const same = k();
+fails({ ...dev(), MASTER_KEY_V1: same, RECOVERY_PEPPER: same }, "must all be different");
 const rot = { ...dev(), MASTER_KEY_V2: k(), ACTIVE_KEY_VERSION: "2" };
 assert.deepEqual(Object.keys(loadConfig(rot).keys.byVersion).map(Number), [1, 2]);
 
@@ -77,7 +80,12 @@ fails({ ...dev(), DATABASE_URL: "postgres://postgres:pw@localhost:5432/iam_dev" 
 fails({ ...dev(), DATABASE_URL: "postgres://iam_owner:pw@localhost:5432/iam_dev" }, "least-privilege");
 fails({ ...dev(), MIGRATION_DATABASE_URL: "postgres://iam_app:pw@localhost:5432/iam_dev" }, "different roles");
 fails({ ...dev(), TEST_DATABASE_URL: "postgres://iam_owner:pw@localhost:5432/iam_dev" }, "must not point at the test database");
-const t = { ...dev(), NODE_ENV: "test", DATABASE_URL: "postgres://iam_app:pw@localhost:5432/iam_test", TEST_DATABASE_URL: "postgres://iam_owner:pw@localhost:5432/iam_test" };
+const t: Record<string, string | undefined> = {
+  ...dev(),
+  NODE_ENV: "test",
+  DATABASE_URL: "postgres://iam_app:pw@localhost:5432/iam_test",
+  TEST_DATABASE_URL: "postgres://iam_owner:pw@localhost:5432/iam_test",
+};
 loadConfig(t);
 fails({ ...t, TEST_DATABASE_URL: "postgres://iam_owner:pw@localhost:5432/iam_dev", DATABASE_URL: "postgres://iam_app:pw@localhost:5432/iam_dev" }, "must contain 'test'");
 fails({ ...t, TEST_DATABASE_URL: undefined }, "TEST_DATABASE_URL");
@@ -92,8 +100,11 @@ loadConfig({ ...dev(), WEBAUTHN_RP_ID: "example.org", WEBAUTHN_RP_NAME: "IAM", W
 loadConfig({ ...dev(), WEBAUTHN_RP_ID: "example.org", WEBAUTHN_RP_NAME: "IAM", WEBAUTHN_ORIGIN: "https://example.org" });
 
 // a valid random key that happens to contain "xxx" or "todo" must be accepted
-const withText = (t) => { const b = randomBytes(32).toString("base64"); return t + b.slice(t.length); };
-for (const t of ["xxxx", "TODO", "Xxx/"]) assert.equal(loadConfig({ ...dev(), MASTER_KEY_V1: withText(t) }).keys.byVersion[1].length, 32);
+const withText = (txt: string) => {
+  const b = randomBytes(32).toString("base64");
+  return txt + b.slice(txt.length);
+};
+for (const txt of ["xxxx", "TODO", "Xxx/"]) assert.equal(loadConfig({ ...dev(), MASTER_KEY_V1: withText(txt) }).keys.byVersion[1].length, 32);
 
 // deployment mode
 assert.equal(loadConfig(dev()).deploymentMode, "hosted");
@@ -103,13 +114,14 @@ fails({ ...dev(), DEPLOYMENT_MODE: "local", PASSWORD_BLOCKLIST_API_URL: "https:/
 
 // summary leaks nothing
 const dumped = JSON.stringify(summarize(loadConfig(dev())));
-for (const secret of [dev().DATABASE_URL.split(":")[2].split("@")[0], cfg.keys.recoveryPepper.toString("base64"), cfg.keys.csrfSecret.toString("base64"), cfg.keys.byVersion[1].toString("base64")])
+for (const secret of [dev().DATABASE_URL.split(":")[2].split("@")[0], cfg.keys.recoveryPepper.toString("base64"), cfg.keys.csrfSecret.toString("base64"), cfg.keys.byVersion[1].toString("base64")]) {
   assert.ok(!dumped.includes(secret), "summary leaked a secret");
+}
 
 // config keys plug straight into secret-box
 const c = loadConfig(dev());
 const ctx = { tenantId: "t", userId: "u", enrollmentId: "e" };
 const s = seal({ masterKey: c.keys.byVersion[c.keys.activeVersion], keyVersion: c.keys.activeVersion, ...ctx, plaintext: Buffer.from("seed") });
-assert.equal(open({ masterKeys: c.keys.byVersion, keyVersion: c.keys.activeVersion, ...ctx, ...s }).toString(), "seed");
+assert.equal(open({ masterKeys: c.keys.byVersion, ...ctx, ...s }).toString(), "seed");
 
 console.log("CONFIG TESTS PASS");

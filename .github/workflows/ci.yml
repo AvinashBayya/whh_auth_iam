@@ -39,10 +39,15 @@ jobs:
         env:
           PGPASSWORD: postgres_ci
         run: psql -h 127.0.0.1 -U postgres -v ON_ERROR_STOP=1 -f docker/initdb/01-owner.sql
-      - name: Migration, isolation tests, integration tests (non-superuser owner)
+      - name: Migration, isolation, integration, and acceptance tests (non-superuser owner)
         env:
           OWNER_DATABASE_URL: postgres://iam_owner:iam_owner_dev@127.0.0.1:5432/postgres
         run: npm run test:db
+      - name: Stage 1 acceptance tests (standalone script)
+        env:
+          OWNER_DATABASE_URL: postgres://iam_owner:iam_owner_dev@127.0.0.1:5432/postgres
+          TEST_DB: iam_test_acceptance
+        run: npm run test:acceptance
       - name: Same suite with a superuser owner
         env:
           OWNER_DATABASE_URL: postgres://postgres:postgres_ci@127.0.0.1:5432/postgres

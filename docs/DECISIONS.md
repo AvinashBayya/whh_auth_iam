@@ -17,16 +17,19 @@ Short record of what was decided and why. Add to it; do not rewrite history. New
 | 11 | Failure audit events and rate-limit counts are written in their own transactions. | Written inside the request transaction, they were erased when the request failed. |
 | 12 | Product sign-in (OIDC) moves ahead of the admin console in the build order. | Every product that needs MFA login, IAM and login-log monitoring will connect, so sign-in is the core. |
 | 13 | No switch exists to turn MFA enforcement off in code. Tests that need a full session without MFA set the organisation's policy in the database. | A bypass switch in a security product eventually gets left on. |
+| 14 | Product/package name set to `whh-auth-iam` in `package.json` and `README.md`. | Development repository at `github.com/AvinashBayya/whh_auth_iam`; moves to company account later. |
+| 15 | Stage 1 HTTP stack: `fastify` 5.12.8, `zod` 4.6.7, `fastify-type-provider-zod` 7.0.0. | Exact versions pinned; strict schema validation at every boundary with `z.strictObject`. |
+| 16 | Password hashing: `@node-rs/argon2` 2.2.2 (Argon2id). | Maintained Rust N-API binding with prebuilt binaries; avoids `argon2` and `@aspect-security/argon2`. |
+| 17 | Email delivery: `nodemailer` 10.6.6 over SMTP; `EMAIL_PROVIDER=console` prints links in dev. | Supports hosted SMTP and local air-gapped or client-SMTP deployments. |
+| 18 | Password blocklist: NCSC 100k list from SecLists filtered to entries >= 15 characters, committed at `apps/api/data/password-blocklist.txt`. | Zero runtime network dependency for password policy checks; matches minimum password length of 15. |
 
 ## Still open
 
 | Item | Needed by |
 |---|---|
-| Product name and repository location | Before the first push |
 | Which product connects first, and the list of products with their stacks | Product sign-in stage |
 | Spec for cross-product login-log monitoring | Before the admin console stage |
-| HTTP framework, validation and Argon2id libraries (see the stage 1 contract, section 9) | Start of stage 1 |
-| Email provider for hosted mode | Stage 1 |
+| Production SMTP email provider account (for hosted mode) | Hosted staging / pilot |
 | Always-on production host; backup and restore drill | Pilot |
 | Legal role under the DPDP rules, data-processing agreement | Pilot |
 | Independent security test | Before the first real customer |
