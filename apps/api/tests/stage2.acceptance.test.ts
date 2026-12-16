@@ -1147,7 +1147,10 @@ test("24. iam recover-owner works in local mode and refuses to run in hosted mod
   assert.deepEqual([after.enr.length, after.pend.length, after.codes.length], [0, 0, 0]);
   assert.equal(after.sessions.filter((s) => s.revoked_at === null).length, 0);
   assert.equal(await isAlive(A, owner.session.cookie), false);
-  assert.deepEqual(after.user, before.user, "the password itself is not changed by the command");
+  // Changed by the owner's decision on review finding 8 (docs/STAGE-2-REPORT.md): the command now
+  // makes the old password unusable. This line used to assert that the row was left as it was.
+  assert.deepEqual(after.user, [{ ...before.user[0], password_hash: null }], "the old password is cleared; nothing else on the row changes");
+  assert.notEqual(before.user[0].password_hash, null);
   expectError(await verify(A, org.slug, openChallenge, { code: freshCode(owner.secret) }), 401, "mfa_verification_failed");
   const event = (await auditOf(org.tenantId)).find((r) => r.action === "owner.recover")!;
   assert.deepEqual([event.outcome, event.actor_user_id, event.resource_id, event.metadata.via], ["success", null, owner.userId, "cli"]);

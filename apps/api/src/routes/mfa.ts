@@ -172,6 +172,12 @@ export function mfaRoutes(deps: MfaDeps): FastifyPluginAsyncZod {
             const recoveryCodes = await replaceRecoveryCodes(db, ctx, cfg.keys);
 
             // Sessions opened before this account had (this) second factor must not outlive it.
+            // An owner recovery asked this account to enroll. It has.
+            await db.query(
+              `UPDATE users SET mfa_enrollment_required_at = NULL
+                WHERE id = $1 AND tenant_id = $2 AND mfa_enrollment_required_at IS NOT NULL`,
+              [ctx.userId, ctx.tenantId],
+            );
             await revokeUserSessions(db, ctx.tenantId, ctx.userId, "mfa_enrolled", ctx.sessionId);
             const session = await rotateSession(db, ctx, cfg, {
               scope: "full", authMethods: ["pwd", "otp"], mfaVerifiedAt: now, ip, userAgent: ua,

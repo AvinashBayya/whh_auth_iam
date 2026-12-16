@@ -25,9 +25,10 @@ async function main(argv: string[]): Promise<void> {
     const res = await runRecoverOwner(parseRecoverOwnerArgs(rest), cfg);
     // The link is the only place the token ever appears. It is printed once, here, and not logged.
     console.log(
-      `Second factor removed and sessions ended for ${res.ownerEmail}.\n` +
-      `One-time setup link (valid until ${res.expiresAt.toISOString()}):\n${res.resetLink}\n` +
-      "The owner sets a new password with it, signs in, and is asked to set up an authenticator app again.",
+      `Second factor removed, sessions ended and the old password made unusable for ${res.ownerEmail}.\n` +
+      `One-time setup link (valid until ${res.expiresAt.toISOString()}, usable once):\n${res.resetLink}\n` +
+      "The owner sets a new password with it, signs in, and must set up an authenticator app before doing anything else.\n" +
+      "If the link runs out unused, run this command again.",
     );
     return;
   }

@@ -8,15 +8,17 @@ import assert from "node:assert/strict";
 import { readdir, readFile } from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { runRecoverOwner } from "../src/cli/recover-owner.ts";
 import { pool } from "../src/db/tenant-db.ts";
 import { createDummyHash, loadBlocklist } from "../src/security/passwords.ts";
 import {
-  cookieFrom, createOrg, json, login, loginSession, testConfig, whoAmI, type App, type SentMail, type Signed,
+  addUser, ALT_PW, cookieFrom, createOrg, json, login, loginSession, testConfig, whoAmI, type App, type SentMail,
+  type Signed,
 } from "./helpers.ts";
 import {
-  advance, auditOf, closeApps, colleague, countAudit, expectError, factorSnapshot, freshCode, hasAudit, isAlive,
-  makeApp, mfaLogin, orgWithEnrolledOwner, passwordStep, rows, sess, stepUp, userRow, verify, wrongCode,
-  type Person, type Res, type Shared,
+  advance, auditOf, clock, closeApps, colleague, countAudit, enroll, expectError, factorSnapshot, freshCode, hasAudit,
+  isAlive, makeApp, mfaLogin, nowMillis, orgWithEnrolledOwner, passwordStep, rows, sess, stepUp, userRow, verify,
+  wrongCode, type Person, type Res, type Shared,
 } from "./stage2.helpers.ts";
 
 const NEW_PW = "fresh-lantern-velvet-harbour-31";
@@ -433,4 +435,70 @@ test("finding 3c: nothing changes a user's role after the account is created", a
   // A role is given once, when the row is created: the first owner (signup, bootstrap) and an
   // accepted invitation, whose role was fixed by POST /invitations (findings 3a and 3b).
   assert.deepEqual(createsUsers, ["cli/bootstrap.ts", "routes/invitations.ts", "routes/signup.ts"]);
+});
+
+// ---------- Finding 8: iam recover-owner makes the old password unusable ----------
+
+const tokenOf = (link: string): string => link.split("#token=")[1];
+
+test("finding 8a: after iam recover-owner the old password opens nothing; only the printed link sets a new one", { timeout: 120_000 }, async () => {
+  const local = testConfig({ DEPLOYMENT_MODE: "local" });
+  const { org, owner } = await orgWithEnrolledOwner(A, sentA, "recover-pw-org");
+  const first = await runRecoverOwner({ slug: org.slug }, local, clock);
+
+  // The old password: the usual refusal, no session and no challenge. Before this change,
+  // whoever knew it could log in here, ahead of the owner, and set up their own authenticator.
+  const old = await login(A, org.slug, owner.email, owner.password);
+  expectError(old, 401, "invalid_credentials");
+  assert.equal(old.headers["set-cookie"], undefined, "no session and no challenge");
+  assert.equal((await userRow(org.tenantId, owner.userId)).password_hash, null);
+  const event = (await auditOf(org.tenantId)).find((r) => r.action === "owner.recover")!;
+  assert.equal(event.metadata.password_cleared, true);
+  assert.equal(JSON.stringify(event).includes(tokenOf(first.resetLink)), false);
+
+  // It stays unusable when the link runs out unused. The link lives 30 minutes.
+  assert.equal(first.expiresAt.getTime(), nowMillis() + 1_800_000);
+  advance(1800);
+  expectError(await resetPassword(A, org.slug, tokenOf(first.resetLink), NEW_PW), 400, "invalid_token");
+  expectError(await login(A, org.slug, owner.email, owner.password), 401, "invalid_credentials");
+
+  // The command can be run again. Its link sets a new password, once.
+  const second = await runRecoverOwner({ slug: org.slug }, local, clock);
+  assert.equal((await resetPassword(A, org.slug, tokenOf(second.resetLink), NEW_PW)).statusCode, 200);
+  expectError(await resetPassword(A, org.slug, tokenOf(second.resetLink), "one-more-long-passphrase-for-reset-9"), 400, "invalid_token");
+  expectError(await login(A, org.slug, owner.email, owner.password), 401, "invalid_credentials");
+
+  // The new password logs in, and the first thing asked for is a second factor.
+  const back = await loginSession(A, org.slug, owner.email, NEW_PW);
+  assert.equal(back.scope, "enroll_only");
+  assert.equal((await enroll(A, back)).session.scope, "full");
+});
+
+test("finding 8b: the link forces enrollment even where the organisation does not require a second factor", { timeout: 120_000 }, async () => {
+  const local = testConfig({ DEPLOYMENT_MODE: "local" });
+  const { org, owner } = await orgWithEnrolledOwner(A, sentA, "recover-optional-org", { mfaRequired: false });
+  await addUser(A, sentA, owner.session, org.slug, "mate@recover-optional.test", "member");
+
+  const out = await runRecoverOwner({ slug: org.slug }, local, clock);
+  assert.equal((await resetPassword(A, org.slug, tokenOf(out.resetLink), NEW_PW)).statusCode, 200);
+
+  // The organisation's policy would give a full session. The recovered owner gets one that can
+  // only enroll.
+  const back = await loginSession(A, org.slug, owner.email, NEW_PW);
+  assert.equal(back.scope, "enroll_only");
+  expectError(await A.inject({ method: "GET", url: "/users", headers: sess(back, false) }), 403, "mfa_enrollment_required");
+  expectError(await invite(A, back, "new@recover-optional.test", "member"), 403, "mfa_enrollment_required");
+  // Logging in again does not get round it.
+  assert.equal((await loginSession(A, org.slug, owner.email, NEW_PW)).scope, "enroll_only");
+  // Nobody else in the organisation is affected.
+  assert.equal((await loginSession(A, org.slug, "mate@recover-optional.test", ALT_PW)).scope, "full");
+
+  // Enrolling ends it: a full session, and the account follows the organisation's policy again.
+  const enrolled = await enroll(A, back);
+  assert.equal(enrolled.session.scope, "full");
+  assert.equal((await A.inject({ method: "GET", url: "/users", headers: sess(enrolled.session, false) })).statusCode, 200);
+  assert.deepEqual(
+    await rows(org.tenantId, "SELECT mfa_enrollment_required_at FROM users WHERE tenant_id = $1 AND id = $2", [org.tenantId, owner.userId]),
+    [{ mfa_enrollment_required_at: null }],
+  );
 });

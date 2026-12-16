@@ -79,8 +79,9 @@ export function authRoutes(deps: AuthDeps): FastifyPluginAsyncZod {
             id: string;
             password_hash: string | null;
             status: string;
+            must_enroll: boolean;
           }>(
-            `SELECT id, password_hash, status
+            `SELECT id, password_hash, status, mfa_enrollment_required_at IS NOT NULL AS must_enroll
                FROM users
               WHERE tenant_id = $1 AND email = $2`,
             [tenant.id, normalizedEmail],
@@ -278,7 +279,9 @@ export function authRoutes(deps: AuthDeps): FastifyPluginAsyncZod {
           return reply.status(200).send({ status: "mfa_required" });
         }
 
-        const scope = policy.mfa_required ? "enroll_only" : "full";
+        // No second factor. Where one is required, by the organisation's policy or of this
+        // account after an owner recovery, the session can only enroll.
+        const scope = policy.mfa_required || user.must_enroll ? "enroll_only" : "full";
 
         const created = await withTenant(tenant.id, async (db) => {
           await stillTheSameAccount(db);

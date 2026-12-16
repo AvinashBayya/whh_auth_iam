@@ -4,6 +4,11 @@
 // Local deployments only: whoever can run this already controls the server and the database.
 // In hosted mode nothing is built; the manual procedure is docs/runbooks/owner-recovery.md.
 // Contract: docs/api/stage-2-contract.md section 7.
+//
+// In one transaction the command removes the second factor, ends every session, makes the old
+// password unusable and stores a one-time link (30 minutes, single use). From then on the link
+// is the only way in: it sets a new password, and the account must then set up a second factor
+// before it can do anything else, whatever the organisation's policy says.
 import { randomBytes } from "node:crypto";
 import type { AppConfig } from "../../../../packages/core/src/config.ts";
 import { hashToken } from "../db/auth-context.ts";
@@ -87,6 +92,15 @@ export async function runRecoverOwner(
     if (locked.rowCount !== 1) throw new Error("That account changed while this command was running. Run it again.");
 
     await deleteSecondFactor(db, { tenantId: tenant.id, userId: target.id });
+    // The old password stops working here, not when the link is used: otherwise whoever knows
+    // it could log in first and set up their own authenticator. NULL matches no password. A
+    // login already in flight with the old password is refused when it re-reads the row.
+    // The account must enroll again even where the organisation does not require it.
+    await db.query(
+      `UPDATE users SET password_hash = NULL, mfa_enrollment_required_at = $3, updated_at = now()
+        WHERE id = $1 AND tenant_id = $2`,
+      [target.id, tenant.id, now],
+    );
     const revoked = await revokeUserSessions(db, tenant.id, target.id, "owner_recovery");
     await consumeUserChallenges(db, tenant.id, target.id, now);
     await db.query(
@@ -100,7 +114,7 @@ export async function runRecoverOwner(
     // No actor: this was done by whoever operates the server, not by a signed-in user.
     await auditInTx(db, tenant.id, {
       actorUserId: null, action: "owner.recover", resourceType: "user", resourceId: target.id,
-      outcome: "success", metadata: { via: "cli", sessions_revoked: revoked },
+      outcome: "success", metadata: { via: "cli", sessions_revoked: revoked, password_cleared: true },
     });
     return target;
   });

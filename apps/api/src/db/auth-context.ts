@@ -14,7 +14,10 @@ export type AuthContext = {
   mfaVerifiedAt: Date | null; authTime: Date; idleExpiresAt: Date; absoluteExpiresAt: Date;
   /** The user has a CONFIRMED second factor right now (read in this request's transaction). */
   hasConfirmedMfa: boolean;
-  /** The organisation's policy requires a second factor right now. */
+  /**
+   * A second factor is required of this user right now: by the organisation's policy, or of this
+   * account alone after an owner recovery (users.mfa_enrollment_required_at).
+   */
   mfaRequired: boolean;
 };
 
@@ -53,7 +56,8 @@ export async function withAuth<T>(
       `SELECT u.role, u.status,
               EXISTS (SELECT 1 FROM mfa_enrollments m
                        WHERE m.tenant_id = u.tenant_id AND m.user_id = u.id AND m.confirmed_at IS NOT NULL) AS has_mfa,
-              COALESCE((SELECT p.mfa_required FROM tenant_policies p WHERE p.tenant_id = u.tenant_id), TRUE) AS mfa_required
+              (COALESCE((SELECT p.mfa_required FROM tenant_policies p WHERE p.tenant_id = u.tenant_id), TRUE)
+               OR u.mfa_enrollment_required_at IS NOT NULL) AS mfa_required
          FROM users u WHERE u.id = $1 AND u.tenant_id = $2`,
       [s.user_id, s.tenant_id])).rows[0];
     if (!u || u.status !== "active") return UNAUTHENTICATED;
