@@ -26,12 +26,12 @@ request from `stage-2` to `main` is open for the owner to review.
 | `stage2.decisions.test.ts` (the owner's decisions) | 18 of 18 pass |
 | `stage2.overlap.test.ts` (lock order, deadlock) | 5 of 5 pass |
 | `stage2.review.test.ts` (fixes after the first review) | 6 of 6 pass |
-| `stage2.review2.test.ts` (decisions on the second review) | 10 of 10 pass |
+| `stage2.review2.test.ts` (decisions on the second review) | 11 of 11 pass |
 | `stage2.smtp.test.ts` | 5 of 5 pass |
 | `npm audit --audit-level=high` | 0 vulnerabilities |
 | CI on GitHub | See "What was run" |
 
-Every number above is from a run made in the session that wrote this report, on commit `0cc32f4`,
+Every number above is from a run made in the session that wrote this report, on commit `d52eac1`,
 which has all the code and tests. Nothing is reported as passing that was not run.
 
 Four things the owner should read first:
@@ -423,10 +423,30 @@ One thing was done for R3-1, in the runbook's wording only: psql now stops at th
 and the operator is told to make a new token after any failed run. The token still travels in
 the statement text.
 
+## A CI failure on a documents-only commit, and what it showed
+
+CI run 49780112217 on commit `d7480c3` failed. That commit changed only this report. The
+failure was acceptance test 7, in the first of the two full runs of that job: `17 !== 18`
+events with reason `replayed_code`. The same code had passed in CI one commit earlier and in
+every local run.
+
+The cause was in the code, not in CI. Test 7 sends one right code on 16 challenges at the same
+moment. One wins; the other 15 are refused as replays. Since finding 2, each refused replay
+counted toward the ten. When ten of them had been counted before the last request reserved its
+attempt, the account was marked "password compromised" in the middle of the burst, and that
+last request was refused for that reason instead. It depended on timing, so it showed rarely.
+Outside the test it means a client that sends one right code many times could block its own
+user.
+
+Fix, commit `d52eac1`, decision 64: a code that was right when compared but could not be
+used counts toward the 15-minute lock only. Test `replay` was written first and failed on the
+old code (`401 !== 200`: after ten replays the password was refused). It is deterministic. The
+third reviewer did not see this change; it was made after that review.
+
 ## Decisions made
 
-All are recorded in `docs/DECISIONS.md` with their reasons (numbers 19 to 63). 44 to 56 were
-added after the owner's first decisions and 57 to 63 after the second; 43 is replaced by 44.
+All are recorded in `docs/DECISIONS.md` with their reasons (numbers 19 to 64). 44 to 56 were
+added after the owner's first decisions and 57 to 64 after the second; 43 is replaced by 44.
 
 | # | Decision |
 |---|---|
@@ -478,6 +498,8 @@ added after the owner's first decisions and 57 to 63 after the second; 43 is rep
 **Not verified**
 
 - **The five findings of the third review** are not fixed.
+- **The last fix (decision 64) has had no independent review.** It was made after the third
+  review, in answer to the CI failure described above.
 - **The hosted runbook was not run in psql.** The tests execute its SQL block with the values
   filled in by the test; the `\set` lines, the `openssl` command and `\echo` were not run.
 - **Sending through a real mail provider.** `smtp 1` to `5` use a local SMTP stub with a
@@ -509,39 +531,27 @@ added after the owner's first decisions and 57 to 63 after the second; 43 is rep
 
 ## What was run
 
-On commit `0cc32f4`, in this session:
+On commit `d52eac1`, in this session:
 
 | Command | Output |
 |---|---|
-| `npm test` | Exit 0. "ALL TESTS PASS", "CONFIG TESTS PASS", "NO-OUTSIDE-CALLS CHECK PASSED", type check clean |
-| `node scripts/db-test.mjs` (what `npm run test:db` runs) | Exit 0. Migrations `001` to `007` applied. "ALL AUDIT TAMPER TESTS PASSED", "ALL RLS ISOLATION TESTS PASSED". 13, 23, 2, 4, 10, 28, 18, 5, 6, 10 and 5 pass; 0 fail, 0 cancelled |
-| `node scripts/db-test.mjs --only=stage2.review2.test.ts`, before the changes | 0 of 10 pass |
+| `npm test` | Exit 0. "ALL TESTS PASS", "CONFIG TESTS PASS", "NO-OUTSIDE-CALLS CHECK PASSED (32 source files, 6 runtime dependency)", type check clean |
+| `node scripts/db-test.mjs` (what `npm run test:db` runs) | Exit 0. Migrations `001` to `007` applied. Both SQL test files passed. 13, 23, 2, 4, 10, 28, 18, 5, 6, 11 and 5 pass; 0 fail, 0 cancelled |
+| `node scripts/db-test.mjs --only=stage2.acceptance.test.ts`, three more times | 28 of 28 each time |
+| `node scripts/db-test.mjs --only=stage2.review2.test.ts`, before the second review's changes | 0 of 10 pass |
+| Test `replay`, before its fix | Failed: `401 !== 200` |
 
-Before the four existing tests were updated, the same suite showed exactly those four failing
-(acceptance 24 and 25, `finding 2a`, `finding 2c`) and nothing else. The commits after `0cc32f4`
-change documents only; after the runbook's wording was changed, `r2-1c` was run again and passed.
+Before the four existing tests were updated for the second review's decisions, the suite showed
+exactly those four failing (acceptance 24 and 25, `finding 2a`, `finding 2c`) and nothing else.
 
-Earlier in the session, on `67aa42b` (before the second review's decisions), both suites passed
-and CI run 49774564520 on `2da9512` succeeded.
+CI on GitHub (`.github/workflows/ci.yml`), in order:
 
-CI on GitHub (`.github/workflows/ci.yml`), run 49779673541 on commit `3ba8a48`: success, every
-step. That commit has all the code and tests; the only change after it is this section. The
-whole log (1,448 lines) was read:
+| Run | Commit | Result |
+|---|---|---|
+| 49774564520 | `2da9512` (before the second review's decisions) | Success |
+| 49779673541 | `3ba8a48` (the second review's decisions) | Success |
+| 49780112217 | `d7480c3` (a change to this report only) | **Failed**: acceptance test 7, see above |
+| 49781203676 | `d52eac1` (the fix; all code and tests) | Success, every step. Whole log read (1,449 lines): migrations `001` to `007`; the same counts as above, under both database owners; 0 fail, 0 cancelled, 0 skipped; `npm audit` found 0 vulnerabilities; only the known warnings |
 
-| CI step | Output |
-|---|---|
-| Unit tests, no-outside-calls check, type check | "ALL TESTS PASS", "CONFIG TESTS PASS", "NO-OUTSIDE-CALLS CHECK PASSED (32 source files, 6 runtime dependency)" |
-| `npm run test:db`, non-superuser owner | Migrations `001` to `007` applied; both SQL test files passed; 13, 23, 2, 4, 10, 28, 18, 5, 6, 10 and 5 pass, 0 fail, 0 cancelled, 0 skipped |
-| Stage 1 acceptance tests, standalone | 23 of 23 |
-| Stage 2 acceptance tests, standalone | 28 of 28 |
-| `npm run test:db`, superuser owner | The same counts |
-| Migration by an owner that did not create the runtime role | Warned, and applied `001` to `007` |
-| Dependency audit | "found 0 vulnerabilities" |
-
-Warnings in the log, none of them a failure:
-
-- GitHub: `actions/setup-node@v4` targets Node 20, which is deprecated, and is run on Node 24.
-- Node, in `stage2.smtp.test.ts`: "Setting the NODE_TLS_REJECT_UNAUTHORIZED environment variable
-  to '0' makes TLS connections … insecure". The test sets it on purpose, to show that the mail
-  transport still verifies the certificate.
-- Node deprecation notices from the runner's own tooling (`punycode`, `url.parse()`).
+The commit that adds this table changes only this file, so its own CI result cannot be written
+here. It is stated on the pull request.
