@@ -97,7 +97,7 @@ export async function buildApp(opts: BuildAppOptions) {
   await app.register(mfaRoutes({ config: cfg, mailer, clock }));
   await app.register(passwordRoutes({ config: cfg, mailer, blocklist, dummyHash, clock }));
   await app.register(invitationRoutes({ config: cfg, mailer, blocklist }));
-  await app.register(userRoutes(cfg));
+  await app.register(userRoutes({ config: cfg, mailer, clock }));
 
   return app;
 }

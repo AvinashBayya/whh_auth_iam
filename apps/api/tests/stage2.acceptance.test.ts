@@ -731,6 +731,77 @@ test("16. using a recovery code sends the notification email", async () => {
 });
 
 // ------------------------------------------------------------------------------------------
+// Step-up
+// ------------------------------------------------------------------------------------------
+
+test("17. a sensitive action needs fresh step-up: refused without it, allowed after it, refused again when the window passes", async () => {
+  // The policy does not require MFA here, so that removing MFA can be probed as well.
+  const org = await createOrg(A, sentA, { slug: "stepup-org", mfaRequired: false });
+  const plain = await loginSession(A, org.slug, org.ownerEmail, org.ownerPassword);
+  assert.equal(plain.scope, "full");
+  expectError(await stepUp(A, plain, "123456"), 409, "mfa_not_enrolled");
+  await addUser(A, sentA, plain, org.slug, "mate@stepup.test", "member");
+  const mateId = await userIdByEmail(org.tenantId, "mate@stepup.test");
+
+  const { secret, session: enrolledSession } = await enroll(A, plain);
+  let s = enrolledSession;
+  assert.equal((await regenerate(A, s)).statusCode, 200, "enrolling counts as a fresh check");
+
+  const sensitive: [string, () => Promise<Res>][] = [
+    ["mfa.recovery_codes.regenerate", () => regenerate(A, s)],
+    ["mfa.totp.start", () => startTotp(A, s)],
+    ["mfa.totp.remove", () => removeMfa(A, s)],
+    ["auth.password.change", () => changePassword(A, s, org.ownerPassword, NEW_PW)],
+    ["mfa.reset", () => resetMfaOf(A, s, mateId)],
+  ];
+
+  advance(301);
+  const untouched = await factorSnapshot(org.tenantId, s.userId);
+  for (const [action, call] of sensitive) {
+    expectError(await call(), 403, "step_up_required");
+    assert.ok(hasAudit(await auditOf(org.tenantId), "auth.step_up.required", "failure", { action }), action);
+  }
+  assert.deepEqual(await factorSnapshot(org.tenantId, s.userId), untouched, "a refused action changes nothing");
+
+  // A wrong code is not a step-up.
+  expectError(await stepUp(A, s, wrongCode(secret)), 401, "mfa_verification_failed");
+  expectError(await regenerate(A, s), 403, "step_up_required");
+
+  const code = freshCode(secret);
+  const up = await stepUp(A, s, code);
+  assert.equal(up.statusCode, 200, up.body);
+  assert.deepEqual(up.json(), { status: "verified", mfa_verified_at: nowIso() });
+  assert.equal((await A.inject({ method: "GET", url: "/me", headers: { cookie: `sid=${s.cookie}` } })).json().session.mfa_verified_at, nowIso());
+  expectError(await stepUp(A, s, code), 401, "mfa_verification_failed"); // the same code again
+
+  assert.equal((await regenerate(A, s)).statusCode, 200);
+  assert.equal((await startTotp(A, s)).statusCode, 200);
+  assert.equal((await resetMfaOf(A, s, mateId)).statusCode, 204);
+
+  advance(300);
+  assert.equal((await regenerate(A, s)).statusCode, 200, "still fresh at exactly five minutes");
+  advance(1);
+  for (const [, call] of sensitive) expectError(await call(), 403, "step_up_required");
+
+  // Step up once more for the two actions not yet shown to work.
+  assert.equal((await stepUp(A, s, freshCode(secret))).statusCode, 200);
+  const changed = await changePassword(A, s, org.ownerPassword, NEW_PW);
+  assert.equal(changed.statusCode, 200, changed.body);
+  s = await whoAmI(A, cookieFrom(changed.headers["set-cookie"], "sid")!);
+  assert.equal((await removeMfa(A, s)).statusCode, 204, "the rotated session keeps its second-factor time");
+  assert.deepEqual((await getMfa(A, s)).json(), {
+    mfa_required: false, totp: { enrolled: false, confirmed_at: null, pending: false }, recovery_codes_remaining: 0,
+  });
+  expectError(await stepUp(A, s, freshCode(secret)), 409, "mfa_not_enrolled");
+  assert.equal(mailsOf(sentA, "mfa_removed", org.ownerEmail).length, 1);
+
+  // While the organisation requires MFA, a user cannot remove their own.
+  const { org: strict, owner } = await orgWithEnrolledOwner(A, sentA, "stepup-strict");
+  expectError(await removeMfa(A, owner.session), 403, "mfa_required_by_policy");
+  assert.equal((await factorSnapshot(strict.tenantId, owner.userId)).enr.length, 1);
+});
+
+// ------------------------------------------------------------------------------------------
 // Passwords
 // ------------------------------------------------------------------------------------------
 
@@ -933,4 +1004,115 @@ test("21. changing the password revokes the user's other sessions and rotates th
   assert.equal(await isAlive(A, owner.session.cookie), false);
   // The second factor is still required with the new password.
   await mfaLogin(A, org2.slug, owner.email, NEW_PW, owner.secret);
+});
+
+// ------------------------------------------------------------------------------------------
+// Admin reset and recovery
+// ------------------------------------------------------------------------------------------
+
+test("22. role rules: an admin cannot reset an admin or an owner; nobody can reset themselves; a member cannot reset anyone", async () => {
+  const { org, owner } = await orgWithEnrolledOwner(A, sentA, "roles-org");
+  const admin1 = await colleague(A, sentA, owner.session, org, "admin1@roles.test", "admin");
+  const admin2 = await colleague(A, sentA, owner.session, org, "admin2@roles.test", "admin");
+  const member = await colleague(A, sentA, owner.session, org, "member1@roles.test", "member");
+  const member2 = await colleague(A, sentA, owner.session, org, "member2@roles.test", "member");
+  const auditor = await colleague(A, sentA, owner.session, org, "auditor1@roles.test", "auditor");
+  const owner2 = await colleague(A, sentA, owner.session, org, "second@roles.test", "admin");
+  await rows(org.tenantId, "UPDATE users SET role = 'owner' WHERE id = $1", [owner2.userId]);
+
+  // Everyone acting below has a fresh second-factor check, so only the role rules decide.
+  const everyone = [owner, admin1, admin2, member, member2, auditor, owner2];
+  const fresh = async () => { for (const p of [owner, admin1, member, auditor]) assert.equal((await stepUp(A, p.session, freshCode(p.secret))).statusCode, 200); };
+  await fresh();
+  const snapshot = async () => Promise.all(everyone.map((p) => factorSnapshot(org.tenantId, p.userId)));
+  const before = await snapshot();
+
+  const refusals: [string, Signed, string][] = [
+    ["member → member", member.session, member2.userId],
+    ["member → auditor", member.session, auditor.userId],
+    ["member → admin", member.session, admin1.userId],
+    ["member → owner", member.session, owner.userId],
+    ["member → self", member.session, member.userId],
+    ["auditor → member", auditor.session, member.userId],
+    ["admin → admin", admin1.session, admin2.userId],
+    ["admin → owner", admin1.session, owner.userId],
+    ["admin → self", admin1.session, admin1.userId],
+    ["owner → self", owner.session, owner.userId],
+  ];
+  for (const [name, actor, target] of refusals) expectError(await resetMfaOf(A, actor, target), 403, "forbidden");
+  assert.deepEqual(await snapshot(), before, "a refused reset changes nothing");
+
+  const audit = await auditOf(org.tenantId);
+  assert.equal(countAudit(audit, "mfa.reset", "failure", "role"), 2, "admin → admin and admin → owner");
+  assert.equal(countAudit(audit, "mfa.reset", "failure", "self"), 2, "admin → self and owner → self");
+  assert.equal(countAudit(audit, "mfa.reset", "success"), 0);
+
+  expectError(await resetMfaOf(A, owner.session, randomUUID()), 404, "not_found");
+  expectError(await resetMfaOf(A, owner.session, "not-a-uuid"), 400, "invalid_request");
+  expectError(await A.inject({ method: "POST", url: `/users/${member.userId}/mfa/reset`, headers: { cookie: `sid=${owner.session.cookie}`, origin: ORIGIN } }), 403, "csrf_failed");
+  expectError(await A.inject({ method: "POST", url: `/users/${member.userId}/mfa/reset`, headers: { origin: ORIGIN } }), 401, "unauthenticated");
+
+  // What the rules allow.
+  const allowed: [string, Signed, typeof member][] = [
+    ["admin → member", admin1.session, member2],
+    ["admin → auditor", admin1.session, auditor],
+    ["owner → admin", owner.session, admin2],
+    ["owner → owner", owner.session, owner2],
+    ["owner → member", owner.session, member],
+  ];
+  for (const [name, actor, target] of allowed) {
+    assert.equal((await resetMfaOf(A, actor, target.userId)).statusCode, 204, name);
+    const gone = await factorSnapshot(org.tenantId, target.userId);
+    assert.deepEqual([gone.enr.length, gone.pend.length, gone.codes.length], [0, 0, 0], name);
+  }
+  // Without fresh step-up the answer does not depend on the target at all.
+  advance(301);
+  expectError(await resetMfaOf(A, owner.session, admin1.userId), 403, "step_up_required");
+  expectError(await resetMfaOf(A, owner.session, randomUUID()), 403, "step_up_required");
+  assert.equal((await factorSnapshot(org.tenantId, admin1.userId)).enr.length, 1);
+});
+
+test("23. after a reset the target's sessions are dead and their next login is enroll_only", async () => {
+  const { org, owner } = await orgWithEnrolledOwner(A, sentA, "wipe-org");
+  const target = await colleague(A, sentA, owner.session, org, "target@wipe.test", "member");
+  const second = await mfaLogin(A, org.slug, target.email, target.password, target.secret);
+  const pendingStart = await startTotp(A, second); // a replacement in progress is wiped too
+  assert.equal(pendingStart.statusCode, 200);
+  const openChallenge = await passwordStep(A, org.slug, target.email, target.password);
+  const ownerBefore = await factorSnapshot(org.tenantId, owner.userId);
+
+  assert.equal((await stepUp(A, owner.session, freshCode(owner.secret))).statusCode, 200);
+  const ownerFresh = await factorSnapshot(org.tenantId, owner.userId);
+  const reset = await resetMfaOf(A, owner.session, target.userId);
+  assert.equal(reset.statusCode, 204, reset.body);
+
+  assert.equal(await isAlive(A, target.session.cookie), false);
+  assert.equal(await isAlive(A, second.cookie), false);
+  const wiped = await factorSnapshot(org.tenantId, target.userId);
+  assert.deepEqual([wiped.enr.length, wiped.pend.length, wiped.codes.length], [0, 0, 0]);
+  assert.deepEqual([...new Set(wiped.sessions.filter((s) => s.revoked_reason !== "rotated").map((s) => s.revoked_reason))], ["mfa_reset"]);
+  assert.equal(wiped.sessions.filter((s) => s.revoked_at === null).length, 0);
+  assert.deepEqual(await factorSnapshot(org.tenantId, owner.userId), ownerFresh, "the administrator's own factor and sessions are untouched");
+  assert.equal(ownerBefore.enr.length, 1);
+  assert.equal(mailsOf(sentA, "mfa_reset", target.email).length, 1, "the target is told");
+  const event = (await auditOf(org.tenantId)).find((r) => r.action === "mfa.reset" && r.outcome === "success")!;
+  assert.equal(event.actor_user_id, owner.userId);
+  assert.deepEqual([event.resource_type, event.resource_id], ["user", target.userId]);
+  assert.deepEqual(event.metadata, { target_role: "member", sessions_revoked: 2 });
+
+  // A login that was half-way through cannot be finished with the old code or an old recovery code.
+  expectError(await verify(A, org.slug, openChallenge, { code: freshCode(target.secret) }), 401, "mfa_verification_failed");
+  expectError(await verify(A, org.slug, openChallenge, { recovery_code: target.recoveryCodes[0] }), 401, "mfa_verification_failed");
+
+  // Next login: password only, a session that can do nothing but enroll.
+  const next = await login(A, org.slug, target.email, target.password);
+  assert.equal(next.statusCode, 200, next.body);
+  assert.equal(next.json().status, "authenticated");
+  assert.equal(next.json().session.scope, "enroll_only");
+  const limited = await whoAmI(A, cookieFrom(next.headers["set-cookie"], "sid")!);
+  assert.equal(limited.scope, "enroll_only");
+  expectError(await A.inject({ method: "GET", url: "/me/sessions", headers: { cookie: `sid=${limited.cookie}` } }), 403, "mfa_enrollment_required");
+  const again = await enroll(A, limited);
+  assert.equal(again.session.scope, "full");
+  assert.notEqual(again.secret, target.secret);
 });
