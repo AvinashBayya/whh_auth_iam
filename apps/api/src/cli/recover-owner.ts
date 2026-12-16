@@ -62,8 +62,7 @@ export async function runRecoverOwner(
     const owners = (await db.query<{ id: string; email: string }>(
       `SELECT id, email FROM users
         WHERE tenant_id = $1 AND role = 'owner' AND status = 'active'
-        ORDER BY email
-        FOR UPDATE`,
+        ORDER BY email`,
       [tenant.id],
     )).rows;
 
@@ -78,6 +77,14 @@ export async function runRecoverOwner(
     } else {
       throw new Error(`This organisation has ${owners.length} active owners. Say which one with --email.`);
     }
+
+    // The one user row this transaction locks, and its first lock (tenant-db.ts rule 6). Read
+    // again under the lock: the account must still be an active owner.
+    const locked = await db.query(
+      "SELECT 1 FROM users WHERE id = $1 AND tenant_id = $2 AND role = 'owner' AND status = 'active' FOR NO KEY UPDATE",
+      [target.id, tenant.id],
+    );
+    if (locked.rowCount !== 1) throw new Error("That account changed while this command was running. Run it again.");
 
     await deleteSecondFactor(db, { tenantId: tenant.id, userId: target.id });
     const revoked = await revokeUserSessions(db, tenant.id, target.id, "owner_recovery");

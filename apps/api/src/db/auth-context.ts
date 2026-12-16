@@ -1,7 +1,8 @@
 // Request authentication. TESTED by apps/api/tests/db.integration.test.ts.
 // Pipeline: cookie token -> auth_session_lookup() (the only way to find a session before the tenant
-// is known) -> tenant from that row -> tenant must be active -> load the user INSIDE withTenant()
-// -> run the handler INSIDE the same tenant transaction.
+// is known) -> tenant from that row -> tenant must be active -> slide the idle expiry (its own
+// short transaction) -> load the user INSIDE withTenant() -> run the handler INSIDE the same
+// tenant transaction.
 import { createHash } from "node:crypto";
 import type { PoolClient } from "pg";
 import { pool, withTenant } from "./tenant-db.ts";
@@ -31,6 +32,22 @@ export async function withAuth<T>(
   if (!s) return UNAUTHENTICATED;
   const t = (await pool.query("SELECT status FROM tenants WHERE id = $1", [s.tenant_id])).rows[0];
   if (!t || t.status !== "active") return UNAUTHENTICATED;
+  // Slide idle_expires_at forward at most once per minute per session, for an active user only.
+  // This is its OWN short transaction and it has ended before the handler's begins. A handler's
+  // transaction must not start out holding its session row: it may need a user row next, and
+  // the lock order is user row first, session rows after (tenant-db.ts rule 6).
+  const refreshed = await withTenant(s.tenant_id, async (db) => (await db.query<{ idle_expires_at: Date }>(
+    `UPDATE sessions s
+        SET last_seen_at = now(),
+            idle_expires_at = LEAST(now() + make_interval(secs => p.session_idle_seconds), s.absolute_expires_at)
+       FROM tenant_policies p
+      WHERE s.id = $1 AND s.tenant_id = $2 AND p.tenant_id = $2
+        AND s.revoked_at IS NULL
+        AND s.last_seen_at <= now() - interval '60 seconds'
+        AND EXISTS (SELECT 1 FROM users u WHERE u.id = s.user_id AND u.tenant_id = s.tenant_id AND u.status = 'active')
+     RETURNING s.idle_expires_at`,
+    [s.id, s.tenant_id],
+  )).rows[0]);
   return withTenant(s.tenant_id, async (db) => {
     const u = (await db.query(
       `SELECT u.role, u.status,
@@ -40,17 +57,6 @@ export async function withAuth<T>(
          FROM users u WHERE u.id = $1 AND u.tenant_id = $2`,
       [s.user_id, s.tenant_id])).rows[0];
     if (!u || u.status !== "active") return UNAUTHENTICATED;
-    // Slide idle_expires_at forward at most once per minute per session.
-    const refreshed = (await db.query<{ idle_expires_at: Date }>(
-      `UPDATE sessions s
-          SET last_seen_at = now(),
-              idle_expires_at = LEAST(now() + make_interval(secs => p.session_idle_seconds), s.absolute_expires_at)
-         FROM tenant_policies p
-        WHERE s.id = $1 AND s.tenant_id = $2 AND p.tenant_id = $2
-          AND s.last_seen_at <= now() - interval '60 seconds'
-       RETURNING s.idle_expires_at`,
-      [s.id, s.tenant_id],
-    )).rows[0];
     return handler({
       tenantId: s.tenant_id,
       userId: s.user_id,

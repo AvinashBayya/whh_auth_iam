@@ -7,9 +7,10 @@
 import assert from "node:assert/strict";
 import { Writable } from "node:stream";
 import type { LightMyRequestResponse } from "fastify";
+import type { PoolClient } from "pg";
 import { base32Decode } from "../../../packages/core/src/base32.ts";
 import { totpAt } from "../../../packages/core/src/totp.ts";
-import { withTenant } from "../src/db/tenant-db.ts";
+import { pool, withTenant } from "../src/db/tenant-db.ts";
 import {
   ALT_PW, addUser, build, cookieFrom, createOrg, json, login, loginSession, ORIGIN, whoAmI,
   type App, type Org, type SentMail, type Signed,
@@ -262,3 +263,121 @@ export async function factorSnapshot(tenantId: string, userId: string) {
 
 export const isAlive = async (app: App, cookie: string): Promise<boolean> =>
   (await app.inject({ method: "GET", url: "/me", headers: { cookie: `sid=${cookie}` } })).statusCode === 200;
+
+// ---------- overlapping requests ----------
+//
+// Tests about two requests whose steps interleave make the interleaving happen on purpose. They
+// stop one request at one database statement, run or start the other, then let the first one go.
+// Nothing sleeps and nothing depends on timing.
+
+type Send = (...args: unknown[]) => Promise<unknown>;
+
+/**
+ * Put `onStatement` in front of every statement issued inside a withTenant()/withAuth()
+ * transaction from now until restore(). It is given the statement text, a function that sends
+ * that statement, and the connection's own query function. Whatever it returns or throws is what
+ * the code that issued the statement gets. pool.query() (one statement, no transaction) is not
+ * watched. One tap at a time.
+ */
+export function tapTransactions(
+  onStatement: (text: string, run: () => Promise<unknown>, send: Send) => Promise<unknown>,
+): { restore(): void } {
+  const connect = pool.connect.bind(pool) as unknown as (cb?: unknown) => Promise<PoolClient>;
+  const watched = new Set<PoolClient>();
+  let on = true;
+  (pool as unknown as { connect: unknown }).connect = (cb?: unknown) => {
+    if (cb) return connect(cb);
+    return connect().then((client) => {
+      if (!on || watched.has(client)) return client;
+      const send = client.query.bind(client) as unknown as Send;
+      watched.add(client);
+      (client as unknown as { query: unknown }).query = (...args: unknown[]) => {
+        const text = typeof args[0] === "string" ? args[0] : "";
+        return on ? onStatement(text, () => send(...args), send) : send(...args);
+      };
+      return client;
+    });
+  };
+  return {
+    restore(): void {
+      on = false;
+      delete (pool as unknown as { connect?: unknown }).connect;
+      for (const c of watched) delete (c as unknown as { query?: unknown }).query;
+    },
+  };
+}
+
+/**
+ * Stop the next transaction statement whose text matches `match` (and for which `when` is true)
+ * just before it is sent, and keep the request that issued it waiting there until release().
+ */
+export function holdStatement(match: RegExp, when: () => Promise<boolean> = async () => true) {
+  let armed = true;
+  let asking = false; // true while `when` runs its own queries, so they are not watched themselves
+  let open!: () => void;
+  const opened = new Promise<void>((resolve) => { open = resolve; });
+  let hit!: () => void;
+  const reached = new Promise<void>((resolve) => { hit = resolve; });
+  const tap = tapTransactions(async (text, run) => {
+    if (armed && !asking && match.test(text)) {
+      asking = true;
+      let stop: boolean;
+      try { stop = await when(); } finally { asking = false; }
+      if (stop && armed) {
+        armed = false;
+        hit();
+        await opened;
+      }
+    }
+    return run();
+  });
+  return {
+    /** Resolves when `request` is waiting at the held statement. Fails if it finishes without getting there. */
+    reachedBy(request: Promise<Res>): Promise<void> {
+      return Promise.race([
+        reached,
+        request.then((res) => { throw new Error(`the request finished (${res.statusCode}) without reaching the held statement`); }),
+      ]);
+    },
+    release(): void {
+      armed = false;
+      tap.restore();
+      open();
+    },
+  };
+}
+
+/**
+ * Make the next `times` transaction statements that match fail the way a deadlock victim fails.
+ * The statement is not sent; in its place PostgreSQL is asked to raise an error with SQLSTATE
+ * 40P01 (deadlock_detected), so the error object and the aborted transaction are the real thing.
+ */
+export function failAsDeadlockVictim(match: RegExp, times: number) {
+  let left = times;
+  let injected = 0;
+  const tap = tapTransactions(async (text, run, send) => {
+    if (left > 0 && match.test(text)) {
+      left--;
+      injected++;
+      return send("DO $$ BEGIN RAISE EXCEPTION 'deadlock detected (raised by the test)' USING ERRCODE = '40P01'; END $$");
+    }
+    return run();
+  });
+  return { injected: (): number => injected, restore: (): void => tap.restore() };
+}
+
+/**
+ * "blocked" as soon as any database session is waiting for a lock; "done" if `request` finishes
+ * first. Asks PostgreSQL in a loop; does not sleep.
+ */
+export async function blockedOrDone(request: Promise<unknown>): Promise<"blocked" | "done"> {
+  let done = false;
+  const mark = () => { done = true; };
+  void request.then(mark, mark);
+  for (;;) {
+    if (done) return "done";
+    const r = await pool.query("SELECT 1 FROM pg_locks WHERE NOT granted LIMIT 1");
+    if (r.rowCount) return "blocked";
+    await new Promise<void>((resolve) => setImmediate(resolve));
+  }
+}

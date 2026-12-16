@@ -43,12 +43,13 @@ export function userRoutes(deps: UserDeps): FastifyPluginAsyncZod {
             requireFreshStepUp(ctx, cfg, now, "mfa.reset");
 
             // Tenant-scoped by the session and by row level security: a user of another
-            // organisation is simply not there.
+            // organisation is simply not there. The target's row lock is the first lock this
+            // transaction takes (tenant-db.ts rule 6).
             const t = (await db.query<{ id: string; email: string; role: Role; slug: string }>(
               `SELECT u.id, u.email, u.role, tn.slug
                  FROM users u JOIN tenants tn ON tn.id = u.tenant_id
                 WHERE u.id = $1 AND u.tenant_id = $2
-                FOR UPDATE OF u`,
+                FOR NO KEY UPDATE OF u`,
               [targetId, ctx.tenantId],
             )).rows[0];
             if (!t) throw notFound();

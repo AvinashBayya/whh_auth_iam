@@ -121,24 +121,31 @@ export function signupRoutes(deps: SignupDeps): FastifyPluginAsyncZod {
             await withTenant(
               tenant.id,
               async (db) => {
-                const tokRes = await db.query<{
-                  id: string;
-                  user_id: string;
-                  expires_at: Date;
-                  used_at: Date | null;
-                  email: string;
-                }>(
-                  `SELECT evt.id, evt.user_id, evt.expires_at, evt.used_at, u.email
-                     FROM email_verification_tokens evt
-                     JOIN users u ON u.tenant_id = evt.tenant_id AND u.id = evt.user_id
-                    WHERE evt.tenant_id = $1 AND evt.token_hash = $2
-                    FOR UPDATE OF evt`,
+                // Whose token is it? Then that user's row lock BEFORE the token's: one lock order
+                // for every transaction (tenant-db.ts rule 6).
+                const found = (await db.query<{ user_id: string }>(
+                  "SELECT user_id FROM email_verification_tokens WHERE tenant_id = $1 AND token_hash = $2",
                   [tenant.id, tokenHash],
-                );
-                const row = tokRes.rows[0];
-                if (!row) {
+                )).rows[0];
+                if (!found) {
                   throw invalidToken();
                 }
+                const user = (await db.query<{ email: string }>(
+                  "SELECT email FROM users WHERE id = $1 AND tenant_id = $2 FOR NO KEY UPDATE",
+                  [found.user_id, tenant.id],
+                )).rows[0];
+                // Read again under the lock: the token may have been used while this request waited.
+                const tok = (await db.query<{ id: string; user_id: string; expires_at: Date; used_at: Date | null }>(
+                  `SELECT id, user_id, expires_at, used_at
+                     FROM email_verification_tokens
+                    WHERE tenant_id = $1 AND token_hash = $2 AND user_id = $3
+                    FOR UPDATE`,
+                  [tenant.id, tokenHash, found.user_id],
+                )).rows[0];
+                if (!user || !tok) {
+                  throw invalidToken();
+                }
+                const row = { ...tok, email: user.email };
                 if (row.used_at !== null) {
                   throw new TokenAuditError(row.user_id, row.id, "used");
                 }

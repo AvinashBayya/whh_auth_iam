@@ -9,7 +9,8 @@ import { after, before, test } from "node:test";
 import assert from "node:assert/strict";
 import { createHash, randomBytes } from "node:crypto";
 import type { PoolClient } from "pg";
-import { pool } from "../src/db/tenant-db.ts";
+import { pool, withTenant } from "../src/db/tenant-db.ts";
+import { consumeTotpStep } from "../src/security/mfa.ts";
 import { createDummyHash, loadBlocklist } from "../src/security/passwords.ts";
 import {
   cookieFrom, createOrg, json, login, loginSession, testConfig, whoAmI, type App, type SentMail, type Signed,
@@ -253,19 +254,32 @@ test("review 1c: a session that is ended while its own request is in flight is n
 // Finding 5. Login verification read the enrollment, matched the code in memory, and then ran
 // the replay statement by row id. A replacement keeps the row id, so a code from the OLD secret
 // that was matched just before the replacement committed still passed the replay statement.
+//
+// Two things stop that now, and both are checked here.
+//  - The lock order (contract 2.12): verification and the confirmation of a replacement both take
+//    the account's row lock first, so the replacement cannot be confirmed between "the code was
+//    matched" and "the step was recorded". (Before that rule this test held the verification at
+//    the statement after the match and confirmed the replacement there. A verification that has
+//    got that far now holds the account's lock and the confirmation waits for it, so the test
+//    holds the verification at its first statement instead.)
+//  - The replay statement itself refuses an enrollment whose secret has changed since it was read.
 test("review 5: a code from a replaced secret cannot finish a login that was in flight when the replacement was confirmed", { timeout: 60_000 }, async () => {
   const { org, owner } = await orgWithEnrolledOwner(A, sentA, "swap-org");
   const signedIn = await mfaLogin(A, org.slug, owner.email, owner.password, owner.secret);
   const challenge = await passwordStep(A, org.slug, owner.email, owner.password);
+  const who = { tenantId: org.tenantId, userId: owner.userId };
+  const enrollmentRow = async () => (await rows<{ id: string; secret_nonce: Buffer }>(org.tenantId,
+    "SELECT id, secret_nonce FROM mfa_enrollments WHERE tenant_id = $1 AND user_id = $2", [org.tenantId, owner.userId]))[0];
+  const oldRow = await enrollmentRow();
 
   // The old secret's code for the NEXT time step: accepted by the window, and later than the
   // step the replacement is about to record as used.
   const oldCode = codeFor(owner.secret, 1);
-  const hold = holdQuery(/UPDATE mfa_challenges SET consumed_at[\s\S]*expires_at/);
+  const hold = holdQuery(/SELECT email, status FROM users WHERE id = \$1 AND tenant_id = \$2 FOR NO KEY UPDATE/);
   let newSecret: string;
   try {
     const verifying = verify(A, org.slug, challenge, { code: oldCode });
-    await hold.reachedBy(verifying); // the code has been matched against the old secret
+    await hold.reachedBy(verifying); // its attempt is counted; it is about to take the account's lock
     const start = await startTotp(A, signedIn);
     assert.equal(start.statusCode, 200, start.body);
     newSecret = start.json().secret as string;
@@ -278,6 +292,23 @@ test("review 5: a code from a replaced secret cannot finish a login that was in 
     hold.release();
   }
   assert.equal(await liveSessions(org.tenantId, owner.userId), 1, "only the session that made the replacement");
+
+  // The replay statement on its own. The replacement kept the row and changed the secret.
+  const newRow = await enrollmentRow();
+  assert.equal(newRow.id, oldRow.id, "a replacement keeps the enrollment row");
+  assert.notDeepEqual(newRow.secret_nonce, oldRow.secret_nonce);
+  const laterStep = Math.floor(clock().getTime() / 30_000) + 5;
+  assert.equal(
+    await withTenant(org.tenantId, (db) => consumeTotpStep(db, who, oldRow, laterStep)), false,
+    "an enrollment read before the replacement records nothing");
+  // The same step IS accepted for the enrollment as it is now, so it was the changed secret that
+  // refused it. Rolled back, so the step stays unused.
+  const rolledBack = new Error("rolled back on purpose");
+  await assert.rejects(withTenant(org.tenantId, async (db) => {
+    assert.equal(await consumeTotpStep(db, who, newRow, laterStep), true);
+    throw rolledBack;
+  }), rolledBack);
+
   // The old secret is finished; the new one works.
   const again = await passwordStep(A, org.slug, owner.email, owner.password);
   advance(60);
@@ -295,7 +326,11 @@ test("review 6: a start that overlaps the first confirmation leaves no pending s
   assert.equal(first.statusCode, 200, first.body);
   const secret = first.json().secret as string;
 
-  const hold = holdQuery(/INSERT INTO mfa_pending_enrollments/);
+  // Held at its first statement, the account's row lock. (Before the lock order of contract 2.12
+  // this test held the start at its INSERT of the pending secret. A start that has got that far
+  // now holds the account's lock, and the confirmation simply waits for it: there is no overlap
+  // left to test at that point.)
+  const hold = holdQuery(/FROM users WHERE id = \$1 AND tenant_id = \$2 AND status = 'active' FOR NO KEY UPDATE/);
   let confirmed: Res;
   let second: Res;
   try {

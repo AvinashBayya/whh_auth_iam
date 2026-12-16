@@ -9,7 +9,7 @@ import { notify, type FullMailer } from "../email/mailer.ts";
 import { clearMfaCookieHeader, parseCookie, sessionCookieHeader } from "../http/cookies.ts";
 import { mfaNotEnrolled, mfaVerificationFailed, rateLimited } from "../http/errors.ts";
 import {
-  AuditedFailure, clientIp, clientUserAgent, mfaAccountRateLimit, requireAllowedOrigin, runWithAuth,
+  AuditedFailure, clientIp, clientUserAgent, lockOwnAccount, mfaAccountRateLimit, requireAllowedOrigin, runWithAuth,
   settleFailures, sha256Hex,
 } from "../http/guards.ts";
 import { codeBodySchema, mfaVerifyBodySchema, pathSlugParamsSchema } from "../http/schemas.ts";
@@ -178,7 +178,7 @@ export function mfaAuthRoutes(deps: MfaAuthDeps): FastifyPluginAsyncZod {
           async (ctx, db) => {
             const owner = { tenantId: ctx.tenantId, userId: ctx.userId };
             // The user's row lock first (see verify above).
-            await db.query("SELECT 1 FROM users WHERE id = $1 AND tenant_id = $2 FOR NO KEY UPDATE", [ctx.userId, ctx.tenantId]);
+            await lockOwnAccount(db, ctx);
             const enrollment = await loadConfirmedEnrollment(db, owner);
             if (!enrollment) throw mfaNotEnrolled();
             const now = clock();

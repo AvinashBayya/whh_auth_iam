@@ -2,7 +2,7 @@
 // Contract: docs/api/stage-2-contract.md sections 3 and 5.
 import type { FastifyPluginAsyncZod } from "fastify-type-provider-zod";
 import type { AppConfig } from "../../../../packages/core/src/config.ts";
-import { revokeUserSessions, rotateSession } from "../db/sessions.ts";
+import { loadPolicy, revokeUserSessions, rotateSession } from "../db/sessions.ts";
 import { auditInTx } from "../db/tenant-db.ts";
 import { notify, type FullMailer } from "../email/mailer.ts";
 import { sessionCookieHeader } from "../http/cookies.ts";
@@ -10,7 +10,8 @@ import {
   enrollmentNotPending, mfaNotEnrolled, mfaRequiredByPolicy, mfaVerificationFailed, unauthenticated,
 } from "../http/errors.ts";
 import {
-  AuditedFailure, clientIp, clientUserAgent, mfaAccountRateLimit, requireFreshStepUp, runWithAuth, settleFailures,
+  AuditedFailure, clientIp, clientUserAgent, lockOwnAccount, mfaAccountRateLimit, requireFreshStepUp, runWithAuth,
+  settleFailures,
 } from "../http/guards.ts";
 import { codeBodySchema } from "../http/schemas.ts";
 import type { Clock } from "../security/clock.ts";
@@ -59,9 +60,14 @@ export function mfaRoutes(deps: MfaDeps): FastifyPluginAsyncZod {
       const payload = await settleFailures(req, deps, () =>
         runWithAuth(req, cfg, { csrf: true, allowEnrollOnly: true }, async (ctx, db) => {
           const now = clock();
+          // The account's row lock first. A start and a confirmation for the same account now
+          // take turns, so "is there a confirmed second factor?" is read here, under the lock,
+          // and stays true until this transaction ends.
+          await lockOwnAccount(db, ctx);
+          const replacement = (await loadConfirmedEnrollment(db, ctx)) !== null;
           // Replacing an existing second factor is a sensitive action. A first enrollment is not:
           // there is no second factor to check yet.
-          if (ctx.hasConfirmedMfa) requireFreshStepUp(ctx, cfg, now, "mfa.totp.start");
+          if (replacement) requireFreshStepUp(ctx, cfg, now, "mfa.totp.start");
 
           const who = (await db.query<{ email: string; org: string }>(
             `SELECT u.email, t.name AS org FROM users u JOIN tenants t ON t.id = u.tenant_id
@@ -80,17 +86,9 @@ export function mfaRoutes(deps: MfaDeps): FastifyPluginAsyncZod {
                    key_version = EXCLUDED.key_version, expires_at = EXCLUDED.expires_at, created_at = now()`,
             [ctx.tenantId, ctx.userId, sealed.secret_ciphertext, sealed.secret_nonce, sealed.key_version, expiresAt],
           );
-          // "No second factor yet" was true when this request started. Look again now that the
-          // pending row is written: a first enrollment confirmed in between makes this a
-          // replacement after all, which needs step-up. The confirmation locks the pending row
-          // and this request writes it, so one of the two always sees the other. If this fails
-          // the transaction rolls back and no pending secret is left behind.
-          if (!ctx.hasConfirmedMfa && (await loadConfirmedEnrollment(db, ctx)) !== null) {
-            requireFreshStepUp(ctx, cfg, now, "mfa.totp.start");
-          }
           await auditInTx(db, ctx.tenantId, {
             actorUserId: ctx.userId, action: "mfa.totp.start", resourceType: "user", resourceId: ctx.userId,
-            outcome: "success", ip, userAgent: ua, metadata: { replacement: ctx.hasConfirmedMfa },
+            outcome: "success", ip, userAgent: ua, metadata: { replacement },
           });
 
           // Shown once. Not stored readable, not logged, not in the audit event above.
@@ -118,8 +116,10 @@ export function mfaRoutes(deps: MfaDeps): FastifyPluginAsyncZod {
                 outcome: "failure", metadata: { reason },
               });
 
-            // The row lock makes two confirmations of the same pending secret take turns; the
-            // second one finds the row gone.
+            // The account's row lock first, then the pending secret's. Two confirmations of the
+            // same pending secret take turns; the second one finds the row gone.
+            await lockOwnAccount(db, ctx);
+            const replacement = (await loadConfirmedEnrollment(db, ctx)) !== null;
             const pending = (await db.query<SealedRow & { id: string; expires_at: Date }>(
               `SELECT id, secret_ciphertext, secret_nonce, key_version, expires_at
                  FROM mfa_pending_enrollments
@@ -169,7 +169,7 @@ export function mfaRoutes(deps: MfaDeps): FastifyPluginAsyncZod {
             await auditInTx(db, ctx.tenantId, {
               actorUserId: ctx.userId, action: "mfa.totp.confirm", resourceType: "user", resourceId: ctx.userId,
               outcome: "success", ip, userAgent: ua,
-              metadata: { replacement: ctx.hasConfirmedMfa, key_version: sealed.key_version },
+              metadata: { replacement, key_version: sealed.key_version },
             });
             return { recoveryCodes, session, who };
           },
@@ -196,8 +196,10 @@ export function mfaRoutes(deps: MfaDeps): FastifyPluginAsyncZod {
 
       const who = await settleFailures(req, deps, () =>
         runWithAuth(req, cfg, { csrf: true }, async (ctx, db) => {
-          if (!ctx.hasConfirmedMfa) throw mfaNotEnrolled();
-          if (ctx.mfaRequired) {
+          // The account's row lock first; what is decided below is read under it.
+          await lockOwnAccount(db, ctx);
+          if ((await loadConfirmedEnrollment(db, ctx)) === null) throw mfaNotEnrolled();
+          if ((await loadPolicy(db, ctx.tenantId, cfg)).mfa_required) {
             throw new AuditedFailure(mfaRequiredByPolicy(), ctx.tenantId, {
               actorUserId: ctx.userId, action: "mfa.totp.remove", resourceType: "user", resourceId: ctx.userId,
               outcome: "failure", metadata: { reason: "policy" },
@@ -232,7 +234,8 @@ export function mfaRoutes(deps: MfaDeps): FastifyPluginAsyncZod {
 
       const recoveryCodes = await settleFailures(req, deps, () =>
         runWithAuth(req, cfg, { csrf: true }, async (ctx, db) => {
-          if (!ctx.hasConfirmedMfa) throw mfaNotEnrolled();
+          await lockOwnAccount(db, ctx);
+          if ((await loadConfirmedEnrollment(db, ctx)) === null) throw mfaNotEnrolled();
           requireFreshStepUp(ctx, cfg, clock(), "mfa.recovery_codes.regenerate");
 
           // Deletes the whole previous batch, used or not, then creates a new one.

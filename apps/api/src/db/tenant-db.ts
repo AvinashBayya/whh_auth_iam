@@ -13,6 +13,14 @@
 //    another withTenant) while a withTenant()/withAuth() transaction is open. Enough concurrent
 //    requests doing that hold every connection while waiting for one more, and nothing ever
 //    finishes. Do the first piece of work, let its transaction end, then do the next.
+// 6. One lock order for every transaction (docs/api/stage-2-contract.md section 2.12):
+//      the organisation's policy row -> an invitation row -> ONE user row -> rows that belong to
+//      that user -> session rows -> the organisation row -> the audit chain head (always last).
+//    A user row is locked with FOR NO KEY UPDATE, never FOR UPDATE, so that inserting a row that
+//    refers to the user does not wait for it. A transaction that changes anything about a
+//    user's sign-in state takes that user's row lock FIRST. Transactions that follow this cannot
+//    deadlock each other. If PostgreSQL ends one as a deadlock victim anyway, withTenant() runs
+//    it once more; a second time is answered 503 (http/errors.ts), never 500.
 import pg from "pg";
 import type { PoolClient } from "pg";
 
@@ -48,10 +56,18 @@ export async function auditInTx(db: PoolClient, tenantId: string, event: AuditEv
   await db.query(AUDIT_SQL, auditParams(tenantId, event));
 }
 
+/** SQLSTATE 40P01: PostgreSQL ended this transaction to break a deadlock. Nothing it did was kept. */
+export const isDeadlock = (err: unknown): boolean => (err as { code?: unknown } | null)?.code === "40P01";
+
 /**
  * Run `fn` in one transaction scoped to `tenantId`. Commits on success, rolls back on error.
  * `auditOnFailure` returns the event to record when `fn` throws; it is written in its own
  * transaction AFTER the rollback, so the record of the failure is kept.
+ *
+ * If PostgreSQL ends the transaction as a deadlock victim, everything is rolled back and `fn` is
+ * run ONCE more in a new transaction. `fn` must therefore do nothing outside the database that
+ * cannot be repeated (it must not send email, for example). A second deadlock is thrown to the
+ * caller; the error handler answers it 503 with Retry-After.
  */
 export async function withTenant<T>(
   tenantId: string,
@@ -61,15 +77,20 @@ export async function withTenant<T>(
   const db = await pool.connect();
   let failure: unknown;
   try {
-    await db.query("BEGIN");
-    await db.query("SELECT set_config('app.tenant_id', $1, true)", [tenantId]);
-    const out = await fn(db);
-    await db.query("COMMIT");
-    return out;
-  } catch (err) {
-    failure = err;
-    await db.query("ROLLBACK").catch(() => {});
-    throw err;
+    for (let run = 1; ; run++) {
+      try {
+        await db.query("BEGIN");
+        await db.query("SELECT set_config('app.tenant_id', $1, true)", [tenantId]);
+        const out = await fn(db);
+        await db.query("COMMIT");
+        return out;
+      } catch (err) {
+        await db.query("ROLLBACK").catch(() => {});
+        if (run === 1 && isDeadlock(err)) continue;
+        failure = err;
+        throw err;
+      }
+    }
   } finally {
     db.release();
     if (failure !== undefined && opts.auditOnFailure) {

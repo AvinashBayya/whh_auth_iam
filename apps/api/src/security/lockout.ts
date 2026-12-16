@@ -60,7 +60,7 @@ export async function releaseAuthAttemptInTx(db: PoolClient, tenantId: string, u
 export async function recordAuthFailure(tenantId: string, userId: string, limits: Limits, now: Date): Promise<{ lockedSeconds: number | null }> {
   return withTenant(tenantId, async (db) => {
     const cur = (await db.query<{ failed_login_count: number; auth_attempts: number }>(
-      "SELECT failed_login_count, auth_attempts FROM users WHERE id = $1 AND tenant_id = $2 FOR UPDATE",
+      "SELECT failed_login_count, auth_attempts FROM users WHERE id = $1 AND tenant_id = $2 FOR NO KEY UPDATE",
       [userId, tenantId],
     )).rows[0];
     if (!cur) return { lockedSeconds: null };

@@ -13,8 +13,8 @@ import { notify, type FullMailer } from "../email/mailer.ts";
 import { sessionCookieHeader } from "../http/cookies.ts";
 import { invalidCredentials, invalidToken, rateLimited, unauthenticated, weakPassword } from "../http/errors.ts";
 import {
-  AuditedFailure, clientIp, clientUserAgent, requireAllowedOrigin, requireFreshStepUp, runWithAuth, settleFailures,
-  sha256Hex,
+  AuditedFailure, clientIp, clientUserAgent, lockOwnAccount, requireAllowedOrigin, requireFreshStepUp, runWithAuth,
+  settleFailures, sha256Hex,
 } from "../http/guards.ts";
 import {
   changePasswordBodySchema, forgotPasswordBodySchema, pathSlugParamsSchema, verifyBodySchema,
@@ -269,6 +269,8 @@ export function passwordRoutes(deps: PasswordDeps): FastifyPluginAsyncZod {
         // 3. The change itself.
         return runWithAuth(req, cfg, { csrf: true }, async (ctx2, db) => {
           const now = clock();
+          // The account's row lock first, like every change to a user's sign-in state.
+          await lockOwnAccount(db, ctx2);
           if (ctx2.hasConfirmedMfa) requireFreshStepUp(ctx2, cfg, now, "auth.password.change");
 
           // Only if the stored hash is still the one that was verified a moment ago.

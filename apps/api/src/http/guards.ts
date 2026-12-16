@@ -127,6 +127,29 @@ async function guarded<T>(
   return result;
 }
 
+/**
+ * The FIRST statement of every handler that changes the caller's own sign-in state (password,
+ * second factor, recovery codes, sessions). Contract 2.12.
+ *
+ * It takes the caller's user row lock, so changes to one account happen one at a time and every
+ * transaction locks in the same order (tenant-db.ts rule 6). Then it looks at the session again:
+ * the request may have waited for that lock while another request (a password reset, an
+ * administrator, the confirmation of a new second factor) ended the session. A session that has
+ * been ended does nothing more. What the handler decides after this (is there a confirmed
+ * second factor? is the pending secret still there?) it must read after this, not take from `ctx`.
+ */
+export async function lockOwnAccount(db: PoolClient, ctx: AuthContext): Promise<void> {
+  const user = await db.query(
+    "SELECT 1 FROM users WHERE id = $1 AND tenant_id = $2 AND status = 'active' FOR NO KEY UPDATE",
+    [ctx.userId, ctx.tenantId],
+  );
+  const session = await db.query(
+    "SELECT 1 FROM sessions WHERE id = $1 AND tenant_id = $2 AND user_id = $3 AND revoked_at IS NULL",
+    [ctx.sessionId, ctx.tenantId, ctx.userId],
+  );
+  if (user.rowCount !== 1 || session.rowCount !== 1) throw unauthenticated();
+}
+
 // ---------- failures that must be recorded after the transaction has ended ----------
 
 /**

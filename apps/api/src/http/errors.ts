@@ -79,6 +79,14 @@ export const rateLimited = (retryAfterSeconds: number) =>
     headers: { "Retry-After": String(Math.max(1, Math.ceil(retryAfterSeconds))) },
   });
 
+// A transaction was ended by PostgreSQL to break a deadlock, twice in a row (db/tenant-db.ts).
+// Nothing was changed; the same request can simply be sent again.
+export const DEADLOCK_RETRY_AFTER_SECONDS = 1;
+export const serviceUnavailable = () =>
+  new HttpError(503, "service_unavailable", "The request could not be completed right now. Nothing was changed. Please try again.", {
+    headers: { "Retry-After": String(DEADLOCK_RETRY_AFTER_SECONDS) },
+  });
+
 function formatErrorBody(code: string, message: string, fields?: Record<string, string>) {
   const error: { code: string; message: string; fields?: Record<string, string> } = { code, message };
   if (code === "invalid_request" && fields && Object.keys(fields).length > 0) {
@@ -88,6 +96,12 @@ function formatErrorBody(code: string, message: string, fields?: Record<string, 
 }
 
 export function errorHandler(err: FastifyError | Error, _req: FastifyRequest, reply: FastifyReply) {
+  // SQLSTATE 40P01. withTenant() has already run the transaction a second time.
+  if ((err as { code?: unknown }).code === "40P01") {
+    reply.log.warn({ event: "db.deadlock" }, "a transaction was a deadlock victim twice in a row; answered 503");
+    err = serviceUnavailable();
+  }
+
   if (err instanceof HttpError) {
     if (err.headers) {
       for (const [k, v] of Object.entries(err.headers)) reply.header(k, v);
