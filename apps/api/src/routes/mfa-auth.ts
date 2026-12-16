@@ -35,7 +35,11 @@ type VerifyFailureReason =
  */
 type Counts = "count" | FailureResult | null;
 const countedAttempt = (userId: string, counts: Counts, factor: "second_factor" | "step_up" = "second_factor") =>
-  counts === null ? null : { userId, factor, ...(counts === "count" ? {} : { counted: counts }) };
+  counts === null ? null
+    // "count": the code passed the comparison and failed afterwards (replayed, overtaken). That
+    // is counted toward the window lock only, never toward the ten (security/lockout.ts).
+    : counts === "count" ? { userId, factor: factor === "step_up" ? factor : "overtaken" as const }
+    : { userId, factor, counted: counts };
 
 /** Wrong step-up codes after which a session is revoked (second review, R2-3). Not configurable. */
 export const STEP_UP_MAX_FAILURES = 5;

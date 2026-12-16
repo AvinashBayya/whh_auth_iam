@@ -48,8 +48,16 @@ export const ATTEMPTS_AFTER_RESET = 3;
 /** At most one "someone has your password" email per account in this long. */
 export const NOTICE_INTERVAL_SECONDS = 86_400;
 
-/** `second_factor`: a code or recovery code at login, after a correct password. `step_up`: a code on a session. */
-export type Factor = "password" | "second_factor" | "step_up";
+/**
+ * `second_factor`: a WRONG code or recovery code at login, after a correct password. The only
+ *   factor that counts toward limit 2.
+ * `step_up`: a code on a session.
+ * `overtaken`: a code that was right when it was compared but could not be used after all
+ *   (replayed, or another request got there first). It is not a guess at the code and says
+ *   nothing new about the password, so it counts toward limit 1 only. Otherwise one right code
+ *   sent many times, by a retrying client or on purpose, would block the account.
+ */
+export type Factor = "password" | "second_factor" | "step_up" | "overtaken";
 
 type Limits = Pick<AppConfig["rateLimits"], "loginFailsPerAccount" | "loginWindowSeconds">;
 
@@ -217,8 +225,8 @@ export async function releaseAuthAttemptInTx(db: PoolClient, tenantId: string, u
  * window to the limit locks the account: 15 minutes, doubling with each repeat lock up to 24
  * hours, until a successful login. A second-factor failure also counts toward
  * SECOND_FACTOR_MAX_FAILURES. (A wrong code never gets here: attemptSecondFactor() has counted
- * it already. This is for a password, and for a code that was right when compared but could not
- * be used after all: replayed, or overtaken by another request.)
+ * it already. This is for a password, and, as `overtaken`, for a code that was right when
+ * compared but could not be used after all: replayed, or overtaken by another request.)
  */
 export async function recordAuthFailure(
   tenantId: string, userId: string, limits: Limits, now: Date, factor: Factor,

@@ -220,6 +220,31 @@ test("r2-2b: a password reset lifts the block but leaves 3 attempts; only a comp
   assert.deepEqual(await lockoutState(org.tenantId, owner.userId), { second_factor_failures: 0, required: false });
 });
 
+// ---------- a right code sent again is refused, but it is not a guess ----------
+
+test("replay: a right code sent again is refused every time, and never makes the password count as compromised", async () => {
+  // Found by CI: acceptance test 7 sends one right code on 16 challenges at once. Each of the 15
+  // refused replays counted toward the ten, so the account could be blocked in the middle of the
+  // burst and the last answers had another reason. A replayed code was right when it was
+  // compared: it is not a guess at the code, and says nothing new about the password.
+  const { org, owner } = await orgWithEnrolledOwner(A, sentA, "replay-count-org");
+  const used = freshCode(owner.secret);
+  const first = await passwordStep(A, org.slug, owner.email, owner.password);
+  assert.equal((await verify(A, org.slug, first, { code: used })).statusCode, 200);
+
+  for (let i = 0; i < 12; i++) {
+    const ch = await passwordStep(A, org.slug, owner.email, owner.password);
+    expectError(await verify(A, org.slug, ch, { code: used }), 401, "mfa_verification_failed");
+  }
+  assert.equal(countAudit(await auditOf(org.tenantId), "auth.mfa.verify", "failure", "replayed_code"), 12, "all twelve were refused as replays");
+  assert.deepEqual(await lockoutState(org.tenantId, owner.userId), { second_factor_failures: 0, required: false });
+  assert.equal(mailsTo(sentA, "password_reset_required", owner.email), 0);
+  assert.equal(mailsTo(sentA, "password_known", owner.email), 0, "whoever sent it had the code as well as the password");
+  // They still count toward the 15-minute lock, like every failed attempt.
+  assert.equal((await rows<{ n: number }>(org.tenantId, "SELECT failed_login_count AS n FROM users WHERE id = $1 AND tenant_id = $2", [owner.userId, org.tenantId]))[0].n, 12);
+  assert.equal((await mfaLogin(A, org.slug, owner.email, owner.password, owner.secret)).scope, "full");
+});
+
 // ---------- R2-3: step-up failures end the session, and say nothing about the password ----------
 
 test("r2-3a: wrong step-up codes do not count toward the ten, so a stolen session cannot force a password reset", async () => {

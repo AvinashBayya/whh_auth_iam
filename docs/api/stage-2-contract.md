@@ -177,9 +177,11 @@ Rules:
 
 - Password failures, one-time code failures, recovery code failures, step-up failures and
   wrong-current-password failures all count toward the per-window lockout.
-- Only a wrong second factor **at login** (`POST /t/{slug}/auth/mfa/verify`: wrong, replayed or
-  overtaken) counts toward the second limit, because only there did a correct password come
-  first. Wrong passwords do not, so nobody can force a stranger to reset their password. Wrong
+- Only a **wrong** second factor **at login** (`POST /t/{slug}/auth/mfa/verify`) counts toward
+  the second limit, because only there did a correct password come first. A code that was right
+  when it was compared but could not be used (replayed, or overtaken by another request) is
+  refused and counts toward the per-window lockout only: it is not a guess, and one right code
+  sent many times must not block the account. Wrong passwords do not, so nobody can force a stranger to reset their password. Wrong
   step-up codes do not either: a session cookie is enough to try one, so they say nothing about
   the password. They count on the session instead (section 5).
 - **Only a completed second-factor sign-in sets the second count back to zero.** Not a correct
@@ -868,7 +870,7 @@ Added after the owner's decisions on the review (section 12). The names are test
 - `apps/api/tests/stage2.overlap.test.ts`: `overlap 1` to `5` (lock order, deadlock retry, `503`).
 - `apps/api/tests/stage2.smtp.test.ts`: `smtp 1` to `5` (TLS, certificate, refusal to start).
 - `apps/api/tests/stage2.review2.test.ts` (section 13): `r2-1a` to `r2-1c`, `r2-2a`, `r2-2b`,
-  `r2-3a`, `r2-3b`, `r2-4`, `unlock 1`, `unlock 2`.
+  `r2-3a`, `r2-3b`, `r2-4`, `unlock 1`, `unlock 2`, `replay`.
 
 ## 10. Choices made while writing this contract
 
