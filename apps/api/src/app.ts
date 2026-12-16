@@ -54,6 +54,9 @@ export async function buildApp(opts: BuildAppOptions) {
         : { level: cfg.logLevel, redact },
   });
 
+  // Each configuration warning is logged once, at startup, at warn level. None contains a secret.
+  for (const warning of cfg.warnings) app.log.warn({ event: "config.warning" }, warning);
+
   const mailer = opts.mailer
     ? completeMailer(opts.mailer, (method) => app.log.warn({ event: "mail.not_implemented", method }, "injected mailer cannot send this email"))
     : createMailer(cfg);

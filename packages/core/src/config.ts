@@ -73,7 +73,12 @@ export type AppConfig = Readonly<{
   email: {
     provider: EmailProvider;
     from: string;
-    smtp: { host: string; port: number; user: string; pass: string } | undefined;
+    /**
+     * `allowPlaintext` is false unless SMTP_ALLOW_PLAINTEXT=true, which is accepted in local mode
+     * only. When false the connection must be TLS with a verified certificate before anything
+     * is sent.
+     */
+    smtp: { host: string; port: number; user: string; pass: string; allowPlaintext: boolean } | undefined;
   };
   webauthn: { rpId: string; rpName: string; origin: string } | undefined;
   passwordBlocklist: { path: string | undefined; apiUrl: string | undefined };
@@ -299,14 +304,28 @@ export function loadConfig(env: Record<string, string | undefined> = process.env
   // ---- email
   const emailProvider = r.oneOf("EMAIL_PROVIDER", EMAIL_PROVIDERS);
   const emailFrom = r.str("EMAIL_FROM", { pattern: /^[^\s@<>]+@[^\s@<>]+\.[^\s@<>]+$|^[^\s@<>]+@localhost$/ });
-  let smtp: { host: string; port: number; user: string; pass: string } | undefined;
+  // Email carries password reset links, and the connection carries the SMTP password. It is sent
+  // over TLS with a verified certificate. Hosted mode has no way round that: asking for one is a
+  // configuration error, so the service does not start. A local installation whose mail relay
+  // has no TLS can say so explicitly, and is warned at startup.
+  const allowPlainSmtp = r.oneOf("SMTP_ALLOW_PLAINTEXT", ["false", "true"] as const, { def: "false" }) === "true";
+  if (allowPlainSmtp && deploymentMode !== "local") {
+    problems.push("SMTP_ALLOW_PLAINTEXT must not be true unless DEPLOYMENT_MODE is local: email is sent over TLS with a verified certificate");
+  }
+  let smtp: { host: string; port: number; user: string; pass: string; allowPlaintext: boolean } | undefined;
   if (emailProvider === "smtp") {
     const host = r.str("SMTP_HOST");
     const smtpPort = r.int("SMTP_PORT", { min: 1, max: 65535, required: true });
     const user = r.str("SMTP_USER");
     const pass = r.str("SMTP_PASS");
     if (host && smtpPort !== undefined && user && pass) {
-      smtp = { host, port: smtpPort, user, pass };
+      smtp = { host, port: smtpPort, user, pass, allowPlaintext: allowPlainSmtp };
+    }
+    if (allowPlainSmtp && deploymentMode === "local") {
+      warnings.push(
+        "SMTP_ALLOW_PLAINTEXT is true: email, including password reset links, and the SMTP password may cross the network " +
+        "to SMTP_HOST without encryption, where they can be read or changed. Use it only for a mail relay on the same private network",
+      );
     }
   }
   if (strict && emailProvider === "console") problems.push(`EMAIL_PROVIDER must not be console in ${nodeEnv}`);

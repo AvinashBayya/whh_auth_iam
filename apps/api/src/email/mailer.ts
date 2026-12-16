@@ -79,18 +79,37 @@ export const messages = {
   }),
 };
 
+/**
+ * How the connection to the mail server is made (stage 2 review, finding 9).
+ *
+ *  - Port 465 is TLS from the first byte.
+ *  - Any other port starts in clear and MUST be upgraded with STARTTLS before anything else is
+ *    sent. If the server does not offer it, or someone on the network path has removed the
+ *    offer, the attempt ends there: no login, no message.
+ *  - Whenever TLS is used the certificate is verified. That is stated here, not left to the
+ *    default, so NODE_TLS_REJECT_UNAUTHORIZED cannot switch it off.
+ *  - `allowPlaintext` (local mode only, SMTP_ALLOW_PLAINTEXT=true) lifts the "must upgrade" rule
+ *    and nothing else.
+ */
+export function smtpTransportOptions(cfg: AppConfig) {
+  const smtp = cfg.email.smtp!;
+  const implicitTls = smtp.port === 465;
+  return {
+    host: smtp.host,
+    port: smtp.port,
+    secure: implicitTls,
+    requireTLS: !implicitTls && !smtp.allowPlaintext,
+    tls: { rejectUnauthorized: true, minVersion: "TLSv1.2" as const },
+    auth: { user: smtp.user, pass: smtp.pass },
+  };
+}
+
 export function createMailer(cfg: AppConfig): FullMailer {
   const link = (slug: string, action: LinkAction, token: string) => buildActionLink(cfg.origins.web, slug, action, token);
 
   let deliver: (to: string, m: Message, kind: string, devLink?: string) => Promise<void>;
   if (cfg.email.provider === "smtp") {
-    const smtp = cfg.email.smtp!;
-    const transport = nodemailer.createTransport({
-      host: smtp.host,
-      port: smtp.port,
-      secure: smtp.port === 465,
-      auth: { user: smtp.user, pass: smtp.pass },
-    });
+    const transport = nodemailer.createTransport(smtpTransportOptions(cfg));
     deliver = async (to, m) => {
       await transport.sendMail({ from: cfg.email.from, to, subject: m.subject, text: m.text });
     };
