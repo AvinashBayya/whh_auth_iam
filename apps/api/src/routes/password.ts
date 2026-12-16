@@ -83,12 +83,18 @@ export function passwordRoutes(deps: PasswordDeps): FastifyPluginAsyncZod {
           // The row lock makes requests for the same account take turns. Without it, requests
           // at the same moment each delete "the previous link" before any of them has stored
           // its own, and several links stay valid.
-          const user = (await db.query<{ id: string; email: string; status: string }>(
-            "SELECT id, email, status FROM users WHERE tenant_id = $1 AND email = $2 FOR NO KEY UPDATE",
+          const user = (await db.query<{ id: string; email: string; status: string; in_recovery: boolean }>(
+            `SELECT id, email, status, mfa_enrollment_required_at IS NOT NULL AS in_recovery
+               FROM users WHERE tenant_id = $1 AND email = $2 FOR NO KEY UPDATE`,
             [tenant.id, email],
           )).rows[0];
           if (!user) return { sent: false as const, reason: "unknown_user", userId: null };
           if (user.status !== "active") return { sent: false as const, reason: "not_active", userId: user.id };
+          // An account in owner recovery (from the recovery until its owner has a second factor
+          // again) has no second factor to stop whoever reads its mailbox. So email opens
+          // nothing: no link is sent, and the operator's link is neither deleted nor replaced.
+          // Only `iam recover-owner`, or the hosted runbook, issues another (second review, R2-1).
+          if (user.in_recovery) return { sent: false as const, reason: "owner_recovery", userId: user.id };
           if (!underLimit) return { sent: false as const, reason: "rate_limited", userId: user.id };
 
           // One live token per user: asking again replaces the previous link.

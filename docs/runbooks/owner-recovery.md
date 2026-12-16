@@ -13,17 +13,21 @@ product (`POST /users/{id}/mfa/reset`). This runbook is not needed.
 
 ## What it does
 
-What `iam recover-owner` does, with two differences: it does not make the old password unusable,
-and it prints no link.
+What `iam recover-owner` does, by hand:
 
 - deletes the owner's authenticator enrollment, any pending enrollment and all recovery codes;
 - ends every session the owner has;
 - kills any login that is waiting for a code;
+- makes the old password unusable, and marks the account as having to set up a second factor;
+- stores a one-time link (30 minutes, single use) that sets a new password;
 - writes `owner.recover` to the organisation's audit log.
 
-It does **not** change the password, the role, the policy or any other user. Afterwards the owner
-logs in with their password (or uses "forgot password", which goes to their registered mailbox),
-gets a session that can do one thing only, and sets up an authenticator app again.
+It does not change the role, the policy or any other user.
+
+From this moment until the owner has set up an authenticator app again, the account is **in
+recovery**: the old password opens nothing, and "forgot password" answers as usual but sends
+nothing. The link made in this procedure is the only way in. If it runs out unused, run the
+procedure again; nothing else can issue another.
 
 ## Who
 
@@ -53,13 +57,18 @@ Connect to the production database **as the runtime role** (`iam_app`), not as t
 a superuser. Row level security then confines the session to the one organisation named below,
 whatever is typed.
 
-Set the three values, then run the block as one piece. It is one transaction: if anything is
-wrong (unknown slug, no such active owner) it stops with an error and changes nothing.
+Set the four values, then run the block as one piece. It is one transaction: if anything is
+wrong (unknown slug, no such active owner, a token that is too short) it stops with an error and
+changes nothing.
+
+The token is made here, on the operator's machine, and is never stored: the database keeps only
+its hash. Do not type one by hand and do not reuse one.
 
 ```
 \set slug 'acme'
 \set email 'owner@acme.example'
 \set ticket 'OPS-1234'
+\set token `openssl rand -base64 32 | tr '+/' '-_' | tr -d '=\n'`
 ```
 
 ```sql
@@ -70,13 +79,22 @@ SELECT set_config('recovery.user_id',
          (SELECT id::text FROM users
            WHERE tenant_id = current_setting('app.tenant_id')::uuid
              AND role = 'owner' AND status = 'active' AND email = :'email'), true);
+SELECT 1 / (length(:'token') >= 43)::int AS token_is_long_enough;
 
+UPDATE users SET password_hash = NULL, mfa_enrollment_required_at = now(), updated_at = now()
+ WHERE tenant_id = current_setting('app.tenant_id')::uuid AND id = current_setting('recovery.user_id')::uuid;
 DELETE FROM mfa_enrollments
  WHERE tenant_id = current_setting('app.tenant_id')::uuid AND user_id = current_setting('recovery.user_id')::uuid;
 DELETE FROM mfa_pending_enrollments
  WHERE tenant_id = current_setting('app.tenant_id')::uuid AND user_id = current_setting('recovery.user_id')::uuid;
 DELETE FROM recovery_codes
  WHERE tenant_id = current_setting('app.tenant_id')::uuid AND user_id = current_setting('recovery.user_id')::uuid;
+DELETE FROM password_reset_tokens
+ WHERE tenant_id = current_setting('app.tenant_id')::uuid AND user_id = current_setting('recovery.user_id')::uuid
+   AND used_at IS NULL;
+INSERT INTO password_reset_tokens (tenant_id, user_id, token_hash, expires_at)
+VALUES (current_setting('app.tenant_id')::uuid, current_setting('recovery.user_id')::uuid,
+        sha256(convert_to(:'token', 'UTF8')), now() + interval '30 minutes');
 UPDATE sessions SET revoked_at = now(), revoked_reason = 'owner_recovery'
  WHERE tenant_id = current_setting('app.tenant_id')::uuid AND user_id = current_setting('recovery.user_id')::uuid
    AND revoked_at IS NULL;
@@ -87,9 +105,15 @@ UPDATE mfa_challenges SET consumed_at = now()
 INSERT INTO audit_events (tenant_id, actor_user_id, action, resource_type, resource_id, outcome, metadata)
 VALUES (current_setting('app.tenant_id')::uuid, NULL, 'owner.recover', 'user',
         current_setting('recovery.user_id')::uuid, 'success',
-        jsonb_build_object('via', 'runbook', 'ticket', :'ticket'));
+        jsonb_build_object('via', 'runbook', 'ticket', :'ticket', 'password_cleared', true));
 SELECT audit_verify_chain() AS must_be_null;
 COMMIT;
+```
+
+Then print the link, once, and close the session so the token does not stay in its history:
+
+```
+\echo https://<the web address of the service>/t/:slug/reset#token=:token
 ```
 
 The second person checks, before the session is closed:
@@ -97,22 +121,26 @@ The second person checks, before the session is closed:
 - no statement reported an error, and the transaction committed;
 - `must_be_null` came back empty (the audit chain still verifies).
 
-This block is executed, exactly as written here, by acceptance test 24
-(`apps/api/tests/stage2.acceptance.test.ts`), so it cannot drift from the schema unnoticed. If
-you change it, run the tests.
+The SQL block is executed, exactly as written here, by acceptance test 24
+(`apps/api/tests/stage2.acceptance.test.ts`) and by test `r2-1c`
+(`apps/api/tests/stage2.review2.test.ts`), so it cannot drift from the schema unnoticed. If you
+change it, run the tests.
 
 ## Afterwards
 
-1. Tell the owner, through the verified channel, to log in. If they have also forgotten the
-   password they use "forgot password" themselves. Never set a password for them and never
-   handle a reset link on their behalf.
-2. Their first session can only set up an authenticator app. Ask them to confirm when it is done
-   and to store the new recovery codes.
-3. Close the ticket with: who asked, how they were verified, who ran and who checked the steps,
-   the time, and the organisation slug. Do not put any secret, code or link in the ticket.
+1. Give the link to the owner through the verified channel, and through nothing else. It works
+   once and for 30 minutes. Do not open it, and never set a password for them.
+2. The owner sets a new password with the link and logs in. Their first session can only set up
+   an authenticator app. Ask them to confirm when it is done and to store the new recovery
+   codes. Until then the account stays in recovery.
+3. If the link ran out before it was used, run the procedure again with a new token.
+4. Close the ticket with: who asked, how they were verified, who ran and who checked the steps,
+   the time, and the organisation slug. Do not put any secret, code, token or link in the ticket.
 
 ## If something looks wrong
 
+- The block stops with `division by zero`: the token is missing or too short. Nothing was
+  changed. Make a new one with the `\set token` line above.
 - The block stops with `invalid input syntax for type uuid: ""`: the slug or the email did not
   match one active organisation and one active owner. Nothing was changed. Check the values; do
   not edit the block to force it through.

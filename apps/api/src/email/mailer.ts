@@ -21,6 +21,7 @@ export interface SecurityMailer {
   sendPasswordChanged(to: string, slug: string): Promise<void>;
   sendPasswordResetDone(to: string, slug: string): Promise<void>;
   sendPasswordResetRequired(to: string, slug: string): Promise<void>;
+  sendPasswordKnown(to: string, slug: string): Promise<void>;
 }
 
 export type FullMailer = Mailer & SecurityMailer;
@@ -72,6 +73,10 @@ export const messages = {
   passwordResetDone: (): Message => ({
     subject: "Your password was reset",
     text: `The password for your account was reset using an emailed link, and you have been signed out everywhere. Your second sign-in step is unchanged.\n\n${CONTACT}`,
+  }),
+  passwordKnown: (signInPage: string): Message => ({
+    subject: "Someone entered your password and got the second sign-in step wrong",
+    text: `Someone entered the correct password for your account and then got the second sign-in step wrong. Nobody got in: the second sign-in step held.\n\nIf that was you mistyping a code, you need do nothing. If it was not you, someone else knows your password. Change it now: go to the sign-in page and choose "Forgot password":\n\n${signInPage}\n\nYou will not get this message again for 24 hours, even if it happens again. After 10 wrong codes in a row your password stops working until you reset it.\n\n${CONTACT}`,
   }),
   passwordResetRequired: (signInPage: string): Message => ({
     subject: "Your password no longer works: reset it to sign in",
@@ -145,6 +150,8 @@ export function createMailer(cfg: AppConfig): FullMailer {
     // The address of the organisation's sign-in page. No token: the user asks for a reset link themselves.
     sendPasswordResetRequired: (to, slug) =>
       deliver(to, messages.passwordResetRequired(`${cfg.origins.web}/t/${encodeURIComponent(slug)}/login`), "password reset required"),
+    sendPasswordKnown: (to, slug) =>
+      deliver(to, messages.passwordKnown(`${cfg.origins.web}/t/${encodeURIComponent(slug)}/login`), "password known"),
   };
 }
 
@@ -156,6 +163,7 @@ export function completeMailer(m: Mailer & Partial<SecurityMailer>, onMissing: (
   const names: (keyof SecurityMailer)[] = [
     "sendPasswordReset", "sendMfaEnrolled", "sendMfaRemoved", "sendMfaReset",
     "sendRecoveryCodeUsed", "sendPasswordChanged", "sendPasswordResetDone", "sendPasswordResetRequired",
+    "sendPasswordKnown",
   ];
   const filled: Partial<SecurityMailer> = {};
   for (const name of names) {

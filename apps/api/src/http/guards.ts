@@ -221,7 +221,7 @@ export class AuditedFailure extends Error {
   }
 }
 
-export type SettleDeps = { config: AppConfig; clock: Clock; mailer: Pick<SecurityMailer, "sendPasswordResetRequired"> };
+export type SettleDeps = { config: AppConfig; clock: Clock; mailer: Pick<SecurityMailer, "sendPasswordResetRequired" | "sendPasswordKnown"> };
 
 /**
  * An account has just had its tenth second-factor failure in a row (security/lockout.ts), so its
@@ -244,6 +244,29 @@ export async function announcePasswordResetRequired(
     if (who) notify(req.log, "password_reset_required", () => deps.mailer.sendPasswordResetRequired(who.email, who.slug));
   } catch (err) {
     req.log.error({ event: "mail.send_failed", mail: "password_reset_required", err: { name: (err as Error)?.name } }, "email could not be sent");
+  }
+}
+
+/**
+ * A wrong second-factor code has just followed a correct password, and the account has not been
+ * told in the last 24 hours (security/lockout.ts decides that, once per account). Record it and
+ * tell the account holder by email. Neither the event nor the email contains anything secret.
+ */
+export async function announcePasswordKnown(
+  req: FastifyRequest, deps: Pick<SettleDeps, "mailer">, tenantId: string, userId: string,
+): Promise<void> {
+  await recordFailure(req, tenantId, {
+    actorUserId: userId, action: "auth.password.exposed", resourceType: "user", resourceId: userId,
+    outcome: "failure", metadata: { reason: "wrong_code_after_password" },
+  });
+  try {
+    const who = await withTenant(tenantId, async (db) => (await db.query<{ email: string; slug: string }>(
+      "SELECT u.email, t.slug FROM users u JOIN tenants t ON t.id = u.tenant_id WHERE u.id = $1 AND u.tenant_id = $2",
+      [userId, tenantId],
+    )).rows[0]);
+    if (who) notify(req.log, "password_known", () => deps.mailer.sendPasswordKnown(who.email, who.slug));
+  } catch (err) {
+    req.log.error({ event: "mail.send_failed", mail: "password_known", err: { name: (err as Error)?.name } }, "email could not be sent");
   }
 }
 
@@ -273,6 +296,7 @@ export async function settleFailures<T>(
         outcome: "failure", metadata: { lock_seconds: counted.lockedSeconds },
       });
     }
+    if (attempt && counted?.passwordKnownNoticeDue) await announcePasswordKnown(req, deps, err.tenantId, attempt.userId);
     if (attempt && counted?.passwordResetNowRequired) await announcePasswordResetRequired(req, deps, err.tenantId, attempt.userId);
     throw err.httpError;
   }

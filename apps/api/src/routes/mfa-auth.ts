@@ -7,14 +7,16 @@ import { consumeChallenge, countChallengeAttempt, createSession, loadPolicy } fr
 import { auditInTx, findTenantBySlug, rateLimitHit, withTenant, type AuditEvent } from "../db/tenant-db.ts";
 import { notify, type FullMailer } from "../email/mailer.ts";
 import { clearMfaCookieHeader, parseCookie, sessionCookieHeader } from "../http/cookies.ts";
-import { mfaNotEnrolled, mfaVerificationFailed, rateLimited } from "../http/errors.ts";
+import { mfaNotEnrolled, mfaVerificationFailed, rateLimited, unauthenticated } from "../http/errors.ts";
 import {
   AuditedFailure, clientIp, clientUserAgent, lockOwnAccount, mfaAccountRateLimit, requireAllowedOrigin, runWithAuth,
   settleFailures, sha256Hex,
 } from "../http/guards.ts";
 import { codeBodySchema, mfaVerifyBodySchema, pathSlugParamsSchema } from "../http/schemas.ts";
 import type { Clock } from "../security/clock.ts";
-import { attemptSecondFactor, clearAuthFailuresInTx, type FailureResult } from "../security/lockout.ts";
+import {
+  attemptSecondFactor, clearAuthFailuresInTx, secondFactorSignInCompletedInTx, type FailureResult,
+} from "../security/lockout.ts";
 import {
   compareSecondFactor, consumeRecoveryCode, consumeTotpStep, countRecoveryCodes, loadConfirmedEnrollment,
   matchTotpStep, openTotpSecret, PURPOSE_CONFIRMED,
@@ -32,8 +34,11 @@ type VerifyFailureReason =
  * has counted it already, null when it does not count.
  */
 type Counts = "count" | FailureResult | null;
-const countedAttempt = (userId: string, counts: Counts) =>
-  counts === null ? null : { userId, factor: "second_factor" as const, ...(counts === "count" ? {} : { counted: counts }) };
+const countedAttempt = (userId: string, counts: Counts, factor: "second_factor" | "step_up" = "second_factor") =>
+  counts === null ? null : { userId, factor, ...(counts === "count" ? {} : { counted: counts }) };
+
+/** Wrong step-up codes after which a session is revoked (second review, R2-3). Not configurable. */
+export const STEP_UP_MAX_FAILURES = 5;
 
 export function mfaAuthRoutes(deps: MfaAuthDeps): FastifyPluginAsyncZod {
   const { config: cfg, mailer, clock } = deps;
@@ -90,7 +95,7 @@ export function mfaAuthRoutes(deps: MfaAuthDeps): FastifyPluginAsyncZod {
           // is wrong. Ten wrong answers in a row, on any number of challenges, and nothing is
           // compared for this account any more, right code or wrong (security/lockout.ts).
           const wrongReason = req.body.code !== undefined ? "bad_code" : "bad_recovery_code";
-          const attempt = await attemptSecondFactor(ch.tenantId, ch.userId, cfg.rateLimits, now,
+          const attempt = await attemptSecondFactor(ch.tenantId, ch.userId, cfg.rateLimits, now, "second_factor",
             (db) => compareSecondFactor(db, cfg.keys, owner, req.body, now));
           if (attempt.outcome === "refused") throw failure(attempt.reason, null);
           // Nothing to verify against: the second factor was reset or removed after the challenge was issued.
@@ -142,7 +147,8 @@ export function mfaAuthRoutes(deps: MfaAuthDeps): FastifyPluginAsyncZod {
               // again, a new enrollment on this session asks for the password.
               mfaVerifiedAt: now, passwordVerifiedAt: null, ip, userAgent: ua, policy,
             });
-            await clearAuthFailuresInTx(db, ch.tenantId, ch.userId);
+            // The one place where the count of wrong second factors starts again.
+            await secondFactorSignInCompletedInTx(db, ch.tenantId, ch.userId);
             await db.query("UPDATE users SET last_login_at = now() WHERE id = $1 AND tenant_id = $2", [ch.userId, ch.tenantId]);
 
             if (method === "recovery") {
@@ -195,11 +201,46 @@ export function mfaAuthRoutes(deps: MfaAuthDeps): FastifyPluginAsyncZod {
             rateLimit: (ctx) => mfaAccountRateLimit(cfg, ctx.tenantId, ctx.userId),
             before: async (ctx) => {
               if (!ctx.hasConfirmedMfa) throw mfaNotEnrolled();
-              // Reserved, compared and counted like a login code (see verify above): step-up is
-              // a second-factor check on the same account, toward the same limits.
+              // Reserved, compared and counted in one committed transaction under the user's row
+              // lock, like a login code (see verify above). The difference: a wrong code here
+              // says nothing about the password (a session cookie is enough to try one), so it
+              // does not count toward the ten. It counts on the SESSION, and the fifth wrong
+              // code revokes the session. The count is never set back.
               const now = clock();
-              const attempt = await attemptSecondFactor(ctx.tenantId, ctx.userId, cfg.rateLimits, now,
-                (db) => compareSecondFactor(db, cfg.keys, ctx, { code: req.body.code }, now));
+              let revoked = false;
+              const attempt = await attemptSecondFactor(ctx.tenantId, ctx.userId, cfg.rateLimits, now, "step_up",
+                async (db) => {
+                  revoked = false;
+                  // Requests on one session take turns here. One that waited while an earlier
+                  // one ended the session compares nothing.
+                  const live = await db.query(
+                    "SELECT 1 FROM sessions WHERE id = $1 AND tenant_id = $2 AND user_id = $3 AND revoked_at IS NULL FOR UPDATE",
+                    [ctx.sessionId, ctx.tenantId, ctx.userId],
+                  );
+                  if (live.rowCount !== 1) throw unauthenticated();
+                  const compared = await compareSecondFactor(db, cfg.keys, ctx, { code: req.body.code }, now);
+                  if (compared !== "wrong") return compared;
+                  const counted = await db.query<{ step_up_failures: number }>(
+                    `UPDATE sessions SET step_up_failures = step_up_failures + 1
+                      WHERE id = $1 AND tenant_id = $2 RETURNING step_up_failures`,
+                    [ctx.sessionId, ctx.tenantId],
+                  );
+                  if ((counted.rows[0]?.step_up_failures ?? 0) >= STEP_UP_MAX_FAILURES) {
+                    await db.query(
+                      "UPDATE sessions SET revoked_at = now(), revoked_reason = 'step_up_failures' WHERE id = $1 AND tenant_id = $2",
+                      [ctx.sessionId, ctx.tenantId],
+                    );
+                    revoked = true;
+                  }
+                  return compared;
+                },
+                async (db) => {
+                  if (!revoked) return;
+                  await auditInTx(db, ctx.tenantId, {
+                    actorUserId: ctx.userId, action: "session.revoked", resourceType: "session", resourceId: ctx.sessionId,
+                    outcome: "success", ip, userAgent: ua, metadata: { reason: "step_up_failures", failures: STEP_UP_MAX_FAILURES },
+                  });
+                });
               if (attempt.outcome === "refused") throw stepUpFailure(ctx, attempt.reason, null);
               if (attempt.outcome === "void") throw mfaNotEnrolled();
               if (attempt.outcome === "wrong") throw stepUpFailure(ctx, "bad_code", attempt.result);
@@ -244,5 +285,5 @@ function stepUpFailure(
   return new AuditedFailure(mfaVerificationFailed(), ctx.tenantId, {
     actorUserId: ctx.userId, action: "auth.step_up", resourceType: "session", resourceId: ctx.sessionId,
     outcome: "failure", metadata: { reason },
-  }, countedAttempt(ctx.userId, counts));
+  }, countedAttempt(ctx.userId, counts, "step_up"));
 }

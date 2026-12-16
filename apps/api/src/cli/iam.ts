@@ -3,14 +3,17 @@
 //
 //   iam bootstrap --org-name <name> --slug <slug> --email <owner email>
 //   iam recover-owner --slug <slug> [--email <owner email>]
+//   iam unlock-user --slug <slug> --email <email>
 import { loadConfig } from "../../../../packages/core/src/config.ts";
 import { pool } from "../db/tenant-db.ts";
 import { parseBootstrapArgs, runBootstrap } from "./bootstrap.ts";
 import { parseRecoverOwnerArgs, runRecoverOwner } from "./recover-owner.ts";
+import { parseUnlockUserArgs, runUnlockUser } from "./unlock-user.ts";
 
 const USAGE = `Usage:
   iam bootstrap --org-name <name> --slug <slug> --email <owner email>
-  iam recover-owner --slug <slug> [--email <owner email>]`;
+  iam recover-owner --slug <slug> [--email <owner email>]
+  iam unlock-user --slug <slug> --email <email>`;
 
 async function main(argv: string[]): Promise<void> {
   const [command, ...rest] = argv;
@@ -29,6 +32,16 @@ async function main(argv: string[]): Promise<void> {
       `One-time setup link (valid until ${res.expiresAt.toISOString()}, usable once):\n${res.resetLink}\n` +
       "The owner sets a new password with it, signs in, and must set up an authenticator app before doing anything else.\n" +
       "If the link runs out unused, run this command again.",
+    );
+    return;
+  }
+  if (command === "unlock-user") {
+    const cfg = loadConfig(process.env);
+    const res = await runUnlockUser(parseUnlockUserArgs(rest), cfg);
+    // The link is the only place the token ever appears. It is printed once, here, and not logged.
+    console.log(
+      `One-time password reset link for ${res.email} (valid until ${res.expiresAt.toISOString()}, usable once):\n${res.resetLink}\n` +
+      "Nothing else was changed. The user sets a new password with it and still needs their second sign-in step.",
     );
     return;
   }

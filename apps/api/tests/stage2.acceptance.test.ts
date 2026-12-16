@@ -1222,7 +1222,12 @@ test("24. iam recover-owner works in local mode and refuses to run in hosted mod
   const { org: manual, owner: manualOwner } = await orgWithEnrolledOwner(A, sentA, "runbook-org");
   const bystander = await colleague(A, sentA, manualOwner.session, manual, "bystander@runbook.test", "admin");
   const pending = await passwordStep(A, manual.slug, manualOwner.email, manualOwner.password);
-  const runBlock = async (vars: Record<string, string>) => {
+  // Changed by the owner's decision on the second review (R2-1): the runbook now makes the old
+  // password unusable and stores a one-time link, so the block takes a fourth value, the token.
+  const runbookToken = randomBytes(32).toString("base64url");
+  seen.tokens.add(runbookToken);
+  const runBlock = async (given: Record<string, string>) => {
+    const vars: Record<string, string> = { token: runbookToken, ...given };
     const sql = block.replace(/:'(\w+)'/g, (_m, name: string) => `'${vars[name].replaceAll("'", "''")}'`);
     const db = await pool.connect();
     try {
@@ -1245,14 +1250,24 @@ test("24. iam recover-owner works in local mode and refuses to run in hosted mod
   const cleared = await factorSnapshot(manual.tenantId, manualOwner.userId);
   assert.deepEqual([cleared.enr.length, cleared.pend.length, cleared.codes.length], [0, 0, 0]);
   assert.equal(cleared.sessions.filter((x) => x.revoked_at === null).length, 0);
-  assert.deepEqual(cleared.user, untouched.user, "the password is not touched");
+  // This line used to assert that the row was left as it was ("the password is not touched").
+  assert.equal(cleared.user[0].password_hash, null, "the old password is made unusable, as the command does");
+  assert.notEqual(untouched.user[0].password_hash, null);
+  await assert.rejects(runBlock({ slug: manual.slug, email: manualOwner.email, ticket: "TEST-1", token: "short" }), /division by zero/, "a token that is too short stops the block");
   assert.equal(await isAlive(A, manualOwner.session.cookie), false);
   expectError(await verify(A, manual.slug, pending, { code: freshCode(manualOwner.secret) }), 401, "mfa_verification_failed");
   assert.equal((await factorSnapshot(manual.tenantId, bystander.userId)).enr.length, 1, "nobody else is touched");
   assert.equal(await isAlive(A, bystander.session.cookie), true);
   assert.ok(hasAudit(await auditOf(manual.tenantId), "owner.recover", "success", { via: "runbook", ticket: "TEST-1" }));
   assert.equal((await rows<{ broken: string | null }>(manual.tenantId, "SELECT audit_verify_chain() AS broken"))[0].broken, null);
-  assert.equal((await loginSession(A, manual.slug, manualOwner.email, manualOwner.password)).scope, "enroll_only");
+  // This line used to log in with the old password and expect an enroll_only session.
+  expectError(await login(A, manual.slug, manualOwner.email, manualOwner.password), 401, "invalid_credentials");
+  // The runbook's link is the way in. (Its expiry is on the database's clock; this test's
+  // service clock has been moved ahead, so the expiry is put on that clock first.)
+  await rows(manual.tenantId, "UPDATE password_reset_tokens SET expires_at = $2 WHERE tenant_id = $1 AND user_id = $3 AND used_at IS NULL",
+    [manual.tenantId, new Date(clock().getTime() + 1_800_000), manualOwner.userId]);
+  assert.equal((await resetPassword(A, manual.slug, runbookToken, NEW_PW)).statusCode, 200);
+  assert.equal((await loginSession(A, manual.slug, manualOwner.email, NEW_PW)).scope, "enroll_only");
 });
 
 // ------------------------------------------------------------------------------------------
@@ -1323,7 +1338,9 @@ test("25. a user of organisation A acting on an object of organisation B gets 40
   assert.deepEqual(after.policy, before.policy);
   assert.equal(after.resetTokens, before.resetTokens);
   const newInB = (await auditOf(orgB.tenantId)).slice(before.audit);
-  assert.deepEqual(newInB.map((r) => r.action).sort(), ["auth.mfa.challenge", "auth.mfa.verify"], "nothing Alice did was written to B's log");
+  // Changed by the owner's decision on the second review (R2-2): B's own wrong code after B's own
+  // correct password is now also reported to B's user, which writes auth.password.exposed.
+  assert.deepEqual(newInB.map((r) => r.action).sort(), ["auth.mfa.challenge", "auth.mfa.verify", "auth.password.exposed"], "nothing Alice did was written to B's log");
   assert.equal(await isAlive(A, bob.session.cookie), true);
   assert.equal(await isAlive(A, bobMate.session.cookie), true);
 

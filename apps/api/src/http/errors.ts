@@ -138,6 +138,15 @@ export function errorHandler(err: FastifyError | Error, _req: FastifyRequest, re
     return reply.status(400).send(formatErrorBody("invalid_request", "Malformed JSON request body."));
   }
 
-  reply.log.error({ err: { name: err.name, message: err.message } }, "unhandled request error");
+  // The class of the error and, for a database error, its five-character error class. Never the
+  // message: it can quote a row, an email address or whatever a mail server answered
+  // (decision 53; second review, R2-4).
+  const code = (err as { code?: unknown }).code;
+  reply.log.error({
+    err: {
+      name: typeof err.name === "string" ? err.name : "Error",
+      ...(typeof code === "string" && /^[0-9A-Z]{5}$/.test(code) ? { code } : {}),
+    },
+  }, "unhandled request error");
   return reply.status(500).send(formatErrorBody("internal_error", "An unexpected error occurred."));
 }

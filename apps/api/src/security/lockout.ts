@@ -11,11 +11,18 @@
 //
 //  1. Per window (stage 1): RL_LOGIN_FAILS_PER_ACCOUNT failures of any factor within
 //     RL_LOGIN_WINDOW_SECONDS lock the account for 15 minutes, doubling up to 24 hours.
-//  2. Per password (stage 2 review, finding 2): SECOND_FACTOR_MAX_FAILURES second-factor
-//     failures in a row, across every window and every challenge, mean the password is known to
-//     someone who does not have the second factor. From then on the password is refused and no
-//     second factor is checked, until the user completes a password reset by email. A correct
-//     password alone never resets this count; only a completed sign-in (or step-up) does.
+//  2. Per password (stage 2 review, finding 2): SECOND_FACTOR_MAX_FAILURES wrong second
+//     factors AT LOGIN in a row, across every window and every challenge, mean the password is
+//     known to someone who does not have the second factor. From then on the password is refused
+//     and no second factor is checked, until the user completes a password reset by link.
+//     Only a completed second-factor sign-in sets this count back to zero: not a correct
+//     password, not a step-up, not a password change. A password reset lifts the block but
+//     leaves ATTEMPTS_AFTER_RESET attempts, not ten (second review, R2-2).
+//     A wrong code at STEP-UP is not evidence about the password (a session cookie is enough to
+//     try one), so it does not count here; it counts on the session (routes/mfa-auth.ts) and
+//     toward limit 1 (second review, R2-3).
+//     The first wrong login code that follows a correct password is reported to the user by
+//     email, at most once per account per NOTICE_INTERVAL_SECONDS.
 //
 // A password is verified between the reservation and the outcome, with no transaction open
 // (Argon2id is slow on purpose). A second factor is different: comparing a code is fast, so
@@ -35,7 +42,14 @@ const MAX_LOCK_SECONDS = 86400;
  */
 export const SECOND_FACTOR_MAX_FAILURES = 10;
 
-export type Factor = "password" | "second_factor";
+/** How many second-factor attempts a password reset leaves on an account that was blocked. */
+export const ATTEMPTS_AFTER_RESET = 3;
+
+/** At most one "someone has your password" email per account in this long. */
+export const NOTICE_INTERVAL_SECONDS = 86_400;
+
+/** `second_factor`: a code or recovery code at login, after a correct password. `step_up`: a code on a session. */
+export type Factor = "password" | "second_factor" | "step_up";
 
 type Limits = Pick<AppConfig["rateLimits"], "loginFailsPerAccount" | "loginWindowSeconds">;
 
@@ -49,6 +63,8 @@ export type FailureResult = {
   lockedSeconds: number | null;
   /** TRUE when this failure was the one that made the password count as compromised. */
   passwordResetNowRequired: boolean;
+  /** TRUE when this failure is the one the user is to be told about ("someone has your password"). */
+  passwordKnownNoticeDue: boolean;
 };
 
 async function reserveInTx(
@@ -86,7 +102,7 @@ async function countFailureInTx(
     "SELECT failed_login_count, auth_attempts FROM users WHERE id = $1 AND tenant_id = $2 FOR NO KEY UPDATE",
     [userId, tenantId],
   )).rows[0];
-  if (!cur) return { lockedSeconds: null, passwordResetNowRequired: false };
+  if (!cur) return { lockedSeconds: null, passwordResetNowRequired: false, passwordKnownNoticeDue: false };
   const fails = cur.failed_login_count + 1;
   const lock = cur.auth_attempts >= limits.loginFailsPerAccount;
   const lockedSeconds = lock
@@ -114,7 +130,19 @@ async function countFailureInTx(
         [userId, tenantId, now, SECOND_FACTOR_MAX_FAILURES],
       )
     : null;
-  return { lockedSeconds, passwordResetNowRequired: marked?.rowCount === 1 };
+  // A wrong second factor at login means a correct password came first. Tell the user, once
+  // per interval: the guarded UPDATE lets exactly one of any number of callers through.
+  const notice = factor === "second_factor"
+    ? await db.query(
+        `UPDATE users SET password_known_notice_at = $3::timestamptz
+          WHERE id = $1 AND tenant_id = $2
+            AND (password_known_notice_at IS NULL
+                 OR password_known_notice_at + make_interval(secs => $4::int) <= $3::timestamptz)
+         RETURNING id`,
+        [userId, tenantId, now, NOTICE_INTERVAL_SECONDS],
+      )
+    : null;
+  return { lockedSeconds, passwordResetNowRequired: marked?.rowCount === 1, passwordKnownNoticeDue: notice?.rowCount === 1 };
 }
 
 /**
@@ -150,19 +178,23 @@ export type SecondFactorAttempt =
  * codes compared between two completed sign-ins.
  */
 export async function attemptSecondFactor(
-  tenantId: string, userId: string, limits: Limits, now: Date,
+  tenantId: string, userId: string, limits: Limits, now: Date, factor: "second_factor" | "step_up",
   compare: (db: PoolClient) => Promise<"right" | "wrong" | "void">,
+  /** Runs last in the transaction, whatever was compared: the place for an audit event (rule 4). */
+  last: (db: PoolClient) => Promise<void> = async () => {},
 ): Promise<SecondFactorAttempt> {
   return withTenant(tenantId, async (db) => {
-    const reservation = await reserveInTx(db, tenantId, userId, limits, now, "second_factor");
+    const reservation = await reserveInTx(db, tenantId, userId, limits, now, factor);
     if (!reservation.reserved) return { outcome: "refused", reason: reservation.reason };
     const compared = await compare(db);
-    if (compared === "right") return { outcome: "right" };
-    if (compared === "void") {
+    let out: SecondFactorAttempt;
+    if (compared === "right") out = { outcome: "right" };
+    else if (compared === "void") {
       await releaseAuthAttemptInTx(db, tenantId, userId);
-      return { outcome: "void" };
-    }
-    return { outcome: "wrong", result: await countFailureInTx(db, tenantId, userId, limits, now, "second_factor") };
+      out = { outcome: "void" };
+    } else out = { outcome: "wrong", result: await countFailureInTx(db, tenantId, userId, limits, now, factor) };
+    await last(db);
+    return out;
   });
 }
 
@@ -195,28 +227,43 @@ export async function recordAuthFailure(
 }
 
 /**
- * Inside the success transaction of a COMPLETED sign-in (or step-up, or password change):
- * forget every counted failure, of both limits. It does not touch password_reset_required_at:
- * nothing but a password reset by email clears that.
+ * Inside the success transaction of a sign-in without a second factor, a step-up, a password
+ * change or a confirmed current password: forget the failures of limit 1 (the window and the
+ * lock). It does not touch second_factor_failures or password_reset_required_at.
  */
 export async function clearAuthFailuresInTx(db: PoolClient, tenantId: string, userId: string): Promise<void> {
   await db.query(
     `UPDATE users
         SET failed_login_count = 0, locked_until = NULL, auth_attempts = 0,
-            auth_attempts_window_start = NULL, second_factor_failures = 0, updated_at = now()
+            auth_attempts_window_start = NULL, updated_at = now()
       WHERE id = $1 AND tenant_id = $2`,
     [userId, tenantId],
   );
 }
 
 /**
- * Inside the transaction that completes a password reset BY EMAIL, and nowhere else: the
- * password is new, so the old one being compromised no longer matters. Clears everything.
+ * Inside the transaction that completes a sign-in WITH the second factor, and nowhere else:
+ * the person who knows the password also has the second factor. Both limits start again.
+ */
+export async function secondFactorSignInCompletedInTx(db: PoolClient, tenantId: string, userId: string): Promise<void> {
+  await clearAuthFailuresInTx(db, tenantId, userId);
+  await db.query("UPDATE users SET second_factor_failures = 0 WHERE id = $1 AND tenant_id = $2", [userId, tenantId]);
+}
+
+/**
+ * Inside the transaction that completes a password reset by link, and nowhere else. The
+ * password is new, so the block on the old one is lifted, and the lock of limit 1 with it. The
+ * count of wrong second factors is NOT forgotten: an account that was blocked gets
+ * ATTEMPTS_AFTER_RESET attempts, not ten, and any other account keeps the count it had.
+ * Otherwise someone who has the mailbox as well as the password could reset and guess for ever.
  */
 export async function passwordResetCompletedInTx(db: PoolClient, tenantId: string, userId: string): Promise<void> {
   await clearAuthFailuresInTx(db, tenantId, userId);
   await db.query(
-    "UPDATE users SET password_reset_required_at = NULL WHERE id = $1 AND tenant_id = $2",
-    [userId, tenantId],
+    `UPDATE users
+        SET second_factor_failures = CASE WHEN password_reset_required_at IS NULL THEN second_factor_failures ELSE $3::int END,
+            password_reset_required_at = NULL
+      WHERE id = $1 AND tenant_id = $2`,
+    [userId, tenantId, SECOND_FACTOR_MAX_FAILURES - ATTEMPTS_AFTER_RESET],
   );
 }

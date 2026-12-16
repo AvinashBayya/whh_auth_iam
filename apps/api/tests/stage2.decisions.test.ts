@@ -116,7 +116,9 @@ test("finding 2a: with the correct password an attacker gets at most 10 guesses,
 
   // Only a password reset by email ends it. Then the new password and the same authenticator work.
   await resetByEmail(F, sent, org.slug, owner.email, NEW_PW);
-  assert.deepEqual(await lockoutState(org.tenantId, owner.userId), { second_factor_failures: 0, required: false, failed_login_count: 0 });
+  // Changed by the owner's decision on the second review (R2-2): a reset lifts the block but
+  // leaves 3 attempts. This line used to expect the count back at 0.
+  assert.deepEqual(await lockoutState(org.tenantId, owner.userId), { second_factor_failures: 7, required: false, failed_login_count: 0 });
   expectError(await login(F, org.slug, owner.email, owner.password), 401, "invalid_credentials");
   assert.equal((await mfaLogin(F, org.slug, owner.email, NEW_PW, owner.secret)).scope, "full");
 });
@@ -188,10 +190,15 @@ test("finding 2c: a correct password does not clear the count while the second f
   assert.equal(mailsTo(sentA, "password_reset_required", owner.email), 0, "the completed login started a new count");
   const s = await mfaLogin(A, org.slug, owner.email, owner.password, owner.secret);
 
-  // A step-up counts on the same account: nine wrong codes at login, one wrong step-up is the tenth.
+  // Changed by the owner's decision on the second review (R2-3). This part used to say that a
+  // wrong step-up code is the tenth failure. Now a wrong step-up code does not count toward
+  // the ten: after nine wrong codes at login it changes nothing, and the tenth wrong login code does.
   for (const n of [3, 3, 3]) await wrongCodes(A, org.slug, owner, n);
   expectError(await stepUp(A, s, wrongCode(owner.secret)), 401, "mfa_verification_failed");
-  assert.equal(mailsTo(sentA, "password_reset_required", owner.email), 1, "ten in a row, across login challenges and step-up");
+  assert.equal(mailsTo(sentA, "password_reset_required", owner.email), 0, "a wrong step-up code says nothing about the password");
+  assert.equal((await lockoutState(org.tenantId, owner.userId)).second_factor_failures, 9);
+  await wrongCodes(A, org.slug, owner, 1);
+  assert.equal(mailsTo(sentA, "password_reset_required", owner.email), 1, "ten in a row, across login challenges");
   expectError(await login(A, org.slug, owner.email, owner.password), 401, "invalid_credentials");
   expectError(await stepUp(A, s, freshCode(owner.secret)), 401, "mfa_verification_failed");
   assert.deepEqual(await lockoutState(org.tenantId, owner.userId).then((x) => [x.second_factor_failures, x.required]), [10, true]);
