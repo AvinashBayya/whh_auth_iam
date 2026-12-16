@@ -60,11 +60,13 @@ export async function createSession(db: PoolClient, s: CreateSessionInput): Prom
   return { id, rawToken, scope: s.scope, idleExpiresAt: r.rows[0].idle_expires_at, absoluteExpiresAt: r.rows[0].absolute_expires_at };
 }
 
-export async function revokeSession(db: PoolClient, tenantId: string, sessionId: string, reason: string): Promise<void> {
-  await db.query(
+/** Revoke one session. FALSE means it was not live any more: something else had already ended it. */
+export async function revokeSession(db: PoolClient, tenantId: string, sessionId: string, reason: string): Promise<boolean> {
+  const r = await db.query(
     "UPDATE sessions SET revoked_at = now(), revoked_reason = $3 WHERE id = $1 AND tenant_id = $2 AND revoked_at IS NULL",
     [sessionId, tenantId, reason],
   );
+  return r.rowCount === 1;
 }
 
 /** Revoke every live session of a user, optionally sparing one. Returns how many were revoked. */
@@ -84,13 +86,20 @@ export type RotatableSession = {
   sessionId: string; tenantId: string; userId: string; authTime: Date; absoluteExpiresAt: Date;
 };
 
-/** Replace the current session with a new one (new token); the old token stops working at commit. */
+/**
+ * Replace the current session with a new one (new token); the old token stops working at commit.
+ *
+ * Returns NULL, and creates nothing, when the current session is no longer live: another request
+ * (a logout, a password reset, an administrator) ended it while this one was running. The caller
+ * must then refuse the request. A session that has been ended never comes back as a new one.
+ */
 export async function rotateSession(
   db: PoolClient, current: RotatableSession, cfg: AppConfig,
   next: { scope: SessionScope; authMethods: string[]; mfaVerifiedAt: Date | null; ip: string | null; userAgent: string | null },
-): Promise<NewSession> {
+): Promise<NewSession | null> {
   const policy = await loadPolicy(db, current.tenantId, cfg);
-  await revokeSession(db, current.tenantId, current.sessionId, "rotated");
+  // The UPDATE waits for a concurrent revocation of the same row and then sees its result.
+  if (!(await revokeSession(db, current.tenantId, current.sessionId, "rotated"))) return null;
   return createSession(db, {
     tenantId: current.tenantId, userId: current.userId, policy, ...next,
     rotatedFrom: { id: current.sessionId, authTime: current.authTime, absoluteExpiresAt: current.absoluteExpiresAt },

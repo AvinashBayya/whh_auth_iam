@@ -1,4 +1,5 @@
 import type { FastifyPluginAsyncZod } from "fastify-type-provider-zod";
+import type { PoolClient } from "pg";
 import type { AppConfig } from "../../../../packages/core/src/config.ts";
 import { auditInTx, findTenantBySlug, rateLimitHit, recordAudit, withTenant } from "../db/tenant-db.ts";
 import { createLoginChallenge, createSession } from "../db/sessions.ts";
@@ -17,6 +18,19 @@ export type AuthDeps = {
 };
 
 type LoginFailureReason = "unknown_user" | "bad_password" | "locked" | "not_active";
+
+/**
+ * Thrown inside the last transaction of a login when the account changed while the password was
+ * being checked: the password was reset or changed, or the account was disabled.
+ */
+class LoginOvertaken extends Error {
+  readonly reason: "bad_password" | "not_active";
+  constructor(reason: "bad_password" | "not_active") {
+    super(`login overtaken: ${reason}`);
+    this.name = "LoginOvertaken";
+    this.reason = reason;
+  }
+}
 
 export function authRoutes(deps: AuthDeps): FastifyPluginAsyncZod {
   const { config: cfg, dummyHash, clock } = deps;
@@ -148,8 +162,11 @@ export function authRoutes(deps: AuthDeps): FastifyPluginAsyncZod {
           throw invalidCredentials();
         }
 
-        const ok = await verifyPassword(user.password_hash, password);
-        if (!ok) {
+        // The hash this request verifies against. It was read with no lock held.
+        const verifiedHash: string = user.password_hash;
+
+        // A wrong password: count it, lock if due, record it, give the one answer.
+        const rejectBadPassword = async (): Promise<never> => {
           const lockInfo = await recordAuthFailure(tenant.id, user.id, cfg.rateLimits, clock());
 
           await recordAudit(tenant.id, {
@@ -177,11 +194,45 @@ export function authRoutes(deps: AuthDeps): FastifyPluginAsyncZod {
           }
 
           throw invalidCredentials();
-        }
+        };
 
-        const updatedHash = needsRehash(user.password_hash, cfg.argon2)
+        const ok = await verifyPassword(verifiedHash, password);
+        if (!ok) await rejectBadPassword();
+
+        const updatedHash = needsRehash(verifiedHash, cfg.argon2)
           ? await hashPassword(password, cfg.argon2)
           : null;
+
+        // First statement of the transaction that completes the password step. The password was
+        // checked against a hash read a moment ago; a reset or a change may have finished since.
+        // Take the user's row lock (so nothing can change the password from here to the commit)
+        // and go on only if that same hash is still the account's password and the account is
+        // still active. Without this, a login that overlaps a password reset gets a session the
+        // reset could not revoke, and a pending rehash puts the old password back.
+        const stillTheSameAccount = async (db: PoolClient): Promise<void> => {
+          const cur = (await db.query<{ status: string; password_hash: string | null }>(
+            "SELECT status, password_hash FROM users WHERE id = $1 AND tenant_id = $2 FOR NO KEY UPDATE",
+            [user.id, tenant.id],
+          )).rows[0];
+          if (!cur || cur.status !== "active") throw new LoginOvertaken("not_active");
+          if (cur.password_hash !== verifiedHash) throw new LoginOvertaken("bad_password");
+        };
+        // The transaction has rolled back; the refusal is recorded after it, like any other.
+        const overtaken = async (err: unknown): Promise<never> => {
+          if (!(err instanceof LoginOvertaken)) throw err;
+          if (err.reason === "bad_password") return rejectBadPassword();
+          await recordAudit(tenant.id, {
+            actorUserId: user.id,
+            action: "auth.login.failure",
+            resourceType: "user",
+            resourceId: user.id,
+            outcome: "failure",
+            ip,
+            userAgent: ua,
+            metadata: { reason: "not_active" satisfies LoginFailureReason },
+          }).catch(() => {});
+          throw invalidCredentials();
+        };
 
         if (hasConfirmedMfa) {
           // The password is right, but this account has a second factor: NO session yet.
@@ -189,6 +240,7 @@ export function authRoutes(deps: AuthDeps): FastifyPluginAsyncZod {
           // otherwise knowing the password would reset the count between code guesses.
           const now = clock();
           const challenge = await withTenant(tenant.id, async (db) => {
+            await stillTheSameAccount(db);
             if (updatedHash) {
               await db.query(
                 "UPDATE users SET password_hash = $1, updated_at = now() WHERE id = $2 AND tenant_id = $3",
@@ -213,7 +265,7 @@ export function authRoutes(deps: AuthDeps): FastifyPluginAsyncZod {
               userAgent: ua,
             });
             return c;
-          });
+          }).catch(overtaken);
 
           reply.header(
             "Set-Cookie",
@@ -225,6 +277,7 @@ export function authRoutes(deps: AuthDeps): FastifyPluginAsyncZod {
         const scope = policy.mfa_required ? "enroll_only" : "full";
 
         const created = await withTenant(tenant.id, async (db) => {
+          await stillTheSameAccount(db);
           await clearAuthFailuresInTx(db, tenant.id, user.id);
           await db.query(
             `UPDATE users
@@ -258,7 +311,7 @@ export function authRoutes(deps: AuthDeps): FastifyPluginAsyncZod {
           });
 
           return session;
-        });
+        }).catch(overtaken);
 
         reply.header("Set-Cookie", sessionCookieHeader(cfg.session.cookieName, created.rawToken));
         return reply.status(200).send({

@@ -11,7 +11,7 @@ import { consumeUserChallenges, revokeUserSessions, rotateSession } from "../db/
 import { auditInTx, findTenantBySlug, rateLimitHit, recordAudit, withTenant } from "../db/tenant-db.ts";
 import { notify, type FullMailer } from "../email/mailer.ts";
 import { sessionCookieHeader } from "../http/cookies.ts";
-import { invalidCredentials, invalidToken, rateLimited, weakPassword } from "../http/errors.ts";
+import { invalidCredentials, invalidToken, rateLimited, unauthenticated, weakPassword } from "../http/errors.ts";
 import {
   AuditedFailure, clientIp, clientUserAgent, requireAllowedOrigin, requireFreshStepUp, runWithAuth, settleFailures,
   sha256Hex,
@@ -275,6 +275,8 @@ export function passwordRoutes(deps: PasswordDeps): FastifyPluginAsyncZod {
             scope: ctx2.scope, authMethods: cur?.auth_methods ?? ["pwd"], mfaVerifiedAt: ctx2.mfaVerifiedAt,
             ip, userAgent: ua,
           });
+          // This session was ended while the request was running: the password stays as it was.
+          if (!session) throw unauthenticated();
 
           await auditInTx(db, ctx2.tenantId, {
             actorUserId: ctx2.userId, action: "auth.password.change", resourceType: "user", resourceId: ctx2.userId,

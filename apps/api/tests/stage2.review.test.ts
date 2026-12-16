@@ -1,0 +1,251 @@
+// Regression tests for the findings fixed after the independent security review of stage 2
+// (docs/STAGE-2-REPORT.md, "Independent security review"). Real PostgreSQL, runtime role iam_app.
+//
+// Every finding here was a race: two requests whose steps interleave in one particular order.
+// The tests make that order happen on purpose. holdQuery() stops one request at one database
+// statement; the test runs the other request to the end, then lets the first one go. Nothing
+// sleeps and nothing depends on timing.
+import { after, before, test } from "node:test";
+import assert from "node:assert/strict";
+import { createHash, randomBytes } from "node:crypto";
+import type { PoolClient } from "pg";
+import { pool } from "../src/db/tenant-db.ts";
+import { createDummyHash, loadBlocklist } from "../src/security/passwords.ts";
+import {
+  cookieFrom, createOrg, json, login, loginSession, testConfig, whoAmI, type App, type SentMail, type Signed,
+} from "./helpers.ts";
+import {
+  advance, auditOf, clock, closeApps, codeFor, countAudit, expectError, factorSnapshot, freshCode, makeApp,
+  mfaLogin, orgWithEnrolledOwner, passwordStep, rows, sess, userIdByEmail, userRow, verify, type Res, type Shared,
+} from "./stage2.helpers.ts";
+
+const NEW_PW = "fresh-lantern-velvet-harbour-31";
+const NEW_PW_2 = "quiet-meadow-copper-window-58";
+
+let shared: Shared;
+let A: App;
+let sentA: SentMail[];
+
+before(async () => {
+  shared = { blocklist: loadBlocklist(), dummyHash: await createDummyHash(testConfig().argon2) };
+  ({ app: A, sent: sentA } = await makeApp(shared));
+});
+
+after(async () => {
+  await closeApps();
+  await pool.end();
+});
+
+const startTotp = (app: App, s: Signed) => app.inject({ method: "POST", url: "/me/mfa/totp/start", headers: sess(s, false) });
+const confirmTotp = (app: App, s: Signed, code: string) =>
+  app.inject({ method: "POST", url: "/me/mfa/totp/confirm", headers: sess(s), payload: { code } });
+const changePassword = (app: App, s: Signed, current: string, next: string) =>
+  app.inject({ method: "POST", url: "/me/password", headers: sess(s), payload: { current_password: current, new_password: next } });
+const logout = (app: App, s: Signed) => app.inject({ method: "POST", url: "/auth/logout", headers: sess(s, false) });
+const forgot = (app: App, slug: string, email: string) =>
+  app.inject({ method: "POST", url: `/t/${slug}/auth/password/forgot`, headers: json, payload: { email } });
+const resetPassword = (app: App, slug: string, token: string, password: string) =>
+  app.inject({ method: "POST", url: `/t/${slug}/auth/password/reset`, headers: json, payload: { token, password } });
+const lastResetToken = (sent: SentMail[], email: string): string => {
+  const t = sent.findLast((m) => m.kind === "password_reset" && m.to === email)?.token;
+  assert.ok(t, `a password reset email for ${email} was expected`);
+  return t;
+};
+const liveSessions = async (tenantId: string, userId: string): Promise<number> =>
+  (await factorSnapshot(tenantId, userId)).sessions.filter((s) => s.revoked_at === null).length;
+const liveResetTokens = async (tenantId: string, userId: string): Promise<number> =>
+  (await rows(tenantId, "SELECT id FROM password_reset_tokens WHERE tenant_id = $1 AND user_id = $2 AND used_at IS NULL", [tenantId, userId])).length;
+
+/**
+ * Stop the next transaction statement whose text matches `match` (and for which `when` is true)
+ * just before it is sent to the database, and keep the request that issued it waiting there
+ * until release(). Only statements inside withTenant()/withAuth() transactions are watched.
+ */
+function holdQuery(match: RegExp, when: () => Promise<boolean> = async () => true) {
+  const connect = pool.connect.bind(pool) as unknown as (cb?: unknown) => Promise<PoolClient>;
+  const watched: PoolClient[] = [];
+  let armed = true;
+  let asking = false; // true while `when` runs its own queries, so they are not watched themselves
+  let open!: () => void;
+  const opened = new Promise<void>((resolve) => { open = resolve; });
+  let hit!: () => void;
+  const reached = new Promise<void>((resolve) => { hit = resolve; });
+
+  (pool as unknown as { connect: unknown }).connect = (cb?: unknown) => {
+    if (cb) return connect(cb); // pool.query(): a single statement, not a transaction
+    return connect().then((client) => {
+      if (!armed || watched.includes(client)) return client;
+      const query = client.query.bind(client) as unknown as (...args: unknown[]) => Promise<unknown>;
+      watched.push(client);
+      (client as unknown as { query: unknown }).query = async (...args: unknown[]) => {
+        const text = typeof args[0] === "string" ? args[0] : "";
+        if (armed && !asking && match.test(text)) {
+          asking = true;
+          let stop: boolean;
+          try { stop = await when(); } finally { asking = false; }
+          if (stop && armed) {
+            armed = false;
+            hit();
+            await opened;
+          }
+        }
+        return query(...args);
+      };
+      return client;
+    });
+  };
+
+  return {
+    /** Resolves when `request` is waiting at the held statement. Fails if it finishes without getting there. */
+    reachedBy(request: Promise<Res>): Promise<void> {
+      return Promise.race([
+        reached,
+        request.then((res) => { throw new Error(`the request finished (${res.statusCode}) without reaching the held statement`); }),
+      ]);
+    },
+    release(): void {
+      armed = false;
+      delete (pool as unknown as { connect?: unknown }).connect;
+      for (const c of watched) delete (c as unknown as { query?: unknown }).query;
+      open();
+    },
+  };
+}
+
+/** True once the user's sign-in attempt has been reserved, which login does just before checking the password. */
+const attemptReserved = (tenantId: string, userId: string) => async (): Promise<boolean> =>
+  (await userRow(tenantId, userId)).auth_attempts === 1;
+
+// Finding 1. Login read the password hash, checked the password with no lock held, then created
+// the session (or the challenge) without looking at the hash again. A password reset that
+// finished in between could not revoke a session that did not exist yet.
+test("review 1a: a login still in flight with the old password gets nothing once the password has been reset", { timeout: 60_000 }, async () => {
+  // An account with no second factor yet: the stale login would have been handed a session.
+  const org = await createOrg(A, sentA, { slug: "stale-org" });
+  const userId = await userIdByEmail(org.tenantId, org.ownerEmail);
+  assert.equal((await forgot(A, org.slug, org.ownerEmail)).statusCode, 202);
+  const token = lastResetToken(sentA, org.ownerEmail);
+  assert.equal((await userRow(org.tenantId, userId)).auth_attempts, 0);
+
+  // Hold the login at the door of the transaction that follows its password check.
+  let hold = holdQuery(/^BEGIN$/, attemptReserved(org.tenantId, userId));
+  try {
+    const stale = login(A, org.slug, org.ownerEmail, org.ownerPassword);
+    await hold.reachedBy(stale);
+    assert.equal((await resetPassword(A, org.slug, token, NEW_PW)).statusCode, 200);
+    hold.release();
+    const res = await stale;
+    expectError(res, 401, "invalid_credentials");
+    assert.equal(cookieFrom(res.headers["set-cookie"], "sid"), undefined);
+  } finally {
+    hold.release();
+  }
+  assert.equal(await liveSessions(org.tenantId, userId), 0, "the reset left no session, and the stale login made none");
+  assert.equal(countAudit(await auditOf(org.tenantId), "auth.login.failure", "failure", "bad_password"), 1);
+  expectError(await login(A, org.slug, org.ownerEmail, org.ownerPassword), 401, "invalid_credentials");
+  assert.equal((await loginSession(A, org.slug, org.ownerEmail, NEW_PW)).scope, "enroll_only");
+
+  // An account with a second factor: the stale login would have been handed a challenge that
+  // the reset, which kills open challenges, had no chance to kill.
+  const { org: org2, owner } = await orgWithEnrolledOwner(A, sentA, "stale-mfa-org");
+  assert.equal((await forgot(A, org2.slug, owner.email)).statusCode, 202);
+  const token2 = lastResetToken(sentA, owner.email);
+  assert.equal((await userRow(org2.tenantId, owner.userId)).auth_attempts, 0);
+
+  hold = holdQuery(/^BEGIN$/, attemptReserved(org2.tenantId, owner.userId));
+  try {
+    const stale = login(A, org2.slug, owner.email, owner.password);
+    await hold.reachedBy(stale);
+    assert.equal((await resetPassword(A, org2.slug, token2, NEW_PW)).statusCode, 200);
+    hold.release();
+    const res = await stale;
+    expectError(res, 401, "invalid_credentials");
+    assert.equal(cookieFrom(res.headers["set-cookie"], "mfa"), undefined);
+  } finally {
+    hold.release();
+  }
+  const open = await rows(org2.tenantId,
+    "SELECT id FROM mfa_challenges WHERE tenant_id = $1 AND user_id = $2 AND consumed_at IS NULL", [org2.tenantId, owner.userId]);
+  assert.equal(open.length, 0, "no challenge issued under the old password is left open");
+  // The second factor is untouched and the new password works with it.
+  assert.equal((await mfaLogin(A, org2.slug, owner.email, NEW_PW, owner.secret)).scope, "full");
+});
+
+// Finding 1, worse variant. When the stored hash was due for rehashing, the stale login wrote
+// its rehash of the OLD password over the hash the reset had just stored.
+test("review 1b: a rehash that was pending in a stale login does not put the old password back", { timeout: 60_000 }, async () => {
+  // On B the cost setting is higher, so every hash written by A is due for rehashing at login.
+  const { app: B } = await makeApp(shared, { ARGON2_T: "3" });
+  const org = await createOrg(A, sentA, { slug: "rehash-org" });
+  const userId = await userIdByEmail(org.tenantId, org.ownerEmail);
+  assert.equal((await forgot(A, org.slug, org.ownerEmail)).statusCode, 202);
+  const token = lastResetToken(sentA, org.ownerEmail);
+
+  const hold = holdQuery(/^BEGIN$/, attemptReserved(org.tenantId, userId));
+  try {
+    const stale = login(B, org.slug, org.ownerEmail, org.ownerPassword);
+    await hold.reachedBy(stale);
+    assert.equal((await resetPassword(A, org.slug, token, NEW_PW)).statusCode, 200);
+    const afterReset = (await userRow(org.tenantId, userId)).password_hash;
+    hold.release();
+    expectError(await stale, 401, "invalid_credentials");
+    assert.equal((await userRow(org.tenantId, userId)).password_hash, afterReset, "the hash the reset stored is still there");
+  } finally {
+    hold.release();
+  }
+  expectError(await login(A, org.slug, org.ownerEmail, org.ownerPassword), 401, "invalid_credentials");
+  assert.equal((await login(A, org.slug, org.ownerEmail, NEW_PW)).statusCode, 200);
+
+  // A rehash still happens when nothing overtakes the login.
+  const before = (await userRow(org.tenantId, userId)).password_hash;
+  assert.equal((await login(B, org.slug, org.ownerEmail, NEW_PW)).statusCode, 200);
+  const rehashed = (await userRow(org.tenantId, userId)).password_hash;
+  assert.notEqual(rehashed, before);
+  assert.match(rehashed ?? "", /t=3/);
+  assert.equal((await login(A, org.slug, org.ownerEmail, NEW_PW)).statusCode, 200);
+});
+
+// Finding 1, same class. Rotation revoked the old session and created the new one without
+// checking that the old one was still live, so a session ended by another request while its own
+// request was in flight came back as a brand-new session.
+test("review 1c: a session that is ended while its own request is in flight is not replaced by a new one", { timeout: 60_000 }, async () => {
+  // Confirming an enrollment rotates the session.
+  const org = await createOrg(A, sentA, { slug: "rotate-org" });
+  const s = await loginSession(A, org.slug, org.ownerEmail, org.ownerPassword);
+  const start = await startTotp(A, s);
+  assert.equal(start.statusCode, 200, start.body);
+  let hold = holdQuery(/FROM mfa_pending_enrollments/);
+  try {
+    const confirming = confirmTotp(A, s, freshCode(start.json().secret as string));
+    await hold.reachedBy(confirming);
+    assert.equal((await logout(A, s)).statusCode, 204);
+    hold.release();
+    const res = await confirming;
+    expectError(res, 401, "unauthenticated");
+    assert.equal(cookieFrom(res.headers["set-cookie"], "sid"), undefined);
+  } finally {
+    hold.release();
+  }
+  const afterConfirm = await factorSnapshot(org.tenantId, s.userId);
+  assert.equal(afterConfirm.sessions.filter((x) => x.revoked_at === null).length, 0, "logged out means logged out");
+  assert.equal(afterConfirm.enr.length, 0, "and the enrollment was not made");
+
+  // Changing the password rotates the session too.
+  const org2 = await createOrg(A, sentA, { slug: "rotate-pw-org", mfaRequired: false });
+  const s2 = await loginSession(A, org2.slug, org2.ownerEmail, org2.ownerPassword);
+  hold = holdQuery(/UPDATE users SET password_hash = \$1[\s\S]*AND password_hash = \$4/);
+  try {
+    const changing = changePassword(A, s2, org2.ownerPassword, NEW_PW);
+    await hold.reachedBy(changing);
+    assert.equal((await logout(A, s2)).statusCode, 204);
+    hold.release();
+    const res = await changing;
+    expectError(res, 401, "unauthenticated");
+    assert.equal(cookieFrom(res.headers["set-cookie"], "sid"), undefined);
+  } finally {
+    hold.release();
+  }
+  assert.equal(await liveSessions(org2.tenantId, s2.userId), 0);
+  expectError(await login(A, org2.slug, org2.ownerEmail, NEW_PW), 401, "invalid_credentials");
+  assert.equal((await login(A, org2.slug, org2.ownerEmail, org2.ownerPassword)).statusCode, 200, "the password was not changed");
+});

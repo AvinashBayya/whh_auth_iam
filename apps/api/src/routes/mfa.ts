@@ -6,7 +6,9 @@ import { revokeUserSessions, rotateSession } from "../db/sessions.ts";
 import { auditInTx } from "../db/tenant-db.ts";
 import { notify, type FullMailer } from "../email/mailer.ts";
 import { sessionCookieHeader } from "../http/cookies.ts";
-import { enrollmentNotPending, mfaNotEnrolled, mfaRequiredByPolicy, mfaVerificationFailed } from "../http/errors.ts";
+import {
+  enrollmentNotPending, mfaNotEnrolled, mfaRequiredByPolicy, mfaVerificationFailed, unauthenticated,
+} from "../http/errors.ts";
 import {
   AuditedFailure, clientIp, clientUserAgent, mfaAccountRateLimit, requireFreshStepUp, runWithAuth, settleFailures,
 } from "../http/guards.ts";
@@ -147,6 +149,8 @@ export function mfaRoutes(deps: MfaDeps): FastifyPluginAsyncZod {
             const session = await rotateSession(db, ctx, cfg, {
               scope: "full", authMethods: ["pwd", "otp"], mfaVerifiedAt: now, ip, userAgent: ua,
             });
+            // This session was ended while the request was running: undo everything above.
+            if (!session) throw unauthenticated();
 
             const who = (await db.query<{ email: string; slug: string }>(
               `SELECT u.email, t.slug FROM users u JOIN tenants t ON t.id = u.tenant_id WHERE u.id = $1 AND u.tenant_id = $2`,
