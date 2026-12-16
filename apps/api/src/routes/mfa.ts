@@ -15,8 +15,9 @@ import {
 import { codeBodySchema } from "../http/schemas.ts";
 import type { Clock } from "../security/clock.ts";
 import {
-  deleteSecondFactor, generateTotpSecret, matchTotpStep, openTotpSecret, otpauthUri, PENDING_ENROLLMENT_TTL_SECONDS,
-  PURPOSE_CONFIRMED, PURPOSE_PENDING, replaceRecoveryCodes, sealTotpSecret, secretToBase32, TOTP, type SealedRow,
+  deleteSecondFactor, generateTotpSecret, loadConfirmedEnrollment, matchTotpStep, openTotpSecret, otpauthUri,
+  PENDING_ENROLLMENT_TTL_SECONDS, PURPOSE_CONFIRMED, PURPOSE_PENDING, replaceRecoveryCodes, sealTotpSecret,
+  secretToBase32, TOTP, type SealedRow,
 } from "../security/mfa.ts";
 
 export type MfaDeps = { config: AppConfig; mailer: FullMailer; clock: Clock };
@@ -79,6 +80,14 @@ export function mfaRoutes(deps: MfaDeps): FastifyPluginAsyncZod {
                    key_version = EXCLUDED.key_version, expires_at = EXCLUDED.expires_at, created_at = now()`,
             [ctx.tenantId, ctx.userId, sealed.secret_ciphertext, sealed.secret_nonce, sealed.key_version, expiresAt],
           );
+          // "No second factor yet" was true when this request started. Look again now that the
+          // pending row is written: a first enrollment confirmed in between makes this a
+          // replacement after all, which needs step-up. The confirmation locks the pending row
+          // and this request writes it, so one of the two always sees the other. If this fails
+          // the transaction rolls back and no pending secret is left behind.
+          if (!ctx.hasConfirmedMfa && (await loadConfirmedEnrollment(db, ctx)) !== null) {
+            requireFreshStepUp(ctx, cfg, now, "mfa.totp.start");
+          }
           await auditInTx(db, ctx.tenantId, {
             actorUserId: ctx.userId, action: "mfa.totp.start", resourceType: "user", resourceId: ctx.userId,
             outcome: "success", ip, userAgent: ua, metadata: { replacement: ctx.hasConfirmedMfa },

@@ -284,3 +284,40 @@ test("review 5: a code from a replaced secret cannot finish a login that was in 
   expectError(await verify(A, org.slug, again, { code: codeFor(owner.secret) }), 401, "mfa_verification_failed");
   assert.equal((await mfaLogin(A, org.slug, owner.email, owner.password, newSecret)).scope, "full");
 });
+
+// Finding 6. `start` decided "this is a first enrollment, no step-up needed" before it wrote
+// the pending secret. A start that overlapped the first confirmation left a pending secret
+// behind, created without step-up, that could later replace the confirmed one.
+test("review 6: a start that overlaps the first confirmation leaves no pending secret behind", { timeout: 60_000 }, async () => {
+  const org = await createOrg(A, sentA, { slug: "leftover-org" });
+  const s = await loginSession(A, org.slug, org.ownerEmail, org.ownerPassword);
+  const first = await startTotp(A, s);
+  assert.equal(first.statusCode, 200, first.body);
+  const secret = first.json().secret as string;
+
+  const hold = holdQuery(/INSERT INTO mfa_pending_enrollments/);
+  let confirmed: Res;
+  let second: Res;
+  try {
+    const overlapping = startTotp(A, s); // has already been told "no confirmed enrollment"
+    await hold.reachedBy(overlapping);
+    confirmed = await confirmTotp(A, s, freshCode(secret));
+    assert.equal(confirmed.statusCode, 200, confirmed.body);
+    hold.release();
+    second = await overlapping;
+  } finally {
+    hold.release();
+  }
+  assert.notEqual(second.statusCode, 200, second.body);
+  assert.equal("secret" in second.json(), false);
+  assert.equal((await factorSnapshot(org.tenantId, s.userId)).pend.length, 0, "no pending secret is left");
+
+  // Ten minutes on (step-up no longer fresh, a pending secret would still be valid): the only
+  // way to a new secret is step-up, and there is nothing to confirm.
+  const cookie = cookieFrom(confirmed.headers["set-cookie"], "sid");
+  assert.ok(cookie);
+  const now = await whoAmI(A, cookie);
+  advance(600);
+  expectError(await startTotp(A, now), 403, "step_up_required");
+  expectError(await confirmTotp(A, now, codeFor(secret)), 409, "enrollment_not_pending");
+});
