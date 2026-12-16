@@ -46,11 +46,16 @@ databases and roles.
 ```
 npm run bootstrap -- --org-name "Acme" --slug acme --email owner@acme.example   # local mode, once
 npm run recover-owner -- --slug acme [--email owner@acme.example]               # local mode only
+npm run unlock-user -- --slug acme --email user@acme.example                    # local mode only
 ```
 
 `recover-owner` is for an organisation whose only owner has lost both the authenticator and the
 recovery codes. It refuses to run unless `DEPLOYMENT_MODE=local`. For a hosted deployment follow
 `docs/runbooks/owner-recovery.md`.
+
+`unlock-user` prints a one-time password reset link for a user who cannot receive one by email,
+for example one whose password stopped working after ten wrong codes. It changes nothing else
+and never touches the second factor. It also refuses to run unless `DEPLOYMENT_MODE=local`.
 
 ## Layout
 

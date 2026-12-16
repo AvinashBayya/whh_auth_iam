@@ -61,7 +61,7 @@ in its contract):
 | 413 | `payload_too_large` | Request body is over 16 KB |
 | 415 | `unsupported_media_type` | A request with a body did not send `Content-Type: application/json` |
 | 429 | `rate_limited` | Too many attempts; `Retry-After` header gives seconds |
-| 500 | `internal_error` | Something failed that should not have. The message is fixed and says nothing about the cause; the cause is in the server log |
+| 500 | `internal_error` | Something failed that should not have. The message is fixed and says nothing about the cause. The server log has the class of the error and, for a database error, its error class; never the error's message |
 | 503 | `service_unavailable` | The request could not be completed right now and nothing was changed; `Retry-After` header gives seconds (stage 2 contract, 2.12) |
 
 Rules that hold everywhere:
