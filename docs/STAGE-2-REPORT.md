@@ -459,4 +459,24 @@ Earlier in the session the same two suites were run in full after the overlap fi
 findings 2, 4 and 9, and on `d893785`; all passed except the interrupted run described under
 "Departures". The commits after `67aa42b` change documents only.
 
-CI on GitHub (`.github/workflows/ci.yml`): CI_PENDING
+CI on GitHub (`.github/workflows/ci.yml`), run 49774224041 on commit `f27a5b9`: success, every
+step. That commit has all the code and tests; the only change after it is this section. The
+whole log (1,210 lines) was read:
+
+| CI step | Output |
+|---|---|
+| Unit tests, no-outside-calls check, type check | "ALL TESTS PASS", "CONFIG TESTS PASS", "NO-OUTSIDE-CALLS CHECK PASSED (31 source files, 6 runtime dependency)" |
+| `npm run test:db`, non-superuser owner | Migrations `001` to `006` applied; both SQL test files passed; 13, 23, 2, 4, 10, 28, 18, 5, 6 and 5 pass, 0 fail, 0 cancelled, 0 skipped |
+| Stage 1 acceptance tests, standalone | 23 of 23 |
+| Stage 2 acceptance tests, standalone | 28 of 28 |
+| `npm run test:db`, superuser owner | The same counts |
+| Migration by an owner that did not create the runtime role | Warned, and applied `001` to `006` |
+| Dependency audit | "found 0 vulnerabilities" |
+
+Warnings in the log, none of them a failure:
+
+- GitHub: `actions/setup-node@v4` targets Node 20, which is deprecated, and is run on Node 24.
+- Node, in `stage2.smtp.test.ts`: "Setting the NODE_TLS_REJECT_UNAUTHORIZED environment variable
+  to '0' makes TLS connections … insecure". The test sets it on purpose, to show that the mail
+  transport still verifies the certificate.
+- Node deprecation notices from the runner's own tooling (`punycode`, `url.parse()`).
