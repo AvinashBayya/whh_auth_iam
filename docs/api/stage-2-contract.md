@@ -39,12 +39,14 @@ sign-in (OIDC).
 | Step-up freshness | 5 minutes | `STEP_UP_SECONDS` (default 300) |
 | Pending enrollment | 15 minutes to confirm after `start` | fixed |
 | Password reset token | 30 minutes, single use | fixed |
+| Second-factor failures in a row | 10, then the password is treated as compromised (section 2.8) | fixed |
+| Password check on a session | counts as fresh for 10 minutes (section 2.6) | fixed |
 
 ### 2.2 Time
 
 Every time-based decision in this stage reads an injected clock (`BuildAppOptions.clock`): the
-TOTP step, challenge and token expiry, pending enrollment expiry, step-up freshness and account
-locks. Tests move the clock; none sleeps.
+TOTP step, challenge and token expiry, pending enrollment expiry, step-up freshness, the freshness
+of a password check, invitation expiry and account locks. Tests move the clock; none sleeps.
 
 Three things stay on the database clock: session idle and absolute expiry (as in stage 1),
 rate-limit windows, and the live-row test inside `auth_challenge_lookup()`. A challenge is
@@ -88,29 +90,61 @@ and the step used to confirm an enrollment.
 | Scope | When | Allowed |
 |---|---|---|
 | `full` | The user has no confirmed enrollment and the policy does not require one; or the second factor was verified for this session | Everything the role allows |
-| `enroll_only` | The policy requires MFA and the user has no confirmed enrollment | `GET /me`, `POST /auth/logout`, `GET /me/mfa`, `POST /me/mfa/totp/start`, `POST /me/mfa/totp/confirm`. Everything else is `403 mfa_enrollment_required` |
+| `enroll_only` | The user has no confirmed enrollment, and either the policy requires MFA or this account must enroll after an owner recovery (section 7) | `GET /me`, `POST /auth/logout`, `GET /me/mfa`, `POST /me/mfa/totp/start`, `POST /me/mfa/totp/confirm`. Everything else is `403 mfa_enrollment_required` |
 
 Rules checked on every authenticated request, from the database, not from what was true at login:
 
 - A route is `full`-only unless it is on the `enroll_only` list above. The restriction is the
   default, not an option a route has to remember.
-- A session is treated as `enroll_only` if it was created as one, or if the policy now requires
-  MFA and the user has no confirmed enrollment.
+- A session is treated as `enroll_only` if it was created as one, or if the user has no confirmed
+  enrollment and one is now required, by the policy or of this account
+  (`users.mfa_enrollment_required_at`).
 - A session of either scope whose `mfa_verified_at` is empty, belonging to a user who now has a
   confirmed enrollment, is refused with `401 unauthenticated`. It was created before the second
   factor existed (or by a password login that raced with the enrollment) and must not outlive it.
 
 `GET /me` reports the scope after these rules.
 
-### 2.6 Step-up
+### 2.6 Checks before a sensitive action
 
-A sensitive action needs `sessions.mfa_verified_at` within the last `STEP_UP_SECONDS`. Otherwise
-it is refused with `403 step_up_required` and the client calls `POST /auth/step-up`.
-`mfa_verified_at` is set by a successful second-factor login (code or recovery code), by
-confirming an enrollment, and by step-up.
+**Fresh step-up.** A sensitive action needs `sessions.mfa_verified_at` within the last
+`STEP_UP_SECONDS`. Otherwise it is refused with `403 step_up_required` and the client calls
+`POST /auth/step-up`. `mfa_verified_at` is set by a successful second-factor login (code or
+recovery code), by confirming an enrollment, and by step-up.
 
 Sensitive actions: starting a replacement enrollment, removing MFA, regenerating recovery codes,
-changing the password when the user has MFA, and resetting another user's MFA.
+changing the password when the user has MFA, resetting another user's MFA, and inviting an
+administrator (an invitation whose role is `admin`; `owner` cannot be invited).
+
+No endpoint changes a user's role. One that does must require fresh step-up when the new role is
+`admin` or `owner`. Test `finding 3c` fails as soon as any statement writes `users.role`.
+
+**A fresh password check.** An account with no confirmed second factor has nothing to step up
+with. Where such an account may still do one of these things, the password stands in: it must have
+been verified on this session within the last 10 minutes (`sessions.password_verified_at`). That
+applies to:
+
+- starting a first enrollment (`POST /me/mfa/totp/start`);
+- inviting an administrator, when the inviter has no confirmed second factor. That is possible
+  only in an organisation whose policy does not require MFA.
+
+Otherwise the answer is `403 password_required`, and the client sends the same request again with
+`current_password` in the body. An account that has a second factor can never use the password in
+place of step-up.
+
+`password_verified_at` is set by a password login that creates a session, by `POST /me/password`
+and by a correct `current_password`. A session created by `POST /t/{slug}/auth/mfa/verify` has
+none. Rotating a session keeps it.
+
+A `current_password` is a sign-in factor and is treated as one, whoever sends it: the attempt is
+reserved before anything is compared (section 2.8); a wrong one answers `401 invalid_credentials`
+and counts toward the account lockout; a right one puts the time on this session. For an account
+with no second factor a right one also clears the failure counts, as a completed login does.
+
+Audit: `auth.step_up.required` (failure, `metadata.action`); `auth.password.required` (failure,
+`metadata.action`); `auth.password.confirm` (success, `metadata.action`); `auth.password.confirm`
+(failure, `metadata.action`, `metadata.reason` `bad_password`, `locked` or
+`password_reset_required`); `auth.lockout`.
 
 ### 2.7 MFA challenge cookie
 
@@ -129,12 +163,37 @@ Every sign-in attempt, with any factor, is reserved before anything is verified,
 that both checks the lock and counts the attempt (`apps/api/src/security/lockout.ts`). A refused
 reservation gets the endpoint's generic failure and nothing is compared.
 
+Two limits are kept, on the user's row and by the same statements:
+
+1. **Per window** (stage 1). `RL_LOGIN_FAILS_PER_ACCOUNT` failures of any factor within
+   `RL_LOGIN_WINDOW_SECONDS` lock the account for 15 minutes, doubling up to 24 hours.
+2. **Per password.** 10 second-factor failures in a row (`users.second_factor_failures`), across
+   every window and every challenge, since the last completed sign-in. The number is fixed.
+
+Rules:
+
 - Password failures, one-time code failures, recovery code failures, step-up failures and
-  wrong-current-password failures all count toward the same per-account lockout.
-- A correct password that still needs a second factor gives its reservation back but does not
-  clear failures. Only a completed login clears them. Otherwise someone who knows the password
-  could reset the count between code guesses.
-- A password reset clears the lock and the count.
+  wrong-current-password failures all count toward the per-window lockout. Only second-factor
+  failures (login verify and step-up; wrong, replayed or overtaken) count toward the second
+  limit. Wrong passwords do not, so nobody can force a stranger to reset their password.
+- A correct password that still needs a second factor gives its reservation back and clears
+  neither count. Only a completed sign-in, a successful step-up or a password change clears
+  them. However many challenges someone who knows the password opens, they get at most 10
+  guesses at the code.
+- A second-factor attempt is reserved, compared and, if wrong, counted in one committed
+  transaction under the user's row lock. Codes sent at the same moment are compared one after
+  another, and the eleventh wrong one is never compared.
+- **The tenth failure in a row means the password is known to someone who does not have the
+  second factor.** It sets `users.password_reset_required_at`. From then on, for that account:
+  the password is refused at login (`401 invalid_credentials`, no challenge), no second factor is
+  compared at verify or step-up (`401 mfa_verification_failed`), and the current password is
+  refused wherever it is asked for. The audit reason is `password_reset_required` each time. The
+  request that made the tenth failure writes `auth.password.reset_required` (failure,
+  `metadata.reason` `second_factor_failures`, `metadata.failures` 10) and the user is sent the
+  "password reset required" email.
+- Only a completed password reset by link (`POST /t/{slug}/auth/password/reset`) clears it,
+  together with the lock and both counts. An administrator's MFA reset does not. Sessions that
+  are already open are not ended by it, but they cannot step up.
 
 | Bucket | Limit | Config | Over the limit |
 |---|---|---|---|
@@ -155,10 +214,9 @@ connection while its transaction is open.
 | 403 | `step_up_required` | The action needs a fresh second-factor check |
 | 403 | `mfa_required_by_policy` | The organisation requires MFA, so it cannot be removed |
 | 409 | `mfa_not_enrolled` | The action needs a confirmed enrollment and there is none |
+| 403 | `password_required` | The action needs the password to have been verified on this session in the last 10 minutes; send it again as `current_password` (section 2.6) |
 | 409 | `enrollment_not_pending` | There is no pending enrollment to confirm, or it expired |
-
-Also used but missing from the stage 1 table: `413 payload_too_large`,
-`415 unsupported_media_type`, `500 internal_error`.
+| 503 | `service_unavailable` | The request lost a deadlock twice. Nothing was changed; `Retry-After: 1` (section 2.12) |
 
 ### 2.10 Responses that carry a secret
 
@@ -180,16 +238,35 @@ logged and does not fail the request.
 | Recovery code used | A login used a recovery code; says how many remain |
 | Password changed | `POST /me/password` |
 | Password reset | `POST /t/{slug}/auth/password/reset` |
+| Password reset required | The tenth second-factor failure in a row (section 2.8). It carries the address of the login page and no token |
 
 The password reset link is `{WEB_ORIGIN}/t/{slug}/reset#token=…`.
+
+**Transport.** With `EMAIL_PROVIDER=smtp`, email is sent over TLS with a verified certificate,
+TLS 1.2 or later. Port 465 is TLS from the first byte. On any other port the connection must be
+upgraded with STARTTLS before anything else is sent; if the server does not offer it, nothing is
+sent, neither the SMTP password nor the message. Certificate verification is set explicitly and
+cannot be switched off by `NODE_TLS_REJECT_UNAUTHORIZED`.
+
+`SMTP_ALLOW_PLAINTEXT=true` lifts the "must upgrade" rule and nothing else, for a local mail relay
+that has no TLS. It is accepted only when `DEPLOYMENT_MODE` is `local`, and a warning is logged at
+startup (`event: "config.warning"`). In hosted mode the service refuses to start with it.
 
 ### 2.12 Requests that overlap
 
 Two requests for the same user can run at the same moment. These rules decide the outcome.
 
-- **Order of locks.** A transaction that changes a user's sign-in state takes the lock on the
-  user's row first: the end of the password step, MFA verify, step-up, forgot password, password
-  reset, administrator reset and owner recovery. Such requests for one user take turns.
+- **One lock order.** Every transaction takes its row locks in this order: the organisation's
+  policy row; an invitation row; one user row (`FOR NO KEY UPDATE`); rows that belong to that
+  user; session rows; the organisation row; the audit chain head, always last. A transaction
+  that changes a user's sign-in state takes that user's row lock first: the end of the password
+  step, MFA verify, step-up, enrollment, removal, forgot password, password reset, password
+  change, administrator reset and owner recovery. Such requests for one user take turns. A
+  handler acting on the caller's own account then checks that its session is still live.
+- **Deadlock.** Transactions that follow the order cannot deadlock each other. If PostgreSQL ends
+  one as a deadlock victim anyway, it is rolled back and run once more. If that fails the same
+  way the answer is `503 service_unavailable` with `Retry-After: 1`, and nothing was changed.
+  Never `500`.
 - **A login overtaken by a password change.** The password is checked with no lock held. The
   transaction that then creates the session or the challenge first locks the user's row and goes
   on only if the stored hash is still the one that was checked and the user is still active.
@@ -229,12 +306,22 @@ Errors: `401 unauthenticated`.
 
 ### POST /me/mfa/totp/start
 
-Authenticated. Any scope. No body.
+Authenticated. Any scope. The body is optional:
 
-Creates a pending secret. Starting again replaces the pending secret. If the user already has a
-confirmed enrollment this starts a replacement and needs fresh step-up; the confirmed secret
-stays valid until the replacement is confirmed. The check is made again after the pending row is
-written (section 2.12).
+```json
+{ "current_password": "…" }
+```
+
+Creates a pending secret. Starting again replaces the pending secret.
+
+- The user already has a confirmed enrollment: this starts a replacement and needs fresh step-up.
+  The confirmed secret stays valid until the replacement is confirmed.
+- The user has none (a first enrollment): the password must have been verified on this session
+  within the last 10 minutes. Otherwise `403 password_required`, and the client sends the request
+  again with `current_password` (section 2.6). A session cookie alone cannot give an account a
+  second factor.
+
+Which of the two applies is read under the user's row lock.
 
 Response `200`:
 
@@ -248,9 +335,12 @@ Response `200`:
 
 Effects: one row in `mfa_pending_enrollments` for the user (replaced if present).
 
-Errors: `401 unauthenticated`, `403 csrf_failed`, `403 step_up_required`.
+Errors: `400 invalid_request`, `401 unauthenticated`, `401 invalid_credentials` (wrong
+`current_password`, or the account is locked), `403 csrf_failed`, `403 step_up_required`,
+`403 password_required`.
 
-Audit: `mfa.totp.start` (success, `metadata.replacement`); `auth.step_up.required` (failure).
+Audit: `mfa.totp.start` (success, `metadata.replacement`); `auth.step_up.required` (failure);
+`auth.password.required` (failure); `auth.password.confirm` (section 2.6).
 
 ### POST /me/mfa/totp/confirm
 
@@ -296,9 +386,15 @@ Authenticated. Scope `full`. Fresh step-up.
 Removes the caller's enrollment, pending enrollment and recovery codes. Refused with
 `403 mfa_required_by_policy` while the organisation's policy requires MFA.
 
+The endpoint is kept on five conditions, each with its own test in
+`apps/api/tests/stage2.decisions.test.ts` (`remove mfa 1` to `remove mfa 5`): it needs fresh
+step-up, it is refused while the organisation requires MFA, it revokes the user's other sessions,
+it emails the user, and it is audited. If one of them can no longer be met, the endpoint goes.
+
 Response `204`. Effects, in one transaction: enrollment, pending enrollment and recovery codes
 deleted; the user's other sessions revoked (reason `mfa_removed`); the current session's
-`mfa_verified_at` cleared and `auth_methods` set to `{pwd}`.
+`mfa_verified_at` cleared and `auth_methods` set to `{pwd}`. Then the user is sent the "MFA
+removed" email.
 
 Errors: `401 unauthenticated`, `403 csrf_failed`, `403 step_up_required`,
 `403 mfa_required_by_policy`, `409 mfa_not_enrolled`.
@@ -320,7 +416,16 @@ Request and failure behaviour are as in stage 1. After a correct password:
 { "status": "mfa_required" }
 ```
 
-In that case the failure count is not cleared and `last_login_at` is not set.
+In that case neither failure count is cleared and `last_login_at` is not set.
+
+A session created here records the time of the password check (`password_verified_at`,
+section 2.6). Its scope is `enroll_only` if the policy requires MFA or the account must enroll
+after an owner recovery.
+
+Two more cases answer `401 invalid_credentials` like every other failure, after one Argon2id
+verification: an account whose password is being treated as compromised (section 2.8, audit
+reason `password_reset_required`), and an account whose password was cleared by
+`iam recover-owner` (section 7).
 
 In both cases the session or the challenge is created only if the password that was checked is
 still the account's password and the user is still active (section 2.12).
@@ -360,21 +465,26 @@ Order of work:
 4. Rate-limit check per account.
 5. Count the attempt on the challenge, in its own committed statement, guarded by "not consumed,
    not expired, attempts below the maximum". Zero rows: fail.
-6. Reserve a sign-in attempt for the account (section 2.8). Refused: fail.
-7. Verify, in one transaction. A code is matched against the confirmed secret; then the
-   challenge is consumed (guarded by `consumed_at IS NULL`, so a challenge works once); then the
-   code passes the replay statement (section 2.4). For a recovery code the challenge is consumed
-   first and the code is then used up with one
-   `UPDATE recovery_codes SET used_at = … WHERE … AND used_at IS NULL RETURNING id`.
+6. The attempt on the account, in one committed transaction under the user's row lock
+   (section 2.8): reserve it (refused: fail, nothing is compared); compare what was submitted
+   with the confirmed secret or the unused recovery codes, reading only; if it is wrong, count
+   the failure there and then.
+7. If it was right, use it, in a second transaction that locks the user's row first. A code is
+   matched against the confirmed secret again; then the challenge is consumed (guarded by
+   `consumed_at IS NULL`, so a challenge works once); then the code passes the replay statement
+   (section 2.4). For a recovery code the challenge is consumed first and the code is then used
+   up with one `UPDATE recovery_codes SET used_at = … WHERE … AND used_at IS NULL RETURNING id`.
 8. Success, in that same transaction: a new `full` session is created with `mfa_verified_at` now
-   and `auth_methods` `{pwd,otp}` or `{pwd,recovery}`, the failure count is cleared and
-   `last_login_at` is set. Any failure in step 7 rolls the whole transaction back.
-9. Failure: count it toward the lockout, write the failure event, answer
-   `401 mfa_verification_failed`.
+   and `auth_methods` `{pwd,otp}` or `{pwd,recovery}`, both failure counts are cleared and
+   `last_login_at` is set. Any failure in step 7 rolls the whole transaction back and is counted
+   afterwards.
+9. Failure: write the failure event, and `auth.lockout` or `auth.password.reset_required` if this
+   failure caused one, and answer `401 mfa_verification_failed`.
 
 Every failure from step 2 onwards has the same status, body and headers: no cookie, unknown
 challenge, wrong organisation, expired challenge, exhausted challenge, used challenge, wrong code,
-replayed code, wrong or used recovery code, locked account. The challenge cookie is not touched on
+replayed code, wrong or used recovery code, locked account, an account whose password is being
+treated as compromised. The challenge cookie is not touched on
 failure. An expired or exhausted challenge cannot be revived: the person logs in with their
 password again.
 
@@ -387,8 +497,8 @@ Errors: `400 invalid_request`, `401 mfa_verification_failed`, `403 csrf_failed`,
 
 Audit: `auth.login.success` (`metadata.method` `otp` or `recovery`); `mfa.recovery_code.used`
 (success, `metadata.remaining`); `auth.mfa.verify` (failure, `metadata.reason` one of `bad_code`,
-`replayed_code`, `bad_recovery_code`, `challenge_dead`, `locked`, `not_active`, `wrong_tenant`);
-`auth.lockout`. A request with no cookie or an unknown challenge cannot be attributed to an
+`replayed_code`, `bad_recovery_code`, `challenge_dead`, `locked`, `not_active`, `wrong_tenant`,
+`password_reset_required`); `auth.lockout`; `auth.password.reset_required`. A request with no cookie or an unknown challenge cannot be attributed to an
 organisation and is written to the application log only. That includes a challenge that has used
 all its attempts or that the database clock has expired: `auth_challenge_lookup()` returns live
 rows only, so a further attempt on a dead challenge looks the same as an unknown one.
@@ -418,7 +528,8 @@ Errors: `400 invalid_request`, `401 unauthenticated`, `401 mfa_verification_fail
 `403 csrf_failed`, `409 mfa_not_enrolled`, `429 rate_limited`.
 
 Audit: `auth.step_up` (success); `auth.step_up` (failure, `metadata.reason` `bad_code`,
-`replayed_code` or `locked`); `auth.lockout`.
+`replayed_code`, `locked` or `password_reset_required`); `auth.lockout`;
+`auth.password.reset_required`.
 
 ### POST /me/mfa/recovery-codes/regenerate
 
@@ -485,8 +596,8 @@ Response `200`:
 Effects, in one transaction: the user's row is locked, then the token's; the token is marked
 used and every other unused reset token of the user is deleted; the password hash is replaced;
 **every** session of the user is revoked (reason `password_reset`); the user's open MFA
-challenges are consumed; the lock and failure count are cleared. No session is created. Then the
-user is emailed.
+challenges are consumed; the lock, both failure counts and `password_reset_required_at` are
+cleared (section 2.8). No session is created. Then the user is emailed.
 
 It never removes, weakens or bypasses MFA: no enrollment, recovery code or policy is touched, and
 the next login still needs the second factor.
@@ -530,9 +641,29 @@ Errors: `400 invalid_request`, `400 weak_password`, `401 unauthenticated`,
 `403 csrf_failed`, `403 step_up_required`.
 
 Audit: `auth.password.change` (success); `auth.password.change` (failure, `metadata.reason`
-`bad_password` or `locked`); `auth.step_up.required` (failure); `auth.lockout`.
+`bad_password`, `locked` or `password_reset_required`); `auth.step_up.required` (failure);
+`auth.lockout`.
 
-## 7. Administrator reset and lost access
+## 7. Invitations, administrator reset and lost access
+
+### POST /invitations (changed)
+
+As stage 1, with two additions.
+
+- The body may carry `current_password` (section 2.6).
+- Inviting an administrator (`"role": "admin"`) is a sensitive action. An inviter who has a
+  confirmed second factor needs fresh step-up: `403 step_up_required`. An inviter who has none
+  needs a fresh password check on this session: `403 password_required`. The check comes before
+  anything is read or written. Inviting a member or an auditor is unchanged.
+
+An invitation's expiry is judged by the injected clock. Accepting an invitation for an address
+that already has an account answers `409 already_member` (stage 1 contract).
+
+Errors added: `401 invalid_credentials` (wrong `current_password`), `403 step_up_required`,
+`403 password_required`.
+
+Audit added: `auth.step_up.required`, `auth.password.required`, `auth.password.confirm`, each
+with `metadata.action` `user.invited`.
 
 ### POST /users/{id}/mfa/reset
 
@@ -574,17 +705,25 @@ iam recover-owner --slug acme [--email owner@acme.example]
 - Acts on the organisation's active owner. With more than one active owner, `--email` is required.
 - In one transaction: deletes the owner's enrollment, pending enrollment and recovery codes;
   revokes all the owner's sessions (reason `owner_recovery`); consumes their open MFA challenges;
-  deletes any unused reset token and creates a new one. It does not change the password.
-- Prints a one-time setup link in the `/t/{slug}/reset#token=…` form, valid 30 minutes. The owner
-  sets a new password with it, logs in, and gets an `enroll_only` session to set up MFA again.
-- Writes `owner.recover` to the audit log (`metadata.via` `cli`, `metadata.sessions_revoked`; no
-  actor, the resource is the owner).
+  deletes any unused reset token and creates a new one.
+- In that same transaction it makes the old password unusable (`password_hash` is set to NULL,
+  which matches no password) and marks the account as having to enroll
+  (`users.mfa_enrollment_required_at`). A login already under way with the old password is
+  refused when it reads the row again.
+- Prints a one-time link in the `/t/{slug}/reset#token=…` form, valid 30 minutes, single use.
+  It is the only way back in. The owner sets a new password with it, logs in, and gets an
+  `enroll_only` session to set up MFA again, whether or not the organisation's policy requires
+  MFA. Confirming the enrollment clears the mark. Running the command again replaces the link.
+- Writes `owner.recover` to the audit log (`metadata.via` `cli`, `metadata.sessions_revoked`,
+  `metadata.password_cleared`; no actor, the resource is the owner).
 
 ### Sole owner locked out, hosted mode
 
-Nothing is built. The manual procedure is `docs/runbooks/owner-recovery.md`. It does the same
-work by hand, as the runtime role, and writes `owner.recover` with `metadata.via` `runbook`. Its
-SQL is executed by acceptance test 24.
+Nothing is built. The manual procedure is `docs/runbooks/owner-recovery.md`. It removes the
+second factor and ends the sessions by hand, as the runtime role, and writes `owner.recover` with
+`metadata.via` `runbook`. Its SQL is executed by acceptance test 24. Unlike the command it does
+not clear the password or mark the account: the owner logs in with their password or uses
+"forgot password". Whether it should is an open item in `docs/DECISIONS.md`.
 
 ## 8. Schema
 
@@ -595,6 +734,15 @@ Migration `003_stage2_mfa.sql`: table `mfa_pending_enrollments` (one row per use
 nonce, key version, expiry), with `tenant_id`, a composite foreign key to `users`, forced row
 level security and the standard policy. It is in the coverage check of
 `db/tests/rls_isolation.sql`.
+
+Migration `004_second_factor_lockout.sql`: `users.second_factor_failures`,
+`users.password_reset_required_at` (section 2.8).
+
+Migration `005_session_password_time.sql`: `sessions.password_verified_at` (section 2.6).
+
+Migration `006_owner_recovery_enrollment.sql`: `users.mfa_enrollment_required_at` (section 7).
+
+No applied migration was edited.
 
 `mfa_enrollments` holds confirmed enrollments only. `recovery_codes`, `mfa_challenges` and
 `password_reset_tokens` are used as created in `001_init.sql`.
@@ -663,6 +811,14 @@ Isolation, audit and hygiene
 28. `db/tests/rls_isolation.sql` and `db/tests/audit_tamper.sql` still pass, with any new table
     covered.
 
+Added after the owner's decisions on the review (section 12). The names are test names.
+
+- `apps/api/tests/stage2.decisions.test.ts`: `finding 2a` to `2d` (ten guesses however many
+  challenges), `finding 3a` to `3c` (inviting an administrator), `finding 4a` to `4d` (first
+  enrollment), `finding 8a` and `8b` (owner recovery), `remove mfa 1` to `5`.
+- `apps/api/tests/stage2.overlap.test.ts`: `overlap 1` to `5` (lock order, deadlock retry, `503`).
+- `apps/api/tests/stage2.smtp.test.ts`: `smtp 1` to `5` (TLS, certificate, refusal to start).
+
 ## 10. Choices made while writing this contract
 
 Each is also recorded in `docs/DECISIONS.md`.
@@ -691,3 +847,18 @@ The review of the built code (`docs/STAGE-2-REPORT.md`) found requests that coul
 harmful order. The rules that now decide those cases are in section 2.12, and the replay
 statement in section 2.4 gained the nonce condition. The endpoints they affect (login, start,
 confirm, forgot, reset, change password) point to section 2.12. Nothing else changed.
+
+## 12. Changed after the owner's decisions on the review
+
+The owner decided each open review finding. What changed in this document:
+
+| Decision | Where |
+|---|---|
+| Finding 2: ten second-factor failures in a row, then the password is compromised | 2.8, 4, 5, 6 |
+| Finding 3: inviting an administrator needs fresh step-up | 2.6, 7 |
+| Finding 4: a first enrollment needs a password check on that session in the last 10 minutes | 2.6, 3 |
+| Finding 8: `iam recover-owner` makes the old password unusable and forces enrollment | 2.5, 7 |
+| Finding 9: SMTP over TLS with a verified certificate | 2.11 |
+| Finding 10: no action | `docs/DECISIONS.md` |
+| `DELETE /me/mfa` is kept, on five tested conditions | 3 |
+| One lock order; a deadlock is retried once, then `503` | 2.12 |

@@ -130,6 +130,30 @@ lockouts double (15 then 30 minutes) and end when the injected clock passes them
 | L-11 | No `Strict-Transport-Security` header. Usually set at the proxy; record the decision. |
 | L-12 | Accepting an invitation for an email that became a user in the meantime fails on the unique index and answers `500`. |
 
+## Follow-up, 16 December 2026 (in the stage 2 pull request)
+
+Tests are in `apps/api/tests/stage1.followup.test.ts` unless said otherwise; the full names are
+in `docs/api/stage-1-contract.md`, section 8.
+
+| # | Outcome | Test |
+|---|---|---|
+| M-2 | Confirmed: a route refuses an `enroll_only` session unless it opts in | `M-2` |
+| M-3 | Confirmed: the scan runs with the logger on, covers the stage 1 flows including local mode, and reads every audit row | `M-3 (local mode)`, `M-3` |
+| M-4 | Tested: Argon2id verifications are counted directly, for every kind of failed login, an inactive organisation included | `M-4`, in `stage1.argon2.test.ts` |
+| M-5 | Open, no code. `docs/DECISIONS.md` | |
+| L-1 | Contract brought in line: `413`, `415`, `500` and `503` are in its error table, and its header says "built" | |
+| L-2 | Tested. The accept route compared against the wall clock; invitation expiry now reads the injected clock | `L-2` |
+| L-3 | Tested | `L-3` |
+| L-4 | Tested | `L-4` |
+| L-5 | Confirmed, on every route and every kind of answer | `L-5` |
+| L-6 | Open, no code. `docs/DECISIONS.md` | |
+| L-7 | Fixed: logged at error level, with nothing secret | `L-7` |
+| L-8 | Open, no code. `docs/DECISIONS.md` | |
+| L-9 | README rule 1 names the helpers that run before an organisation is known | `L-9` |
+| L-10 | Open, no code. `docs/DECISIONS.md` | |
+| L-11 | Open, no code. `docs/DECISIONS.md` | |
+| L-12 | Fixed: `409 already_member` | `L-12` |
+
 ## What changed because of this audit
 
 - `apps/api/src/http/guards.ts`: `runWithAuth()` gains a `rateLimit` option (H-1).

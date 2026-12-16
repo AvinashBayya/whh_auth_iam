@@ -9,6 +9,7 @@
 //   L-5   Cache-Control: no-store on every response
 //   L-7   a failed audit write on the login path is logged, not swallowed
 //   L-12  accepting an invitation for an email that is already a user
+//   L-9   the queries that run outside withTenant() are the ones README rule 1 names
 //
 // M-4 (counting Argon2id verifications) is in stage1.argon2.test.ts: it has to load the password
 // library before anything else does.
@@ -17,6 +18,9 @@
 import { after, before, test } from "node:test";
 import assert from "node:assert/strict";
 import { randomBytes, randomUUID } from "node:crypto";
+import { readdir, readFile } from "node:fs/promises";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
 import { base32Decode } from "../../../packages/core/src/base32.ts";
 import { runBootstrap } from "../src/cli/bootstrap.ts";
 import { runRecoverOwner } from "../src/cli/recover-owner.ts";
@@ -385,6 +389,42 @@ test("L-4: a session cookie chosen by an attacker gains nothing when the victim 
   assert.equal((await whoAmI(A, attacker.cookie)).userId, attacker.userId);
   assert.equal((await whoAmI(A, issued2)).userId, first.userId);
   assert.notEqual(attacker.userId, first.userId);
+});
+
+// ---------- L-9 ----------
+
+test("L-9: the connection pool is used directly only by the helpers that README rule 1 names", async () => {
+  const here = path.dirname(fileURLToPath(import.meta.url));
+  const src = path.resolve(here, "..", "src");
+  const files = (await readdir(src, { recursive: true })).filter((f) => f.endsWith(".ts")).map((f) => f.replaceAll("\\", "/")).sort();
+  assert.ok(files.length > 20, "the source tree was read");
+  const direct: string[] = [];
+  const driver: string[] = [];
+  for (const f of files) {
+    const text = await readFile(path.join(src, f), "utf8");
+    // Every statement sent on the pool itself, and every connection taken from it.
+    for (const m of text.matchAll(/\bpool\s*\.\s*(query|connect)\s*(?:<[^>]*>)?\(\s*(?:"([^"]*)")?/g)) {
+      direct.push(`${f}: ${m[1]}${m[2] === undefined ? "" : ` ${m[2]}`}`);
+    }
+    // Only one file may hold the database driver itself; the others import its types.
+    if (/^import\s+(?!type\b)[^;]*from\s+"pg"/m.test(text) || /require\(\s*"pg"\s*\)/.test(text)) driver.push(f);
+  }
+  assert.deepEqual(driver, ["db/tenant-db.ts"]);
+  assert.deepEqual(direct, [
+    "db/auth-context.ts: query SELECT * FROM auth_session_lookup($1)", // withAuth(): the only way to find a session
+    "db/auth-context.ts: query SELECT status FROM tenants WHERE id = $1", // withAuth(): is the organisation active
+    "db/auth-context.ts: query SELECT * FROM auth_challenge_lookup($1)", // findChallenge(): the only way to find a challenge
+    "db/tenant-db.ts: connect", // withTenant()
+    "db/tenant-db.ts: connect", // recordAudit()
+    "db/tenant-db.ts: query SELECT rate_limit_hit($1, $2, $3) AS ok", // rateLimitHit()
+    "db/tenant-db.ts: query SELECT id, slug, name, status FROM tenants WHERE slug = $1", // findTenantBySlug()
+    "db/tenant-db.ts: query SELECT EXISTS (SELECT 1 FROM tenants) AS exists", // hasAnyTenant()
+    "db/tenant-db.ts: query SELECT 1", // isDbReady()
+  ], "a new query outside withTenant() must be justified, and named in README rule 1");
+  const readme = await readFile(path.resolve(here, "..", "..", "..", "README.md"), "utf8");
+  for (const name of ["findTenantBySlug()", "hasAnyTenant()", "isDbReady()", "rateLimitHit()", "auth_session_lookup()", "auth_challenge_lookup()", "recordAudit()"]) {
+    assert.ok(readme.includes(`\`${name}\``), `README rule 1 names ${name}`);
+  }
 });
 
 // ---------- M-3 ----------

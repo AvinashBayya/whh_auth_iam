@@ -1,7 +1,7 @@
 # Stage 1 contract: accounts and login
 
-Status: agreed design, not yet built. Build to this document. If something here cannot be built as
-written, change this document first, in the same pull request as the code.
+Status: built, and in step with the code. Change this document in the same pull request as any
+change to the behaviour it describes. Stage 2 adds to it in `docs/api/stage-2-contract.md`.
 
 Stage 1 is done when a person can sign up an organisation, verify their email, invite a colleague,
 log in, see their sessions and log out, with every acceptance test in section 8 passing in CI.
@@ -30,6 +30,8 @@ change, changing a user's role or status, policy editing, audit viewing, product
 - Unknown fields in a request body are refused with `400 invalid_request`.
 - Identifiers are UUIDs. Times are RFC 3339 in UTC, for example `2026-12-10T09:30:00Z`.
 - No endpoint changes state on `GET`.
+- Every response carries `Cache-Control: no-store`: success, error, `404` for an unknown route and
+  the answer to a CORS preflight alike.
 
 ### 2.2 Errors
 
@@ -39,7 +41,8 @@ Every error has this shape and no stack trace:
 { "error": { "code": "invalid_request", "message": "Human-readable sentence.", "fields": { "email": "must be an email address" } } }
 ```
 
-`fields` appears only with `invalid_request`. Codes used in stage 1:
+`fields` appears only with `invalid_request`. Codes used in stage 1 (stage 2 adds its own, listed
+in its contract):
 
 | HTTP | code | Meaning |
 |---|---|---|
@@ -55,7 +58,11 @@ Every error has this shape and no stack trace:
 | 404 | `not_found` | Unknown object, or an object in another organisation |
 | 409 | `slug_taken` | Organisation address already in use |
 | 409 | `already_member` | That email already has an account in this organisation |
+| 413 | `payload_too_large` | Request body is over 16 KB |
+| 415 | `unsupported_media_type` | A request with a body did not send `Content-Type: application/json` |
 | 429 | `rate_limited` | Too many attempts; `Retry-After` header gives seconds |
+| 500 | `internal_error` | Something failed that should not have. The message is fixed and says nothing about the cause; the cause is in the server log |
+| 503 | `service_unavailable` | The request could not be completed right now and nothing was changed; `Retry-After` header gives seconds (stage 2 contract, 2.12) |
 
 Rules that hold everywhere:
 
@@ -94,6 +101,9 @@ A session is found with `auth_session_lookup(token_hash)` and in no other way.
 |---|---|---|
 | `full` | MFA not required by the organisation's policy (stage 1), or MFA verified (stage 2) | Everything the role allows |
 | `enroll_only` | Policy requires MFA and the user has no confirmed enrollment | `GET /me`, `POST /auth/logout`, and the stage 2 enrollment endpoints. Everything else is `403 mfa_enrollment_required` |
+
+A route refuses an `enroll_only` session unless the route itself opts in. The restriction is the
+default, so a new route that says nothing is closed to a session that has not set up MFA.
 
 `tenant_policies.mfa_required` defaults to `true`. So in stage 1 a new organisation's owner gets an
 `enroll_only` session and cannot invite anyone until stage 2 ships MFA enrollment. That is the
@@ -147,6 +157,9 @@ Each repeat lockout doubles the time, up to 24 hours. A locked account answers
 - A success event is written with `auditInTx()` as the last statement before the commit.
 - A failure event is written through `withTenant(…, { auditOnFailure })` or `recordAudit()`, after
   the request transaction has ended, so it survives the rollback.
+- If a failure event cannot be written, the request is answered as it would have been and the loss
+  is logged at error level: `event: "audit.write_failed"`, the action, the kind of error and the
+  database's error class. Never the error's message (it can quote the row), never request data.
 - `metadata` never contains passwords, tokens, cookies or full email addresses of unknown accounts.
 - Events for a login attempt against an unknown organisation cannot be attributed to a tenant and
   are written to the application log only.
@@ -369,9 +382,18 @@ Response `200`:
 Effects, in one transaction: invitation `accepted_at` set; `users` row created with the invited
 email and role, the password hash, `email_verified_at` and status `active`. No session is created.
 
-Errors: `400 invalid_request`, `400 invalid_token`, `400 weak_password`, `429 rate_limited`.
+An invitation is valid for 7 days. Its expiry is judged by the service's clock, when it is
+created, listed, counted against the quota and accepted.
 
-Audit: `user.activated`.
+If the invited address already has an account in the organisation (it became a user after the
+invitation was sent): `409 already_member`. The existing account is not changed, the password in
+the request is not stored, and the invitation stays as it was.
+
+Errors: `400 invalid_request`, `400 invalid_token`, `400 weak_password`, `409 already_member`,
+`429 rate_limited`.
+
+Audit: `user.activated`; on `already_member`, `user.activated` with outcome `failure` and
+`{ "reason": "already_member" }` against the invitation.
 
 ### GET /users
 
@@ -454,6 +476,20 @@ Audit and logs
     afterwards.
 22. A failed request still leaves its failure event.
 23. A scan of the test run's logs finds no password, token or cookie value.
+
+Follow-up to `docs/STAGE-1-AUDIT.md`. Each line is the name of a test in
+`apps/api/tests/stage1.followup.test.ts`, except M-4, which is in `stage1.argon2.test.ts`.
+
+- M-2: `M-2: every route refuses an enroll_only session unless it has opted in`
+- M-3: `M-3 (local mode): bootstrap, setup and first login run with the logger on` and
+  `M-3: with the logger on, every endpoint succeeds at least once, and no secret is in the log, in any audit row or in a notification email`
+- M-4: `M-4: every kind of failed login runs exactly one Argon2id verification and gets the identical answer, an inactive organisation included`
+- L-2: `L-2: an invitation link works until it expires and not after`
+- L-3: `L-3: revoking one of your sessions writes session.revoked`
+- L-4: `L-4: a session cookie chosen by an attacker gains nothing when the victim logs in`
+- L-5: `L-5: every response carries Cache-Control: no-store, on every route and for every kind of answer`
+- L-7: `L-7: when the audit record of a failed login cannot be written, that is logged as an error with nothing secret in it`
+- L-12: `L-12: accepting an invitation for an email that is already a user answers 409, not 500`
 
 ## 9. Open items for the builder
 

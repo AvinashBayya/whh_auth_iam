@@ -13,7 +13,8 @@ product (`POST /users/{id}/mfa/reset`). This runbook is not needed.
 
 ## What it does
 
-Exactly what `iam recover-owner` does, minus the password link:
+What `iam recover-owner` does, with two differences: it does not make the old password unusable,
+and it prints no link.
 
 - deletes the owner's authenticator enrollment, any pending enrollment and all recovery codes;
 - ends every session the owner has;
