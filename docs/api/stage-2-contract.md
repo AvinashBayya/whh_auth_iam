@@ -1,7 +1,7 @@
 # Stage 2 contract: second factor, recovery and password reset
 
-Status: agreed design. Build to this document. If something here cannot be built as written,
-change this document first, in the same pull request as the code.
+Status: built. This document describes the code on the `stage-2` branch. If the code has to
+depart from it, change this document first, in the same pull request.
 
 Stage 2 is done when a person can set up an authenticator app, log in with a password and a
 one-time code, recover with a recovery code, reset a forgotten password, and an administrator can
@@ -44,8 +44,11 @@ sign-in (OIDC).
 
 Every time-based decision in this stage reads an injected clock (`BuildAppOptions.clock`): the
 TOTP step, challenge and token expiry, pending enrollment expiry, step-up freshness and account
-locks. Session idle and absolute expiry stay on the database clock, as in stage 1. Tests move the
-clock; none sleeps.
+locks. Tests move the clock; none sleeps.
+
+Three things stay on the database clock: session idle and absolute expiry (as in stage 1),
+rate-limit windows, and the live-row test inside `auth_challenge_lookup()`. A challenge is
+therefore dead as soon as either clock says so.
 
 ### 2.3 Stored secrets
 
@@ -56,6 +59,8 @@ clock; none sleeps.
   another organisation, or from the pending table to the confirmed table does not decrypt.
 - Decryption selects the key by the row's `key_version`, so rows written before a key change keep
   working.
+- A stored secret that does not decrypt (wrong key, or a row that was moved or altered) is not a
+  failed code. The request ends with `500 internal_error` and an error in the application log.
 - A recovery code is stored only as `HMAC-SHA256(RECOVERY_PEPPER, normalised code)`.
 - Challenge and reset tokens follow stage 1 section 2.8: 32 random bytes, base64url, only the
   SHA-256 is stored.
@@ -67,13 +72,16 @@ server runs one guarded statement:
 
 ```sql
 UPDATE mfa_enrollments SET last_used_step = $step
- WHERE tenant_id = $1 AND user_id = $2 AND confirmed_at IS NOT NULL
+ WHERE id = $3 AND tenant_id = $1 AND user_id = $2 AND confirmed_at IS NOT NULL
+   AND secret_nonce = $nonce
    AND (last_used_step IS NULL OR last_used_step < $step)
 RETURNING id
 ```
 
-Zero rows means the step, or a later one, was already used: the attempt fails and nothing further
-is compared. This applies to login, step-up and the step used to confirm an enrollment.
+`$3` and `$nonce` are the id and the nonce of the row the code was matched against. Zero rows
+means the step, or a later one, was already used, or the secret has been replaced since the code
+was matched: the attempt fails and nothing further is compared. This applies to login, step-up
+and the step used to confirm an enrollment.
 
 ### 2.5 Session scope and second-factor state (replaces stage 1 section 2.5)
 
@@ -175,6 +183,30 @@ logged and does not fail the request.
 
 The password reset link is `{WEB_ORIGIN}/t/{slug}/reset#token=…`.
 
+### 2.12 Requests that overlap
+
+Two requests for the same user can run at the same moment. These rules decide the outcome.
+
+- **Order of locks.** A transaction that changes a user's sign-in state takes the lock on the
+  user's row first: the end of the password step, MFA verify, step-up, forgot password, password
+  reset, administrator reset and owner recovery. Such requests for one user take turns.
+- **A login overtaken by a password change.** The password is checked with no lock held. The
+  transaction that then creates the session or the challenge first locks the user's row and goes
+  on only if the stored hash is still the one that was checked and the user is still active.
+  Otherwise nothing is created and the answer is `401 invalid_credentials`. A changed password is
+  counted and audited as a wrong password (`bad_password`); a user who is no longer active is
+  audited as `not_active`. The rehash of a password is written only inside that transaction.
+- **A session ended while its own request runs.** Rotation (confirming an enrollment, changing the
+  password) creates the new session only if it revoked a session that was still live. If a
+  logout, a reset or an administrator ended the session first, the request answers
+  `401 unauthenticated` and changes nothing.
+- **A code matched against a secret that is then replaced** consumes nothing (section 2.4).
+- **A start that overlaps the first confirmation.** `POST /me/mfa/totp/start` checks for a
+  confirmed enrollment again after it has written the pending row. If one has appeared, the
+  request is a replacement and needs fresh step-up; without it nothing is kept.
+- **Reset links.** Requests for a link for one account take turns, so one link is live per user.
+  Using a link deletes every other unused link of that user.
+
 ## 3. Enrollment
 
 ### GET /me/mfa
@@ -201,7 +233,8 @@ Authenticated. Any scope. No body.
 
 Creates a pending secret. Starting again replaces the pending secret. If the user already has a
 confirmed enrollment this starts a replacement and needs fresh step-up; the confirmed secret
-stays valid until the replacement is confirmed.
+stays valid until the replacement is confirmed. The check is made again after the pending row is
+written (section 2.12).
 
 Response `200`:
 
@@ -245,15 +278,16 @@ user's recovery codes are deleted and 10 new ones are created; the current sessi
 (reason `rotated`) and a new one is created with a new token, scope `full`, `mfa_verified_at` now
 and `auth_methods` `{pwd,otp}`; the user's other sessions are revoked (reason `mfa_enrolled`).
 The new session keeps the old one's `auth_time` and absolute expiry. The client reads the new
-CSRF token from `GET /me`.
+CSRF token from `GET /me`. If the current session was ended while the request was running,
+nothing is changed and the answer is `401 unauthenticated` (section 2.12).
 
 A pending secret can never be used to log in or to step up. Only this endpoint reads it.
 
 Errors: `400 invalid_request`, `401 unauthenticated`, `401 mfa_verification_failed` (wrong code),
 `403 csrf_failed`, `409 enrollment_not_pending`, `429 rate_limited`.
 
-Audit: `mfa.totp.confirm` (success, `metadata.replacement`); `mfa.totp.confirm` (failure,
-`metadata.reason` `bad_code` or `not_pending`).
+Audit: `mfa.totp.confirm` (success, `metadata.replacement`, `metadata.key_version`);
+`mfa.totp.confirm` (failure, `metadata.reason` `bad_code` or `not_pending`).
 
 ### DELETE /me/mfa
 
@@ -287,6 +321,9 @@ Request and failure behaviour are as in stage 1. After a correct password:
 ```
 
 In that case the failure count is not cleared and `last_login_at` is not set.
+
+In both cases the session or the challenge is created only if the password that was checked is
+still the account's password and the user is still active (section 2.12).
 
 Audit: `auth.mfa.challenge` (success) when a challenge is issued. Otherwise as stage 1.
 
@@ -324,13 +361,14 @@ Order of work:
 5. Count the attempt on the challenge, in its own committed statement, guarded by "not consumed,
    not expired, attempts below the maximum". Zero rows: fail.
 6. Reserve a sign-in attempt for the account (section 2.8). Refused: fail.
-7. Verify, in one transaction. A code is matched against the confirmed secret and then passes the
-   replay statement (section 2.4). A recovery code is consumed with one
+7. Verify, in one transaction. A code is matched against the confirmed secret; then the
+   challenge is consumed (guarded by `consumed_at IS NULL`, so a challenge works once); then the
+   code passes the replay statement (section 2.4). For a recovery code the challenge is consumed
+   first and the code is then used up with one
    `UPDATE recovery_codes SET used_at = … WHERE … AND used_at IS NULL RETURNING id`.
-8. Success, in that same transaction: the challenge is consumed (guarded by
-   `consumed_at IS NULL`), a new `full` session is created with `mfa_verified_at` now and
-   `auth_methods` `{pwd,otp}` or `{pwd,recovery}`, the failure count is cleared and
-   `last_login_at` is set.
+8. Success, in that same transaction: a new `full` session is created with `mfa_verified_at` now
+   and `auth_methods` `{pwd,otp}` or `{pwd,recovery}`, the failure count is cleared and
+   `last_login_at` is set. Any failure in step 7 rolls the whole transaction back.
 9. Failure: count it toward the lockout, write the failure event, answer
    `401 mfa_verification_failed`.
 
@@ -351,7 +389,9 @@ Audit: `auth.login.success` (`metadata.method` `otp` or `recovery`); `mfa.recove
 (success, `metadata.remaining`); `auth.mfa.verify` (failure, `metadata.reason` one of `bad_code`,
 `replayed_code`, `bad_recovery_code`, `challenge_dead`, `locked`, `not_active`, `wrong_tenant`);
 `auth.lockout`. A request with no cookie or an unknown challenge cannot be attributed to an
-organisation and is written to the application log only.
+organisation and is written to the application log only. That includes a challenge that has used
+all its attempts or that the database clock has expired: `auth_challenge_lookup()` returns live
+rows only, so a further attempt on a dead challenge looks the same as an unknown one.
 
 ## 5. Step-up and recovery codes
 
@@ -415,10 +455,12 @@ Response `202`, always, with the same body and headers:
 
 Order of work: `Origin` check; rate-limit check per IP; resolve the slug; count the request
 against the account bucket (keyed by a hash of the email, so it is counted whether or not the
-account exists); look the user up. For an active user under the account limit: delete their
-unused reset tokens, create a new one, and hand the email to the mailer **without waiting for it**.
-For anyone else: nothing is created. Both paths run one tenant transaction that ends in one audit
-insert, so they do comparable work.
+account exists); look the user up, locking the row so that requests for one account take turns.
+For an active user under the account limit: delete their unused reset tokens, create a new one,
+and hand the email to the mailer **without waiting for it**.
+For anyone else: nothing is created. Both paths run one tenant transaction and write one audit
+event (the success inside the transaction, the refusal just after it), so they do comparable
+work.
 
 Errors: `400 invalid_request`, `403 csrf_failed`, `429 rate_limited` (per IP only).
 
@@ -440,10 +482,11 @@ Response `200`:
 { "status": "password_reset" }
 ```
 
-Effects, in one transaction: the token is marked used; the password hash is replaced; **every**
-session of the user is revoked (reason `password_reset`); the user's open MFA challenges are
-consumed; the lock and failure count are cleared. No session is created. Then the user is
-emailed.
+Effects, in one transaction: the user's row is locked, then the token's; the token is marked
+used and every other unused reset token of the user is deleted; the password hash is replaced;
+**every** session of the user is revoked (reason `password_reset`); the user's open MFA
+challenges are consumed; the lock and failure count are cleared. No session is created. Then the
+user is emailed.
 
 It never removes, weakens or bypasses MFA: no enrollment, recovery code or policy is touched, and
 the next login still needs the second factor.
@@ -477,7 +520,8 @@ Effects, in one transaction: the password hash is replaced (only if it is still 
 verified); the user's other sessions are revoked (reason `password_changed`); the current session
 is rotated (new token, old one revoked) keeping its scope, `mfa_verified_at`, `auth_methods`,
 `auth_time` and absolute expiry; unused reset tokens and open MFA challenges of the user are
-removed. Then the user is emailed.
+removed. Then the user is emailed. If the current session was ended while the request was
+running, nothing is changed and the answer is `401 unauthenticated` (section 2.12).
 
 A wrong current password counts toward the account lockout.
 
@@ -511,7 +555,7 @@ Errors: `401 unauthenticated`, `403 csrf_failed`, `403 forbidden`, `403 step_up_
 
 Audit: `mfa.reset` (success; actor is the administrator, resource is the target user,
 `metadata.target_role`, `metadata.sessions_revoked`); `mfa.reset` (failure, `metadata.reason`
-`self` or `role`); `auth.step_up.required` (failure).
+`self` or `role`, `metadata.target_role`); `auth.step_up.required` (failure).
 
 ### A user's own MFA
 
@@ -530,14 +574,17 @@ iam recover-owner --slug acme [--email owner@acme.example]
 - Acts on the organisation's active owner. With more than one active owner, `--email` is required.
 - In one transaction: deletes the owner's enrollment, pending enrollment and recovery codes;
   revokes all the owner's sessions (reason `owner_recovery`); consumes their open MFA challenges;
-  creates a password reset token.
+  deletes any unused reset token and creates a new one. It does not change the password.
 - Prints a one-time setup link in the `/t/{slug}/reset#token=…` form, valid 30 minutes. The owner
   sets a new password with it, logs in, and gets an `enroll_only` session to set up MFA again.
-- Writes `owner.recover` to the audit log (`metadata.via` `cli`).
+- Writes `owner.recover` to the audit log (`metadata.via` `cli`, `metadata.sessions_revoked`; no
+  actor, the resource is the owner).
 
 ### Sole owner locked out, hosted mode
 
-Nothing is built. The manual procedure is `docs/runbooks/owner-recovery.md`.
+Nothing is built. The manual procedure is `docs/runbooks/owner-recovery.md`. It does the same
+work by hand, as the runtime role, and writes `owner.recover` with `metadata.via` `runbook`. Its
+SQL is executed by acceptance test 24.
 
 ## 8. Schema
 
@@ -634,3 +681,13 @@ Each is also recorded in `docs/DECISIONS.md`.
   `--email` when the organisation has more than one owner.
 - **The per-account forgot-password limit is silent** (`202`, no email), so it cannot be used to
   learn whether an address has an account.
+- **A session with no second-factor check is refused once its user is enrolled**, whatever its
+  scope (section 2.5).
+- **A stored secret that does not decrypt is a `500`**, not a failed code (section 2.3).
+
+## 11. Changed after the independent review
+
+The review of the built code (`docs/STAGE-2-REPORT.md`) found requests that could overlap in a
+harmful order. The rules that now decide those cases are in section 2.12, and the replay
+statement in section 2.4 gained the nonce condition. The endpoints they affect (login, start,
+confirm, forgot, reset, change password) point to section 2.12. Nothing else changed.

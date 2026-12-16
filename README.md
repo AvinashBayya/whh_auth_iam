@@ -8,13 +8,14 @@ The product name is a placeholder until it is chosen.
 
 ## Status
 
-Stage 1 (accounts and login) is complete. Stage 2 adds TOTP MFA enrollment, verification, recovery codes, and password reset.
+Stage 2 (second factor, recovery and password reset) is built and under review on the `stage-2`
+branch. See `docs/STAGE-2-REPORT.md`.
 
 | Stage | What | State |
 |---|---|---|
 | 0 | Foundation: repository, database, tests, CI | Done |
 | 1 | Accounts and login | Done |
-| 2 | Second factor (codes, recovery, password reset) | Next |
+| 2 | Second factor (codes, recovery, password reset) | In review |
 | 3 | Product sign-in (OIDC) | |
 | 4 | Admin console | |
 | 5 | Our authenticator app | |
@@ -29,7 +30,8 @@ npm ci
 npm test            # unit tests, no-outside-calls check, type check
 npm run db:up       # start PostgreSQL 16 in Docker
 npm run test:db     # fresh test database, migration, isolation, integration & acceptance tests
-npm run test:acceptance  # run Stage 1 acceptance tests only
+npm run test:acceptance         # Stage 1 acceptance tests only
+npm run test:acceptance:stage2  # Stage 2 acceptance tests only
 ```
 
 The Docker database listens on port 5433, so it does not clash with another PostgreSQL on 5432.
@@ -39,22 +41,37 @@ Set `IAM_DB_PORT` to use a different port (for both `db:up` and `test:db`).
 PostgreSQL that is not the Docker one, set `OWNER_DATABASE_URL` to an owner role that can create
 databases and roles.
 
+## Commands on the server
+
+```
+npm run bootstrap -- --org-name "Acme" --slug acme --email owner@acme.example   # local mode, once
+npm run recover-owner -- --slug acme [--email owner@acme.example]               # local mode only
+```
+
+`recover-owner` is for an organisation whose only owner has lost both the authenticator and the
+recovery codes. It refuses to run unless `DEPLOYMENT_MODE=local`. For a hosted deployment follow
+`docs/runbooks/owner-recovery.md`.
+
 ## Layout
 
 ```
 db/migrations/     schema, row level security, audit chain, grants
 db/tests/          SQL isolation tests
 packages/core/     one-time codes, secret encryption, recovery codes, config validation
-apps/api/src/db/   tenant transactions, session lookup, audit and rate-limit helpers
-apps/api/tests/    integration tests against a real database
+apps/api/src/db/        tenant transactions, session and challenge lookup, audit and rate-limit helpers
+apps/api/src/http/      guards (scope, CSRF, step-up), errors, cookies, request schemas
+apps/api/src/routes/    one file per group of endpoints
+apps/api/src/security/  passwords, lockout, second-factor storage, the clock
+apps/api/src/cli/       the `iam` command: bootstrap, recover-owner
+apps/api/tests/         integration and acceptance tests against a real database
 scripts/           migration runner, database test runner, no-outside-calls check
-docs/              decisions, API contracts, stage reports, original research
+docs/              decisions, API contracts, stage reports, runbooks, original research
 ```
 
 ## Rules that are not negotiable
 
-1. Every database access goes through `withTenant()`. The organisation comes from the session or
-   the path, never from the request body.
+1. Every database access goes through `withTenant()` or `withAuth()`. The organisation comes from
+   the session, the challenge row or the path, never from a body, query string or header.
 2. Tenant isolation tests pass before any feature is merged.
 3. Secrets never appear in code, logs, audit metadata or chat.
 4. No outbound network calls without an approved line. See `scripts/check-no-egress.mjs`.
@@ -64,6 +81,9 @@ docs/              decisions, API contracts, stage reports, original research
 ## Where to read next
 
 - `docs/DECISIONS.md` for what was decided and what is still open
-- `docs/api/stage-1-contract.md` for the next piece of work
+- `docs/api/stage-1-contract.md` and `docs/api/stage-2-contract.md` for what the API does
+- `docs/STAGE-2-REPORT.md` for what stage 2 built, how it was tested and what is not done
+- `docs/STAGE-1-AUDIT.md` for the review of stage 1 that preceded it
+- `docs/runbooks/` for procedures done by hand
 - `docs/STAGE-0-REPORT.md` for what was fixed and how it was tested
 - `docs/research/` for the original research pack (reference only)
