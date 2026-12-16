@@ -20,7 +20,7 @@ import {
   changePasswordBodySchema, forgotPasswordBodySchema, pathSlugParamsSchema, verifyBodySchema,
 } from "../http/schemas.ts";
 import type { Clock } from "../security/clock.ts";
-import { clearAuthFailuresInTx, reserveAuthAttempt } from "../security/lockout.ts";
+import { clearAuthFailuresInTx, passwordResetCompletedInTx, reserveAuthAttempt } from "../security/lockout.ts";
 import { hashPassword, validatePasswordPolicy, verifyPassword } from "../security/passwords.ts";
 
 export const PASSWORD_RESET_TTL_SECONDS = 1800;
@@ -195,7 +195,8 @@ export function passwordRoutes(deps: PasswordDeps): FastifyPluginAsyncZod {
                 "UPDATE users SET password_hash = $1, updated_at = now() WHERE id = $2 AND tenant_id = $3",
                 [pwHash, row.user_id, tenant.id],
               );
-              await clearAuthFailuresInTx(db, tenant.id, row.user_id);
+              // The one place that lifts "this password is compromised": the password is new.
+              await passwordResetCompletedInTx(db, tenant.id, row.user_id);
               // Every session, everywhere. No new session is created: the person logs in next,
               // and that login still asks for the second factor.
               const revoked = await revokeUserSessions(db, tenant.id, row.user_id, "password_reset");
@@ -246,20 +247,24 @@ export function passwordRoutes(deps: PasswordDeps): FastifyPluginAsyncZod {
           return { ctx, ...u };
         });
         const { ctx } = pre;
-        const failure = (reason: "bad_password" | "locked", count: boolean) =>
+        const failure = (reason: "bad_password" | "locked" | "password_reset_required", count: boolean) =>
           new AuditedFailure(invalidCredentials(), ctx.tenantId, {
             actorUserId: ctx.userId, action: "auth.password.change", resourceType: "user", resourceId: ctx.userId,
             outcome: "failure", metadata: { reason },
-          }, count ? ctx.userId : null);
+          }, count ? { userId: ctx.userId, factor: "password" } : null);
 
         const policyFailure = validatePasswordPolicy(
           newPassword, { email: pre.email, slug: pre.slug, orgName: pre.org }, blocklist);
         if (policyFailure) throw weakPassword(policyFailure);
 
-        // 2. The current password is a sign-in factor: reserve, then verify, like a login.
-        if (!pre.password_hash || !(await reserveAuthAttempt(ctx.tenantId, ctx.userId, cfg.rateLimits, clock()))) {
+        // 2. The current password is a sign-in factor: reserve, then verify, like a login. A
+        //    password that is being treated as compromised is not accepted here either.
+        const reservation = pre.password_hash
+          ? await reserveAuthAttempt(ctx.tenantId, ctx.userId, cfg.rateLimits, clock())
+          : null;
+        if (!pre.password_hash || !reservation?.reserved) {
           await verifyPassword(dummyHash, currentPassword);
-          throw failure("locked", false);
+          throw failure(reservation && !reservation.reserved ? reservation.reason : "locked", false);
         }
         const oldHash = pre.password_hash;
         if (!(await verifyPassword(oldHash, currentPassword))) throw failure("bad_password", true);

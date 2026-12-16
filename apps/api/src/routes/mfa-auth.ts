@@ -14,16 +14,26 @@ import {
 } from "../http/guards.ts";
 import { codeBodySchema, mfaVerifyBodySchema, pathSlugParamsSchema } from "../http/schemas.ts";
 import type { Clock } from "../security/clock.ts";
-import { clearAuthFailuresInTx, reserveAuthAttempt } from "../security/lockout.ts";
+import { attemptSecondFactor, clearAuthFailuresInTx, type FailureResult } from "../security/lockout.ts";
 import {
-  consumeRecoveryCode, consumeTotpStep, countRecoveryCodes, loadConfirmedEnrollment, matchTotpStep,
-  openTotpSecret, PURPOSE_CONFIRMED,
+  compareSecondFactor, consumeRecoveryCode, consumeTotpStep, countRecoveryCodes, loadConfirmedEnrollment,
+  matchTotpStep, openTotpSecret, PURPOSE_CONFIRMED,
 } from "../security/mfa.ts";
 
 export type MfaAuthDeps = { config: AppConfig; mailer: FullMailer; clock: Clock };
 
 type VerifyFailureReason =
-  | "bad_code" | "replayed_code" | "bad_recovery_code" | "challenge_dead" | "locked" | "not_active" | "wrong_tenant";
+  | "bad_code" | "replayed_code" | "bad_recovery_code" | "challenge_dead" | "locked" | "not_active" | "wrong_tenant"
+  | "password_reset_required";
+
+/**
+ * Whether a failure counts toward the account lockout (guards.ts, CountedAttempt): `count` to
+ * have it counted after the transaction has ended, a FailureResult when attemptSecondFactor()
+ * has counted it already, null when it does not count.
+ */
+type Counts = "count" | FailureResult | null;
+const countedAttempt = (userId: string, counts: Counts) =>
+  counts === null ? null : { userId, factor: "second_factor" as const, ...(counts === "count" ? {} : { counted: counts }) };
 
 export function mfaAuthRoutes(deps: MfaAuthDeps): FastifyPluginAsyncZod {
   const { config: cfg, mailer, clock } = deps;
@@ -51,18 +61,18 @@ export function mfaAuthRoutes(deps: MfaAuthDeps): FastifyPluginAsyncZod {
         }
 
         const owner = { tenantId: ch.tenantId, userId: ch.userId };
-        const failure = (reason: VerifyFailureReason, count: boolean) =>
+        const failure = (reason: VerifyFailureReason, counts: Counts) =>
           new AuditedFailure(mfaVerificationFailed(), ch.tenantId, {
             actorUserId: ch.userId, action: "auth.mfa.verify", resourceType: "mfa_challenge", resourceId: ch.id,
             outcome: "failure", metadata: { reason },
-          } satisfies AuditEvent, count ? ch.userId : null);
+          } satisfies AuditEvent, countedAttempt(ch.userId, counts));
 
         const done = await settleFailures(req, deps, async () => {
           // The organisation comes from the challenge row. The path must name that same
           // organisation: a challenge issued by A cannot be completed at B's address.
           const tenant = await findTenantBySlug(req.params.slug);
-          if (!tenant || tenant.id !== ch.tenantId) throw failure("wrong_tenant", false);
-          if (tenant.status !== "active") throw failure("not_active", false);
+          if (!tenant || tenant.id !== ch.tenantId) throw failure("wrong_tenant", null);
+          if (tenant.status !== "active") throw failure("not_active", null);
 
           const acct = mfaAccountRateLimit(cfg, ch.tenantId, ch.userId);
           if (!(await rateLimitHit(acct.key, acct.windowSeconds, acct.max))) throw rateLimited(acct.windowSeconds);
@@ -73,10 +83,22 @@ export function mfaAuthRoutes(deps: MfaAuthDeps): FastifyPluginAsyncZod {
           // max_attempts requests ever get past this line for one challenge, however many arrive
           // at once.
           const counted = await withTenant(ch.tenantId, (db) => countChallengeAttempt(db, ch.tenantId, ch.id, now));
-          if (!counted) throw failure("challenge_dead", false);
+          if (!counted) throw failure("challenge_dead", null);
 
-          // Reserve a sign-in attempt on the account: checks the lock and counts, in one statement.
-          if (!(await reserveAuthAttempt(ch.tenantId, ch.userId, cfg.rateLimits, now))) throw failure("locked", false);
+          // The attempt on the account, in one committed transaction under the user's row lock:
+          // reserve it (which checks the lock), compare what was submitted, and count it if it
+          // is wrong. Ten wrong answers in a row, on any number of challenges, and nothing is
+          // compared for this account any more, right code or wrong (security/lockout.ts).
+          const wrongReason = req.body.code !== undefined ? "bad_code" : "bad_recovery_code";
+          const attempt = await attemptSecondFactor(ch.tenantId, ch.userId, cfg.rateLimits, now,
+            (db) => compareSecondFactor(db, cfg.keys, owner, req.body, now));
+          if (attempt.outcome === "refused") throw failure(attempt.reason, null);
+          // Nothing to verify against: the second factor was reset or removed after the challenge was issued.
+          if (attempt.outcome === "void") throw failure("challenge_dead", null);
+          if (attempt.outcome === "wrong") throw failure(wrongReason, attempt.result);
+
+          // The code was right when compared. Now use it: this transaction matches it again,
+          // because only here are the challenge, the time step or the recovery code consumed.
 
           return withTenant(ch.tenantId, async (db) => {
             // The user's row lock first, as in every transaction that changes a user's sign-in
@@ -85,28 +107,28 @@ export function mfaAuthRoutes(deps: MfaAuthDeps): FastifyPluginAsyncZod {
               "SELECT email, status FROM users WHERE id = $1 AND tenant_id = $2 FOR NO KEY UPDATE",
               [ch.userId, ch.tenantId],
             )).rows[0];
-            if (!user || user.status !== "active") throw failure("not_active", false);
+            if (!user || user.status !== "active") throw failure("not_active", null);
 
             // Only a CONFIRMED enrollment is ever read here. Without one there is nothing to
             // verify against (it was reset or removed after the challenge was issued).
             const enrollment = await loadConfirmedEnrollment(db, owner);
-            if (!enrollment) throw failure("challenge_dead", false);
+            if (!enrollment) throw failure("challenge_dead", null);
 
             let method: "otp" | "recovery";
             let remaining: number | null = null;
             if (req.body.code !== undefined) {
               const secret = openTotpSecret(cfg.keys, owner, PURPOSE_CONFIRMED, enrollment);
               const step = matchTotpStep(secret, req.body.code, now);
-              if (step === null) throw failure("bad_code", true);
+              if (step === null) throw failure("bad_code", "count");
               // A challenge works once. If a concurrent request already used it, stop here.
-              if (!(await consumeChallenge(db, ch.tenantId, ch.id, now))) throw failure("challenge_dead", false);
+              if (!(await consumeChallenge(db, ch.tenantId, ch.id, now))) throw failure("challenge_dead", null);
               // Replay guard. If it refuses, nothing further is compared.
-              if (!(await consumeTotpStep(db, owner, enrollment, step))) throw failure("replayed_code", true);
+              if (!(await consumeTotpStep(db, owner, enrollment, step))) throw failure("replayed_code", "count");
               method = "otp";
             } else {
-              if (!(await consumeChallenge(db, ch.tenantId, ch.id, now))) throw failure("challenge_dead", false);
+              if (!(await consumeChallenge(db, ch.tenantId, ch.id, now))) throw failure("challenge_dead", null);
               if (!(await consumeRecoveryCode(db, owner, cfg.keys, req.body.recovery_code ?? "", now))) {
-                throw failure("bad_recovery_code", true);
+                throw failure("bad_recovery_code", "count");
               }
               remaining = await countRecoveryCodes(db, owner);
               method = "recovery";
@@ -170,9 +192,14 @@ export function mfaAuthRoutes(deps: MfaAuthDeps): FastifyPluginAsyncZod {
             rateLimit: (ctx) => mfaAccountRateLimit(cfg, ctx.tenantId, ctx.userId),
             before: async (ctx) => {
               if (!ctx.hasConfirmedMfa) throw mfaNotEnrolled();
-              if (!(await reserveAuthAttempt(ctx.tenantId, ctx.userId, cfg.rateLimits, clock()))) {
-                throw stepUpFailure(ctx, "locked", false);
-              }
+              // Reserved, compared and counted like a login code (see verify above): step-up is
+              // a second-factor check on the same account, toward the same limits.
+              const now = clock();
+              const attempt = await attemptSecondFactor(ctx.tenantId, ctx.userId, cfg.rateLimits, now,
+                (db) => compareSecondFactor(db, cfg.keys, ctx, { code: req.body.code }, now));
+              if (attempt.outcome === "refused") throw stepUpFailure(ctx, attempt.reason, null);
+              if (attempt.outcome === "void") throw mfaNotEnrolled();
+              if (attempt.outcome === "wrong") throw stepUpFailure(ctx, "bad_code", attempt.result);
             },
           },
           async (ctx, db) => {
@@ -183,8 +210,8 @@ export function mfaAuthRoutes(deps: MfaAuthDeps): FastifyPluginAsyncZod {
             if (!enrollment) throw mfaNotEnrolled();
             const now = clock();
             const step = matchTotpStep(openTotpSecret(cfg.keys, owner, PURPOSE_CONFIRMED, enrollment), req.body.code, now);
-            if (step === null) throw stepUpFailure(ctx, "bad_code", true);
-            if (!(await consumeTotpStep(db, owner, enrollment, step))) throw stepUpFailure(ctx, "replayed_code", true);
+            if (step === null) throw stepUpFailure(ctx, "bad_code", "count");
+            if (!(await consumeTotpStep(db, owner, enrollment, step))) throw stepUpFailure(ctx, "replayed_code", "count");
 
             await db.query(
               `UPDATE sessions
@@ -208,10 +235,11 @@ export function mfaAuthRoutes(deps: MfaAuthDeps): FastifyPluginAsyncZod {
 }
 
 function stepUpFailure(
-  ctx: { tenantId: string; userId: string; sessionId: string }, reason: "bad_code" | "replayed_code" | "locked", count: boolean,
+  ctx: { tenantId: string; userId: string; sessionId: string },
+  reason: "bad_code" | "replayed_code" | "locked" | "password_reset_required", counts: Counts,
 ): AuditedFailure {
   return new AuditedFailure(mfaVerificationFailed(), ctx.tenantId, {
     actorUserId: ctx.userId, action: "auth.step_up", resourceType: "session", resourceId: ctx.sessionId,
     outcome: "failure", metadata: { reason },
-  }, count ? ctx.userId : null);
+  }, countedAttempt(ctx.userId, counts));
 }

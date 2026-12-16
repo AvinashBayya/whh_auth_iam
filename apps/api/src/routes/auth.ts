@@ -17,7 +17,7 @@ export type AuthDeps = {
   clock: Clock;
 };
 
-type LoginFailureReason = "unknown_user" | "bad_password" | "locked" | "not_active";
+type LoginFailureReason = "unknown_user" | "bad_password" | "locked" | "not_active" | "password_reset_required";
 
 /**
  * Thrown inside the last transaction of a login when the account changed while the password was
@@ -146,8 +146,11 @@ export function authRoutes(deps: AuthDeps): FastifyPluginAsyncZod {
         }
 
         // Reserve the attempt BEFORE verifying. This one statement both checks the lock and
-        // counts the attempt, so concurrent guesses cannot all slip past the limit.
-        if (!(await reserveAuthAttempt(tenant.id, user.id, cfg.rateLimits, clock()))) {
+        // counts the attempt, so concurrent guesses cannot all slip past the limit. It also
+        // refuses a password that is being treated as compromised (ten wrong second-factor
+        // attempts in a row): that password opens nothing until it is reset by email.
+        const reservation = await reserveAuthAttempt(tenant.id, user.id, cfg.rateLimits, clock());
+        if (!reservation.reserved) {
           await verifyPassword(dummyHash, password);
           await recordAudit(tenant.id, {
             actorUserId: user.id,
@@ -157,7 +160,7 @@ export function authRoutes(deps: AuthDeps): FastifyPluginAsyncZod {
             outcome: "failure",
             ip,
             userAgent: ua,
-            metadata: { reason: "locked" satisfies LoginFailureReason },
+            metadata: { reason: reservation.reason satisfies LoginFailureReason },
           }).catch(() => {});
           throw invalidCredentials();
         }
@@ -167,7 +170,7 @@ export function authRoutes(deps: AuthDeps): FastifyPluginAsyncZod {
 
         // A wrong password: count it, lock if due, record it, give the one answer.
         const rejectBadPassword = async (): Promise<never> => {
-          const lockInfo = await recordAuthFailure(tenant.id, user.id, cfg.rateLimits, clock());
+          const lockInfo = await recordAuthFailure(tenant.id, user.id, cfg.rateLimits, clock(), "password");
 
           await recordAudit(tenant.id, {
             actorUserId: user.id,
@@ -236,8 +239,9 @@ export function authRoutes(deps: AuthDeps): FastifyPluginAsyncZod {
 
         if (hasConfirmedMfa) {
           // The password is right, but this account has a second factor: NO session yet.
-          // The failure count is not cleared here, only when the second factor succeeds;
+          // Neither failure count is cleared here, only when the second factor succeeds;
           // otherwise knowing the password would reset the count between code guesses.
+          // Only this request's own reservation is given back.
           const now = clock();
           const challenge = await withTenant(tenant.id, async (db) => {
             await stillTheSameAccount(db);

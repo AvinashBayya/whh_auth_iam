@@ -3,9 +3,10 @@ import type { FastifyRequest } from "fastify";
 import type { PoolClient } from "pg";
 import type { AppConfig } from "../../../../packages/core/src/config.ts";
 import { can, UNAUTHENTICATED, withAuth, type AuthContext } from "../db/auth-context.ts";
-import { rateLimitHit, recordAudit, type AuditEvent } from "../db/tenant-db.ts";
+import { rateLimitHit, recordAudit, withTenant, type AuditEvent } from "../db/tenant-db.ts";
+import { notify, type SecurityMailer } from "../email/mailer.ts";
 import type { Clock } from "../security/clock.ts";
-import { recordAuthFailure } from "../security/lockout.ts";
+import { recordAuthFailure, SECOND_FACTOR_MAX_FAILURES, type Factor, type FailureResult } from "../security/lockout.ts";
 import { parseCookie, verifyCsrfToken } from "./cookies.ts";
 import {
   csrfFailed, forbidden, HttpError, mfaEnrollmentRequired, rateLimited, stepUpRequired, unauthenticated,
@@ -153,33 +154,75 @@ export async function lockOwnAccount(db: PoolClient, ctx: AuthContext): Promise<
 // ---------- failures that must be recorded after the transaction has ended ----------
 
 /**
+ * A failed request that counts toward the account lockout (security/lockout.ts): a password or a
+ * code was compared and did not pass.
+ *  - Without `counted`, settleFailures() counts it after the request's transaction has ended.
+ *  - With `counted`, it has been counted already, by attemptSecondFactor(), in the same
+ *    transaction that compared the code. `counted` is what that did, so that the lockout event
+ *    and the notice to the user are still written.
+ */
+export type CountedAttempt = { userId: string; factor: Factor; counted?: FailureResult };
+
+/**
  * Thrown from inside (or around) a request transaction to say: answer with `httpError`, and once
- * the transaction has ended write `event` to the audit log. With `countFor`, the failure also
+ * the transaction has ended write `event` to the audit log. With `attempt`, the failure also
  * counts toward that user's account lockout. settleFailures() does the writing.
  */
 export class AuditedFailure extends Error {
   readonly httpError: HttpError;
   readonly tenantId: string;
   readonly event: AuditEvent;
-  readonly countFor: string | null;
+  readonly attempt: CountedAttempt | null;
 
-  constructor(httpError: HttpError, tenantId: string, event: AuditEvent, countFor: string | null = null) {
+  constructor(httpError: HttpError, tenantId: string, event: AuditEvent, attempt: CountedAttempt | null = null) {
     super(httpError.message);
     this.name = "AuditedFailure";
     this.httpError = httpError;
     this.tenantId = tenantId;
     this.event = event;
-    this.countFor = countFor;
+    this.attempt = attempt;
+  }
+}
+
+export type SettleDeps = { config: AppConfig; clock: Clock; mailer: Pick<SecurityMailer, "sendPasswordResetRequired"> };
+
+/**
+ * An account has just had its tenth second-factor failure in a row (security/lockout.ts), so its
+ * password is now treated as compromised. Record that and tell the account holder by email.
+ * Called once per account, by the request that made it so, with no transaction open.
+ * Neither the event nor the email contains anything secret.
+ */
+export async function announcePasswordResetRequired(
+  req: FastifyRequest, deps: Pick<SettleDeps, "mailer">, tenantId: string, userId: string,
+): Promise<void> {
+  try {
+    await recordAudit(tenantId, {
+      actorUserId: userId, action: "auth.password.reset_required", resourceType: "user", resourceId: userId,
+      outcome: "failure", ip: clientIp(req), userAgent: clientUserAgent(req),
+      metadata: { reason: "second_factor_failures", failures: SECOND_FACTOR_MAX_FAILURES },
+    });
+  } catch (err) {
+    req.log.error({ event: "audit.write_failed", action: "auth.password.reset_required", err: { name: (err as Error)?.name } }, "audit write failed");
+  }
+  try {
+    const who = await withTenant(tenantId, async (db) => (await db.query<{ email: string; slug: string }>(
+      "SELECT u.email, t.slug FROM users u JOIN tenants t ON t.id = u.tenant_id WHERE u.id = $1 AND u.tenant_id = $2",
+      [userId, tenantId],
+    )).rows[0]);
+    if (who) notify(req.log, "password_reset_required", () => deps.mailer.sendPasswordResetRequired(who.email, who.slug));
+  } catch (err) {
+    req.log.error({ event: "mail.send_failed", mail: "password_reset_required", err: { name: (err as Error)?.name } }, "email could not be sent");
   }
 }
 
 /**
  * Run `fn`. If it throws an AuditedFailure, the request transaction is already over: count the
- * failure toward the lockout if asked, write the failure event (and `auth.lockout` when a lock is
- * applied), each in its own committed transaction, then answer with the HTTP error.
+ * failure toward the lockout if asked (and not counted yet), write the failure event (and
+ * `auth.lockout` when a lock is applied, and the notice to the user when the password has just
+ * become compromised), each in its own committed transaction, then answer with the HTTP error.
  */
 export async function settleFailures<T>(
-  req: FastifyRequest, deps: { config: AppConfig; clock: Clock }, fn: () => Promise<T>,
+  req: FastifyRequest, deps: SettleDeps, fn: () => Promise<T>,
 ): Promise<T> {
   try {
     return await fn();
@@ -192,17 +235,18 @@ export async function settleFailures<T>(
         // Never let a logging problem hide the original answer, but do not lose it silently.
         req.log.error({ event: "audit.write_failed", action: event.action, err: { name: (werr as Error)?.name } }, "audit write failed");
       });
-    let lockedSeconds: number | null = null;
-    if (err.countFor) {
-      ({ lockedSeconds } = await recordAuthFailure(err.tenantId, err.countFor, deps.config.rateLimits, deps.clock()));
-    }
+    const attempt = err.attempt;
+    const counted: FailureResult | null = attempt
+      ? attempt.counted ?? await recordAuthFailure(err.tenantId, attempt.userId, deps.config.rateLimits, deps.clock(), attempt.factor)
+      : null;
     await write(err.event);
-    if (err.countFor && lockedSeconds !== null) {
+    if (attempt && counted && counted.lockedSeconds !== null) {
       await write({
-        actorUserId: err.countFor, action: "auth.lockout", resourceType: "user", resourceId: err.countFor,
-        outcome: "failure", metadata: { lock_seconds: lockedSeconds },
+        actorUserId: attempt.userId, action: "auth.lockout", resourceType: "user", resourceId: attempt.userId,
+        outcome: "failure", metadata: { lock_seconds: counted.lockedSeconds },
       });
     }
+    if (attempt && counted?.passwordResetNowRequired) await announcePasswordResetRequired(req, deps, err.tenantId, attempt.userId);
     throw err.httpError;
   }
 }

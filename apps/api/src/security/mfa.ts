@@ -72,6 +72,28 @@ export async function loadConfirmedEnrollment(db: PoolClient, owner: Owner): Pro
 }
 
 /**
+ * Does what was submitted match the user's confirmed second factor right now? Reads only; it
+ * consumes nothing. This is the `compare` step of attemptSecondFactor() (security/lockout.ts):
+ * a wrong answer is counted there, a right one goes on to the request's own transaction, which
+ * matches again and records the code as used. `void` means there is nothing to compare against.
+ */
+export async function compareSecondFactor(
+  db: PoolClient, keys: Keys, owner: Owner, submitted: { code?: string; recovery_code?: string }, now: Date,
+): Promise<"right" | "wrong" | "void"> {
+  const enrollment = await loadConfirmedEnrollment(db, owner);
+  if (!enrollment) return "void";
+  if (submitted.code !== undefined) {
+    const secret = openTotpSecret(keys, owner, PURPOSE_CONFIRMED, enrollment);
+    return matchTotpStep(secret, submitted.code, now) === null ? "wrong" : "right";
+  }
+  const r = await db.query(
+    "SELECT 1 FROM recovery_codes WHERE tenant_id = $1 AND user_id = $2 AND code_hmac = $3 AND used_at IS NULL",
+    [owner.tenantId, owner.userId, hashCode(keys.recoveryPepper, submitted.recovery_code ?? "")],
+  );
+  return r.rowCount === 1 ? "right" : "wrong";
+}
+
+/**
  * Replay guard (packages/core/src/totp.ts): a time step is accepted at most once per enrollment.
  * FALSE means this step, or a later one, was already used, or that the enrollment is no longer
  * the one the code was matched against. The caller rejects and compares nothing further.

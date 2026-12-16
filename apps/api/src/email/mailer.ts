@@ -20,6 +20,7 @@ export interface SecurityMailer {
   sendRecoveryCodeUsed(to: string, slug: string, remaining: number): Promise<void>;
   sendPasswordChanged(to: string, slug: string): Promise<void>;
   sendPasswordResetDone(to: string, slug: string): Promise<void>;
+  sendPasswordResetRequired(to: string, slug: string): Promise<void>;
 }
 
 export type FullMailer = Mailer & SecurityMailer;
@@ -72,6 +73,10 @@ export const messages = {
     subject: "Your password was reset",
     text: `The password for your account was reset using an emailed link, and you have been signed out everywhere. Your second sign-in step is unchanged.\n\n${CONTACT}`,
   }),
+  passwordResetRequired: (signInPage: string): Message => ({
+    subject: "Your password no longer works: reset it to sign in",
+    text: `Someone entered the correct password for your account and then got the second sign-in step wrong 10 times in a row. That means your password may be known to someone else, so it has stopped working. Nobody got in: the second sign-in step held.\n\nTo sign in again, set a new password. Go to the sign-in page and choose "Forgot password":\n\n${signInPage}\n\nYour authenticator app and recovery codes are unchanged, and you will still need them. If the wrong codes were your own, the same steps apply.\n\n${CONTACT}`,
+  }),
 };
 
 export function createMailer(cfg: AppConfig): FullMailer {
@@ -118,6 +123,9 @@ export function createMailer(cfg: AppConfig): FullMailer {
     sendRecoveryCodeUsed: (to, _slug, remaining) => deliver(to, messages.recoveryCodeUsed(remaining), "recovery code used"),
     sendPasswordChanged: (to) => deliver(to, messages.passwordChanged(), "password changed"),
     sendPasswordResetDone: (to) => deliver(to, messages.passwordResetDone(), "password reset done"),
+    // The address of the organisation's sign-in page. No token: the user asks for a reset link themselves.
+    sendPasswordResetRequired: (to, slug) =>
+      deliver(to, messages.passwordResetRequired(`${cfg.origins.web}/t/${encodeURIComponent(slug)}/login`), "password reset required"),
   };
 }
 
@@ -128,7 +136,7 @@ export function createMailer(cfg: AppConfig): FullMailer {
 export function completeMailer(m: Mailer & Partial<SecurityMailer>, onMissing: (method: string) => void): FullMailer {
   const names: (keyof SecurityMailer)[] = [
     "sendPasswordReset", "sendMfaEnrolled", "sendMfaRemoved", "sendMfaReset",
-    "sendRecoveryCodeUsed", "sendPasswordChanged", "sendPasswordResetDone",
+    "sendRecoveryCodeUsed", "sendPasswordChanged", "sendPasswordResetDone", "sendPasswordResetRequired",
   ];
   const filled: Partial<SecurityMailer> = {};
   for (const name of names) {

@@ -367,8 +367,8 @@ export function failAsDeadlockVictim(match: RegExp, times: number) {
 }
 
 /**
- * "blocked" as soon as any database session is waiting for a lock; "done" if `request` finishes
- * first. Asks PostgreSQL in a loop; does not sleep.
+ * "blocked" as soon as any session in this test's database is waiting for a lock; "done" if
+ * `request` finishes first. Asks PostgreSQL in a loop; does not sleep.
  */
 export async function blockedOrDone(request: Promise<unknown>): Promise<"blocked" | "done"> {
   let done = false;
@@ -376,7 +376,8 @@ export async function blockedOrDone(request: Promise<unknown>): Promise<"blocked
   void request.then(mark, mark);
   for (;;) {
     if (done) return "done";
-    const r = await pool.query("SELECT 1 FROM pg_locks WHERE NOT granted LIMIT 1");
+    const r = await pool.query(
+      "SELECT 1 FROM pg_stat_activity WHERE datname = current_database() AND wait_event_type = 'Lock' LIMIT 1");
     if (r.rowCount) return "blocked";
     await new Promise<void>((resolve) => setImmediate(resolve));
   }
