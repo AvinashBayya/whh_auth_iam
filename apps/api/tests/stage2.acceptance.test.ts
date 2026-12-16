@@ -1251,3 +1251,377 @@ test("24. iam recover-owner works in local mode and refuses to run in hosted mod
   assert.equal((await rows<{ broken: string | null }>(manual.tenantId, "SELECT audit_verify_chain() AS broken"))[0].broken, null);
   assert.equal((await loginSession(A, manual.slug, manualOwner.email, manualOwner.password)).scope, "enroll_only");
 });
+
+// ------------------------------------------------------------------------------------------
+// Isolation, audit and hygiene
+// ------------------------------------------------------------------------------------------
+
+test("25. a user of organisation A acting on an object of organisation B gets 404, and B's data is unchanged", async () => {
+  const { org: orgA, owner: alice } = await orgWithEnrolledOwner(A, sentA, "iso-a");
+  const { org: orgB, owner: bob } = await orgWithEnrolledOwner(A, sentA, "iso-b");
+  const bobMate = await colleague(A, sentA, bob.session, orgB, "mate@iso-b.test", "member");
+  await startTotp(A, bobMate.session); // B also has a pending enrollment to protect
+
+  const snapshotB = async () => ({
+    bob: await factorSnapshot(orgB.tenantId, bob.userId),
+    mate: await factorSnapshot(orgB.tenantId, bobMate.userId),
+    audit: (await auditOf(orgB.tenantId)).length,
+    policy: await rows(orgB.tenantId, "SELECT mfa_required FROM tenant_policies WHERE tenant_id = $1", [orgB.tenantId]),
+    resetTokens: (await rows(orgB.tenantId, "SELECT 1 FROM password_reset_tokens WHERE tenant_id = $1", [orgB.tenantId])).length,
+  });
+  await forgot(A, orgB.slug, bob.email);
+  const bobResetToken = lastResetToken(sentA, bob.email);
+  const before = await snapshotB();
+
+  // The one new endpoint that names another user. Alice is an owner with a fresh second-factor
+  // check, so in her own organisation this call would succeed.
+  assert.equal((await stepUp(A, alice.session, freshCode(alice.secret))).statusCode, 200);
+  for (const target of [bob.userId, bobMate.userId]) expectError(await resetMfaOf(A, alice.session, target), 404, "not_found");
+
+  // The endpoints that act on "me" take their organisation and user from the session. Naming
+  // another organisation or user in the body, the query string or a header is refused or ignored.
+  const smuggled = { tenant_id: orgB.tenantId, user_id: bob.userId, slug: orgB.slug };
+  const crossHeaders = { ...sess(alice.session), "x-tenant-id": orgB.tenantId, "x-user-id": bob.userId };
+  expectError(await A.inject({ method: "POST", url: "/auth/step-up", headers: crossHeaders, payload: { code: codeFor(alice.secret), ...smuggled } }), 400, "invalid_request");
+  expectError(await A.inject({ method: "POST", url: "/me/mfa/totp/confirm", headers: crossHeaders, payload: { code: codeFor(alice.secret), ...smuggled } }), 400, "invalid_request");
+  expectError(await A.inject({ method: "POST", url: "/me/password", headers: crossHeaders, payload: { current_password: alice.password, new_password: NEW_PW, ...smuggled } }), 400, "invalid_request");
+  const q = `?tenant_id=${orgB.tenantId}&user_id=${bob.userId}&slug=${orgB.slug}`;
+  const noBody = { origin: ORIGIN, cookie: `sid=${alice.session.cookie}`, "x-csrf-token": alice.session.csrf, "x-tenant-id": orgB.tenantId, "x-user-id": bob.userId };
+  const status = await A.inject({ method: "GET", url: `/me/mfa${q}`, headers: noBody });
+  assert.equal(status.statusCode, 200);
+  assert.equal(status.json().recovery_codes_remaining, 10);
+  const regen = await A.inject({ method: "POST", url: `/me/mfa/recovery-codes/regenerate${q}`, headers: noBody });
+  assert.equal(regen.statusCode, 200, regen.body);
+  const start = await A.inject({ method: "POST", url: `/me/mfa/totp/start${q}`, headers: noBody });
+  assert.equal(start.statusCode, 200, start.body);
+  const confirm = await A.inject({ method: "POST", url: `/me/mfa/totp/confirm${q}`, headers: crossHeaders, payload: { code: freshCode(start.json().secret) } });
+  assert.equal(confirm.statusCode, 200, confirm.body);
+  let aliceNow = await whoAmI(A, cookieFrom(confirm.headers["set-cookie"], "sid")!);
+  const changed = await A.inject({ method: "POST", url: `/me/password${q}`, headers: { ...sess(aliceNow), "x-tenant-id": orgB.tenantId }, payload: { current_password: alice.password, new_password: NEW_PW } });
+  assert.equal(changed.statusCode, 200, changed.body);
+  aliceNow = await whoAmI(A, cookieFrom(changed.headers["set-cookie"], "sid")!);
+  // Alice's own regenerated codes are hers only: B cannot log in with one, and A's reset token is no use at B's address.
+  const bobChallenge = await passwordStep(A, orgB.slug, bob.email, bob.password);
+  expectError(await verify(A, orgB.slug, bobChallenge, { recovery_code: regen.json().recovery_codes[0] }), 401, "mfa_verification_failed");
+  expectError(await resetPassword(A, orgA.slug, bobResetToken, NEW_PW_2), 400, "invalid_token");
+  await forgot(A, orgA.slug, alice.email);
+  expectError(await resetPassword(A, orgB.slug, lastResetToken(sentA, alice.email), NEW_PW_2), 400, "invalid_token");
+  // Step-up in A with a code that is valid in B.
+  expectError(await stepUp(A, aliceNow, freshCode(bob.secret)), 401, "mfa_verification_failed");
+
+  const after = await snapshotB();
+  // The only things that changed in B are the ones B's own requests did above: one challenge
+  // attempt with a wrong recovery code (a counted failure and its audit events).
+  assert.deepEqual(after.bob.enr, before.bob.enr);
+  assert.deepEqual(after.bob.codes, before.bob.codes);
+  assert.deepEqual(after.bob.sessions, before.bob.sessions);
+  assert.deepEqual({ ...after.bob.user[0], failed_login_count: 0 }, { ...before.bob.user[0], failed_login_count: 0 });
+  assert.deepEqual(after.mate, before.mate);
+  assert.deepEqual(after.policy, before.policy);
+  assert.equal(after.resetTokens, before.resetTokens);
+  const newInB = (await auditOf(orgB.tenantId)).slice(before.audit);
+  assert.deepEqual(newInB.map((r) => r.action).sort(), ["auth.mfa.challenge", "auth.mfa.verify"], "nothing Alice did was written to B's log");
+  assert.equal(await isAlive(A, bob.session.cookie), true);
+  assert.equal(await isAlive(A, bobMate.session.cookie), true);
+
+  // B's reset token still works at B's own address, and B still logs in with B's factor.
+  assert.equal((await resetPassword(A, orgB.slug, bobResetToken, NEW_PW_2)).statusCode, 200);
+  await mfaLogin(A, orgB.slug, bob.email, NEW_PW_2, bob.secret);
+});
+
+test("26. every endpoint writes its audit events, failures included, and audit_verify_chain() returns NULL", async () => {
+  // A lockout after three failures and two reset emails an hour, so every failure branch can be reached.
+  const { app: L, sent: sentL } = await makeApp(shared, { RL_LOGIN_FAILS_PER_ACCOUNT: "3", RL_RESET_PER_EMAIL_PER_HOUR: "2" });
+  const org = await createOrg(L, sentL, { slug: "ledger-org", mfaRequired: false });
+  const other = await createOrg(L, sentL, { slug: "ledger-other", mfaRequired: false });
+  const plain = await loginSession(L, org.slug, org.ownerEmail, org.ownerPassword);
+  const ownerId = plain.userId;
+  const boss = await colleague(L, sentL, plain, org, "boss@ledger.test", "admin");
+  await addUser(L, sentL, plain, org.slug, "mate@ledger.test", "member");
+  const mateId = await userIdByEmail(org.tenantId, "mate@ledger.test");
+  await addUser(L, sentL, plain, org.slug, "gone@ledger.test", "member");
+  await rows(org.tenantId, "UPDATE users SET status = 'disabled' WHERE tenant_id = $1 AND email = $2", [org.tenantId, "gone@ledger.test"]);
+  const setStatus = (userId: string, status: string) => rows(org.tenantId, "UPDATE users SET status = $2 WHERE id = $1", [userId, status]);
+  const step = (password = org.ownerPassword) => passwordStep(L, org.slug, org.ownerEmail, password);
+
+  // Enrollment.
+  const secret = (await startTotp(L, plain)).json().secret as string;
+  expectError(await confirmTotp(L, plain, wrongCode(secret)), 401, "mfa_verification_failed");
+  const confirmed = await confirmTotp(L, plain, freshCode(secret));
+  assert.equal(confirmed.statusCode, 200, confirmed.body);
+  let s = await whoAmI(L, cookieFrom(confirmed.headers["set-cookie"], "sid")!);
+  expectError(await confirmTotp(L, s, freshCode(secret)), 409, "enrollment_not_pending");
+
+  // Step-up and recovery codes.
+  advance(301);
+  expectError(await regenerate(L, s), 403, "step_up_required");
+  expectError(await stepUp(L, s, wrongCode(secret)), 401, "mfa_verification_failed");
+  const stepCode = freshCode(secret);
+  assert.equal((await stepUp(L, s, stepCode)).statusCode, 200);
+  expectError(await stepUp(L, s, stepCode), 401, "mfa_verification_failed");
+  const regen = await regenerate(L, s);
+  assert.equal(regen.statusCode, 200, regen.body);
+  const codes = regen.json().recovery_codes as string[];
+
+  // Login with a second factor.
+  const ch1 = await step();
+  expectError(await verify(L, org.slug, ch1, { code: wrongCode(secret) }), 401, "mfa_verification_failed");
+  const loginCode = freshCode(secret);
+  assert.equal((await verify(L, org.slug, ch1, { code: loginCode })).statusCode, 200);
+  const ch2 = await step();
+  expectError(await verify(L, org.slug, ch2, { code: loginCode }), 401, "mfa_verification_failed");
+  expectError(await verify(L, org.slug, ch2, { recovery_code: "AAAA-BBBB-CCCC-DDDD" }), 401, "mfa_verification_failed");
+  assert.equal((await verify(L, org.slug, ch2, { recovery_code: codes[0] })).statusCode, 200);
+  const ch3 = await step();
+  expectError(await verify(L, other.slug, ch3, { code: freshCode(secret) }), 401, "mfa_verification_failed");
+  advance(301);
+  expectError(await verify(L, org.slug, ch3, { code: codeFor(secret) }), 401, "mfa_verification_failed");
+  const ch4 = await step();
+  await setStatus(ownerId, "disabled");
+  expectError(await verify(L, org.slug, ch4, { code: freshCode(secret) }), 401, "mfa_verification_failed");
+  await setStatus(ownerId, "active");
+
+  // Lockout, and what a locked account answers on each second-factor endpoint.
+  s = await mfaLogin(L, org.slug, org.ownerEmail, org.ownerPassword, secret);
+  const early = await step();
+  for (let i = 0; i < 3 && (await userRow(org.tenantId, ownerId)).locked_until === null; i++) {
+    expectError(await verify(L, org.slug, await step(), { code: wrongCode(secret) }), 401, "mfa_verification_failed");
+  }
+  assert.notEqual((await userRow(org.tenantId, ownerId)).locked_until, null);
+  expectError(await verify(L, org.slug, early, { code: freshCode(secret) }), 401, "mfa_verification_failed");
+  expectError(await stepUp(L, s, freshCode(secret)), 401, "mfa_verification_failed");
+  expectError(await changePassword(L, s, org.ownerPassword, NEW_PW), 401, "invalid_credentials");
+  advance(901);
+
+  // Password change.
+  s = await mfaLogin(L, org.slug, org.ownerEmail, org.ownerPassword, secret);
+  expectError(await changePassword(L, s, "not-the-right-passphrase", NEW_PW), 401, "invalid_credentials");
+  const changed = await changePassword(L, s, org.ownerPassword, NEW_PW);
+  assert.equal(changed.statusCode, 200, changed.body);
+  s = await whoAmI(L, cookieFrom(changed.headers["set-cookie"], "sid")!);
+
+  // Replacement start, administrator reset, removal.
+  assert.equal((await startTotp(L, s)).statusCode, 200);
+  expectError(await resetMfaOf(L, s, ownerId), 403, "forbidden");
+  assert.equal((await stepUp(L, boss.session, freshCode(boss.secret))).statusCode, 200);
+  expectError(await resetMfaOf(L, boss.session, ownerId), 403, "forbidden");
+  assert.equal((await resetMfaOf(L, s, mateId)).statusCode, 204);
+  await setMfaRequired(org.tenantId, true);
+  expectError(await removeMfa(L, s), 403, "mfa_required_by_policy");
+  await setMfaRequired(org.tenantId, false);
+  assert.equal((await removeMfa(L, s)).statusCode, 204);
+
+  // Forgotten password and reset.
+  assert.equal((await forgot(L, org.slug, org.ownerEmail)).statusCode, 202);
+  assert.equal((await forgot(L, org.slug, "nobody@ledger.test")).statusCode, 202);
+  assert.equal((await forgot(L, org.slug, "gone@ledger.test")).statusCode, 202);
+  const ownerToken = lastResetToken(sentL, org.ownerEmail);
+  assert.equal((await resetPassword(L, org.slug, ownerToken, NEW_PW_2)).statusCode, 200);
+  expectError(await resetPassword(L, org.slug, ownerToken, THIRD_PW), 400, "invalid_token");
+  await forgot(L, org.slug, "mate@ledger.test");
+  const expiredToken = lastResetToken(sentL, "mate@ledger.test");
+  advance(1801);
+  expectError(await resetPassword(L, org.slug, expiredToken, THIRD_PW), 400, "invalid_token");
+  await forgot(L, org.slug, "mate@ledger.test");
+  await setStatus(mateId, "disabled");
+  expectError(await resetPassword(L, org.slug, lastResetToken(sentL, "mate@ledger.test"), THIRD_PW), 400, "invalid_token");
+  await forgot(L, org.slug, org.ownerEmail);
+  await forgot(L, org.slug, org.ownerEmail); // the third in an hour for this address
+
+  // Owner recovery from the command line.
+  seen.tokens.add((await runRecoverOwner({ slug: org.slug }, testConfig({ DEPLOYMENT_MODE: "local" }), clock)).resetLink.split("#token=")[1]);
+
+  const audit = await auditOf(org.tenantId);
+  const expected: [string, "success" | "failure", string?][] = [
+    ["mfa.totp.start", "success"],
+    ["mfa.totp.confirm", "success"], ["mfa.totp.confirm", "failure", "bad_code"], ["mfa.totp.confirm", "failure", "not_pending"],
+    ["mfa.totp.remove", "success"], ["mfa.totp.remove", "failure", "policy"],
+    ["auth.step_up.required", "failure"],
+    ["auth.step_up", "success"], ["auth.step_up", "failure", "bad_code"], ["auth.step_up", "failure", "replayed_code"], ["auth.step_up", "failure", "locked"],
+    ["mfa.recovery_codes.regenerate", "success"],
+    ["auth.mfa.challenge", "success"],
+    ["auth.login.success", "success"],
+    ["mfa.recovery_code.used", "success"],
+    ["auth.mfa.verify", "failure", "bad_code"], ["auth.mfa.verify", "failure", "replayed_code"],
+    ["auth.mfa.verify", "failure", "bad_recovery_code"], ["auth.mfa.verify", "failure", "challenge_dead"],
+    ["auth.mfa.verify", "failure", "locked"], ["auth.mfa.verify", "failure", "not_active"], ["auth.mfa.verify", "failure", "wrong_tenant"],
+    ["auth.lockout", "failure"],
+    ["auth.password.forgot", "success"], ["auth.password.forgot", "failure", "unknown_user"],
+    ["auth.password.forgot", "failure", "not_active"], ["auth.password.forgot", "failure", "rate_limited"],
+    ["auth.password.reset", "success"], ["auth.password.reset", "failure", "used"],
+    ["auth.password.reset", "failure", "expired"], ["auth.password.reset", "failure", "not_active"],
+    ["auth.password.change", "success"], ["auth.password.change", "failure", "bad_password"], ["auth.password.change", "failure", "locked"],
+    ["mfa.reset", "success"], ["mfa.reset", "failure", "self"], ["mfa.reset", "failure", "role"],
+    ["owner.recover", "success"],
+  ];
+  const got = audit.map((r) => `${r.action}/${r.outcome}/${r.metadata?.reason ?? ""}`);
+  for (const [action, outcome, reason] of expected) {
+    assert.ok(countAudit(audit, action, outcome, reason) > 0, `missing ${action} ${outcome} ${reason ?? ""}; got ${[...new Set(got)].join(", ")}`);
+  }
+  assert.ok(hasAudit(audit, "mfa.totp.start", "success", { replacement: true }));
+  assert.ok(hasAudit(audit, "auth.login.success", "success", { method: "otp" }));
+  assert.ok(hasAudit(audit, "auth.login.success", "success", { method: "recovery" }));
+  // Every second-factor event names who it was about.
+  for (const r of audit.filter((x) => /^(mfa\.|auth\.mfa\.|auth\.step_up|auth\.password\.(reset|change))/.test(x.action))) {
+    assert.ok(r.actor_user_id || r.resource_id, `${r.action} has neither an actor nor a resource`);
+  }
+  assert.equal((await auditOf(other.tenantId)).some((r) => r.action.startsWith("auth.mfa")), false, "a crossed challenge is logged in the challenge's organisation only");
+
+  // The chain of every organisation in the database verifies, after everything this run did.
+  const tenants = (await pool.query<{ id: string; slug: string }>("SELECT id, slug FROM tenants")).rows;
+  assert.ok(tenants.length > 30);
+  for (const t of tenants) {
+    const broken = (await rows<{ broken: string | null }>(t.id, "SELECT audit_verify_chain() AS broken"))[0].broken;
+    assert.equal(broken, null, `audit chain of ${t.slug} must verify`);
+  }
+});
+
+test("27. a scan of all test-run logs and all audit metadata finds no code, secret, recovery code, token, password or cookie value", async () => {
+  // First, the one output path the in-memory mailer bypasses: the real console mailer. Outside
+  // development it must print nothing at all, so a reset link never reaches a server's output.
+  const printed: string[] = [];
+  const original = { out: process.stdout.write, err: process.stderr.write };
+  const tap = (target: "out" | "err") => function (this: unknown, chunk: unknown, ...rest: unknown[]) {
+    printed.push(typeof chunk === "string" ? chunk : Buffer.from(chunk as Uint8Array).toString("latin1"));
+    return (original[target] as (...a: unknown[]) => boolean).call(this, chunk, ...rest);
+  };
+  const consoleApp = await buildApp({ config: cfgA, blocklist: shared.blocklist, dummyHash: shared.dummyHash, clock });
+  const org = await createOrg(A, sentA, { slug: "scan-org", mfaRequired: false });
+  process.stdout.write = tap("out") as typeof process.stdout.write;
+  process.stderr.write = tap("err") as typeof process.stderr.write;
+  try {
+    const res = await consoleApp.inject({ method: "POST", url: `/t/${org.slug}/auth/password/forgot`, headers: json, payload: { email: org.ownerEmail } });
+    assert.equal(res.statusCode, 202);
+    await new Promise((resolve) => setImmediate(resolve));
+  } finally {
+    process.stdout.write = original.out;
+    process.stderr.write = original.err;
+    await consoleApp.close();
+  }
+  assert.equal((await rows(org.tenantId, "SELECT 1 FROM password_reset_tokens WHERE tenant_id = $1", [org.tenantId])).length, 1, "the request did create a token");
+  assert.equal(printed.join("").includes("#token="), false);
+  assert.equal(printed.join("").includes("[mail:console]"), false);
+
+  // Everything secret that crossed the API during this run, in either direction.
+  for (const list of allSent) for (const m of list) if (typeof m.token === "string") seen.tokens.add(m.token);
+  const long = new Map<string, string>();
+  for (const p of seen.passwords) long.set(p, "password");
+  for (const t of seen.tokens) long.set(t, "token");
+  for (const c of seen.cookies) long.set(c, "cookie value");
+  for (const s of seen.totpSecrets) {
+    const raw = Buffer.from(base32Decode(s));
+    for (const form of [s, s.toLowerCase(), raw.toString("hex"), raw.toString("base64"), raw.toString("base64url")]) long.set(form, "TOTP secret");
+  }
+  for (const c of seen.recoveryCodes) {
+    for (const form of [c, c.toLowerCase(), c.replaceAll("-", ""), c.replaceAll("-", "").toLowerCase()]) long.set(form.trim(), "recovery code");
+  }
+  for (const k of [...Object.values(cfgA.keys.byVersion), cfgA.keys.recoveryPepper, cfgA.keys.csrfSecret]) {
+    for (const form of [k.toString("base64"), k.toString("base64url"), k.toString("hex")]) long.set(form, "key");
+  }
+  long.delete("");
+  assert.ok(seen.passwords.size >= 5 && seen.totpSecrets.size >= 30 && seen.codes.size >= 100
+    && seen.recoveryCodes.size >= 300 && seen.tokens.size >= 60 && seen.cookies.size >= 100,
+  `the record of secrets looks too small to mean anything: ${JSON.stringify(Object.fromEntries(Object.entries(seen).map(([k, v]) => [k, v.size])))}`);
+
+  const STANDALONE_SIX_DIGITS = /(?<![0-9A-Za-z.])\d{6}(?![0-9A-Za-z])/g;
+  function leaksIn(where: string, text: string): string[] {
+    const found: string[] = [];
+    for (const [value, kind] of long) if (text.includes(value)) found.push(`${kind} in ${where}`);
+    for (const m of text.match(STANDALONE_SIX_DIGITS) ?? []) if (seen.codes.has(m)) found.push(`one-time code in ${where}`);
+    return found;
+  }
+
+  // 1. The request log of every app built in this run, at trace level. The logger's own
+  //    bookkeeping numbers are removed first so that they cannot be mistaken for a 6-digit code.
+  const logs = capturedLogs();
+  const completed = logs.split("\n").filter((l) => l.includes('"msg":"request completed"')).length;
+  assert.ok(requestCount() > 500, `only ${requestCount()} requests were made`);
+  assert.equal(completed, requestCount(), "the log capture holds one 'request completed' line for every request of the run");
+  for (const marker of ['"msg":"incoming request"', '"msg":"request completed"', '"event":"auth.mfa.verify"', '"event":"auth.password.forgot"', '"msg":"unhandled request error"']) {
+    assert.ok(logs.includes(marker), `the captured log should contain ${marker}`);
+  }
+  const logText = logs.replace(/"(pid|time|remotePort|responseTime)":[0-9.]+/g, "").replace(/"(hostname|reqId)":"[^"]*"/g, "");
+
+  // 2. Every audit row of every organisation: the metadata, and every other column as well.
+  const tenants = (await pool.query<{ id: string }>("SELECT id FROM tenants")).rows;
+  let auditText = "";
+  let auditRows = 0;
+  for (const t of tenants) {
+    for (const r of await rows<{ j: string }>(t.id, "SELECT row_to_json(a)::text AS j FROM audit_events a WHERE tenant_id = $1", [t.id])) {
+      auditText += `${r.j}\n`;
+      auditRows++;
+    }
+  }
+  assert.ok(tenants.length > 30 && auditRows > 500, `expected the audit log of a whole run, found ${auditRows} rows in ${tenants.length} organisations`);
+
+  // 3. Every notification email. (The three emails that exist to deliver a link carry their token on purpose.)
+  const notifications = allSent.flat().filter((m) => !["verify", "invite", "password_reset"].includes(m.kind));
+  assert.ok(notifications.length > 50);
+  for (const kind of ["mfa_enrolled", "mfa_removed", "mfa_reset", "recovery_code_used", "password_changed", "password_reset_done"]) {
+    assert.ok(notifications.some((m) => m.kind === kind), `no ${kind} email was sent in this run`);
+  }
+
+  // The scan can see: a planted value of each kind is found.
+  const planted = `{"a":"${[...seen.passwords][0]}","b":" ${[...seen.codes][0]} ","c":"${[...seen.recoveryCodes][0]}"}`;
+  assert.deepEqual(leaksIn("probe", planted).sort(), ["one-time code in probe", "password in probe", "recovery code in probe"]);
+
+  const leaks = [...leaksIn("the request log", logText), ...leaksIn("the audit log", auditText), ...leaksIn("a notification email", JSON.stringify(notifications))];
+  assert.deepEqual([...new Set(leaks)], []);
+});
+
+test("28. db/tests/rls_isolation.sql and db/tests/audit_tamper.sql still pass, with the new table covered", { timeout: 120_000 }, async () => {
+  // The new table is in the isolation test's coverage list.
+  const isolationSql = await readFile(path.join(ROOT, "db", "tests", "rls_isolation.sql"), "utf8");
+  assert.match(isolationSql, /'audit_events','mfa_pending_enrollments'\]/);
+
+  // As the runtime role sees it: every table with a tenant_id has row level security and a policy,
+  // and all but the two documented pre-context tables have it forced.
+  const tables = (await pool.query<{ name: string; rls: boolean; forced: boolean; policies: number }>(
+    `SELECT c.relname AS name, c.relrowsecurity AS rls, c.relforcerowsecurity AS forced,
+            (SELECT count(*)::int FROM pg_policies p WHERE p.schemaname = 'public' AND p.tablename = c.relname) AS policies
+       FROM pg_class c JOIN pg_attribute a ON a.attrelid = c.oid AND a.attname = 'tenant_id' AND NOT a.attisdropped
+      WHERE c.relkind = 'r' AND c.relnamespace = 'public'::regnamespace AND c.relname <> 'audit_chain_heads'`)).rows;
+  assert.ok(tables.some((t) => t.name === "mfa_pending_enrollments"));
+  for (const t of tables) {
+    assert.ok(t.rls && t.policies > 0, `${t.name} must have row level security and a policy`);
+    assert.ok(t.forced || ["sessions", "mfa_challenges"].includes(t.name), `${t.name} must have row level security forced`);
+  }
+  const fk = (await pool.query<{ def: string }>(
+    `SELECT pg_get_constraintdef(oid) AS def FROM pg_constraint WHERE conrelid = 'public.mfa_pending_enrollments'::regclass AND contype = 'f'`)).rows;
+  assert.ok(fk.some((r) => /FOREIGN KEY \(tenant_id, user_id\) REFERENCES users\(tenant_id, id\)/.test(r.def)), "composite foreign key to users");
+
+  // And with real rows: no tenant context sees nothing; one organisation never sees another's.
+  const { org: orgA, owner: alice } = await orgWithEnrolledOwner(A, sentA, "wall-a");
+  const { org: orgB, owner: bob } = await orgWithEnrolledOwner(A, sentA, "wall-b");
+  await startTotp(A, alice.session);
+  await startTotp(A, bob.session);
+  assert.equal((await pool.query("SELECT 1 FROM mfa_pending_enrollments")).rowCount, 0, "no tenant context, no rows");
+  const visibleToA = await rows<{ tenant_id: string }>(orgA.tenantId, "SELECT tenant_id FROM mfa_pending_enrollments");
+  assert.deepEqual(visibleToA.map((r) => r.tenant_id), [orgA.tenantId]);
+  assert.equal((await rows(orgA.tenantId, "UPDATE mfa_pending_enrollments SET expires_at = now() WHERE tenant_id = $1 RETURNING id", [orgB.tenantId])).length, 0);
+  assert.equal((await rows(orgA.tenantId, "DELETE FROM mfa_pending_enrollments WHERE user_id = $1 RETURNING id", [bob.userId])).length, 0);
+  assert.equal((await rows(orgB.tenantId, "SELECT 1 FROM mfa_pending_enrollments")).length, 1);
+
+  // The two SQL test files themselves, run here against a database made for the purpose.
+  const adminUrl = process.env.IAM_TEST_OWNER_URL ?? `postgres://iam_owner:iam_owner_dev@127.0.0.1:${process.env.IAM_DB_PORT ?? "5433"}/postgres`;
+  const dbName = `iam_test_sql_${process.pid}`;
+  const target = new URL(adminUrl);
+  target.pathname = `/${dbName}`;
+  const { migrate } = await import(pathToFileURL(path.join(ROOT, "scripts", "migrate.mjs")).href) as { migrate: (url: string, log: (m: string) => void) => Promise<void> };
+  const { runSqlTests } = await import(pathToFileURL(path.join(ROOT, "scripts", "sql-tests.mjs")).href) as { runSqlTests: (url: string) => Promise<{ file: string; notice: string }[]> };
+  const admin = new pg.Client({ connectionString: adminUrl });
+  await admin.connect();
+  try {
+    await admin.query(`DROP DATABASE IF EXISTS ${dbName} WITH (FORCE)`);
+    await admin.query(`CREATE DATABASE ${dbName}`);
+    const applied: string[] = [];
+    await migrate(target.toString(), (m) => applied.push(m));
+    assert.ok(applied.some((m) => m.includes("003_stage2_mfa.sql")), applied.join("; "));
+    const results = await runSqlTests(target.toString());
+    assert.deepEqual(results.map((r) => r.file), ["audit_tamper.sql", "rls_isolation.sql"]);
+    for (const r of results) assert.match(r.notice, /PASSED/);
+  } finally {
+    await admin.query(`DROP DATABASE IF EXISTS ${dbName} WITH (FORCE)`).catch(() => {});
+    await admin.end();
+  }
+});

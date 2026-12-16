@@ -6,12 +6,13 @@
 //   OWNER_DATABASE_URL  owner role (not the app role), pointing at any existing database; overrides the port
 //   TEST_DB             name of the throwaway database; must contain "test"
 //   IAM_APP_PASSWORD    password to give the runtime role for this run
-import { readdir, readFile } from "node:fs/promises";
+import { readdir } from "node:fs/promises";
 import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import path from "node:path";
 import pg from "pg";
 import { migrate } from "./migrate.mjs";
+import { runSqlTests } from "./sql-tests.mjs";
 
 const root = path.join(path.dirname(fileURLToPath(import.meta.url)), "..");
 const onlyArg = process.argv.find((a) => a.startsWith("--only="))?.slice("--only=".length);
@@ -49,17 +50,10 @@ await resetAndMigrate(false);
 
 if (!onlyArg) {
   console.log("3/4 SQL tests");
-  const sqlDir = path.join(root, "db", "tests");
-  for (const f of (await readdir(sqlDir)).filter((x) => x.endsWith(".sql")).sort()) {
-    const notices = [];
-    await run(ownerTestUrl, async (db) => {
-      db.on("notice", (n) => notices.push(n.message));
-      await db.query(await readFile(path.join(sqlDir, f), "utf8"));
-    });
-    if (!notices.some((n) => n.includes("PASSED"))) {
-      console.error(`  ${f}: did not report PASSED`); process.exit(1);
-    }
-    console.log(`  ${f}: ${notices.find((n) => n.includes("PASSED"))}`);
+  try {
+    for (const r of await runSqlTests(ownerTestUrl)) console.log(`  ${r.file}: ${r.notice}`);
+  } catch (err) {
+    console.error(`  ${err.message}`); process.exit(1);
   }
 }
 
@@ -79,7 +73,11 @@ for (const [idx, f] of testFiles.entries()) {
   console.log(`  running ${f}`);
   const r = spawnSync(process.execPath, ["--test", "--test-reporter=spec", path.join(testDir, f)], {
     cwd: root, stdio: "inherit",
-    env: { ...process.env, DATABASE_URL: urlFor("iam_app", appPassword, testDb), NODE_ENV: "test" },
+    // IAM_TEST_OWNER_URL lets a test create its own throwaway database (stage 2 acceptance test 28).
+    env: {
+      ...process.env, DATABASE_URL: urlFor("iam_app", appPassword, testDb), NODE_ENV: "test",
+      IAM_TEST_OWNER_URL: ownerUrl.toString(),
+    },
   });
   if ((r.status ?? 1) !== 0) process.exit(r.status ?? 1);
 }
