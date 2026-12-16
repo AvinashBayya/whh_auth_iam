@@ -51,3 +51,24 @@ export const usersQuerySchema = z.object({
   limit: z.coerce.number().int().min(1).max(100).default(50),
   after: z.string().uuid("must be a UUID").optional(),
 });
+
+// ---- stage 2
+
+export const totpCodeSchema = z.string().regex(/^\d{6}$/, "must be 6 digits");
+
+export const codeBodySchema = z.strictObject({ code: totpCodeSchema });
+
+// Exactly one of the two. There is deliberately no way to send both.
+export const mfaVerifyBodySchema = z
+  .strictObject({
+    code: totpCodeSchema.optional(),
+    recovery_code: z.string().min(1, "is required").max(64).optional(),
+  })
+  .refine((b) => (b.code === undefined) !== (b.recovery_code === undefined), "send exactly one of code or recovery_code");
+
+export const forgotPasswordBodySchema = z.strictObject({ email: emailSchema });
+
+export const changePasswordBodySchema = z.strictObject({
+  current_password: z.string().min(1, "is required").max(1024),
+  new_password: z.string().min(1, "is required").max(1024),
+});

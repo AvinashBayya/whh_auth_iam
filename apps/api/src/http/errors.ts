@@ -43,6 +43,22 @@ export const forbidden = (message = "You do not have permission to perform this 
 export const mfaEnrollmentRequired = () =>
   new HttpError(403, "mfa_enrollment_required", "MFA enrollment is required before continuing.");
 
+// One answer for every way a second-factor check can fail (wrong, replayed, expired, exhausted...).
+export const mfaVerificationFailed = () =>
+  new HttpError(401, "mfa_verification_failed", "Verification failed.");
+
+export const stepUpRequired = () =>
+  new HttpError(403, "step_up_required", "Confirm your one-time code to continue.");
+
+export const mfaRequiredByPolicy = () =>
+  new HttpError(403, "mfa_required_by_policy", "Your organisation requires a second factor, so it cannot be removed.");
+
+export const mfaNotEnrolled = () =>
+  new HttpError(409, "mfa_not_enrolled", "No second factor is set up for this account.");
+
+export const enrollmentNotPending = () =>
+  new HttpError(409, "enrollment_not_pending", "There is no pending enrollment to confirm. Start again.");
+
 export const csrfFailed = (message = "CSRF verification failed.") =>
   new HttpError(403, "csrf_failed", message);
 

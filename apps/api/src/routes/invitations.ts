@@ -40,7 +40,6 @@ export function invitationRoutes(deps: InvitationDeps): FastifyPluginAsyncZod {
           cfg,
           {
             csrf: true,
-            fullScope: true,
             permission: "user:invite",
             rateLimit: (ctx) => ({
               key: `invites:tenant:${ctx.tenantId}`,
@@ -131,7 +130,7 @@ export function invitationRoutes(deps: InvitationDeps): FastifyPluginAsyncZod {
       const invitations = await runWithAuth(
         req,
         cfg,
-        { fullScope: true, permission: "user:invite" },
+        { permission: "user:invite" },
         async (ctx, db) => {
           const res = await db.query<{
             id: string;
@@ -168,7 +167,7 @@ export function invitationRoutes(deps: InvitationDeps): FastifyPluginAsyncZod {
         await runWithAuth(
           req,
           cfg,
-          { csrf: true, fullScope: true, permission: "user:invite" },
+          { csrf: true, permission: "user:invite" },
           async (ctx, db) => {
             const del = await db.query(
               `DELETE FROM invitations

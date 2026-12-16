@@ -255,7 +255,7 @@ export function authRoutes(deps: AuthDeps): FastifyPluginAsyncZod {
       const ip = clientIp(req);
       const ua = clientUserAgent(req);
 
-      await runWithAuth(req, cfg, { csrf: true }, async (ctx, db) => {
+      await runWithAuth(req, cfg, { csrf: true, allowEnrollOnly: true }, async (ctx, db) => {
         await db.query(
           `UPDATE sessions
               SET revoked_at = now(), revoked_reason = 'logout'

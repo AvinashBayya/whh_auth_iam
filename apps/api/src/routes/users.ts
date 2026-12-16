@@ -15,7 +15,7 @@ export function userRoutes(cfg: AppConfig): FastifyPluginAsyncZod {
         const payload = await runWithAuth(
           req,
           cfg,
-          { fullScope: true, permission: "user:read" },
+          { permission: "user:read" },
           async (ctx, db) => {
             let rows: Array<{
               id: string;

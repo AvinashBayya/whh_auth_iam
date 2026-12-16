@@ -1,7 +1,7 @@
 import Fastify from "fastify";
 import { serializerCompiler, validatorCompiler } from "fastify-type-provider-zod";
 import type { AppConfig } from "../../../packages/core/src/config.ts";
-import { createMailer, type Mailer } from "./email/mailer.ts";
+import { completeMailer, createMailer, type Mailer, type SecurityMailer } from "./email/mailer.ts";
 import { errorHandler } from "./http/errors.ts";
 import { authRoutes } from "./routes/auth.ts";
 import { healthRoutes } from "./routes/health.ts";
@@ -14,37 +14,46 @@ import { createDummyHash, loadBlocklist } from "./security/passwords.ts";
 
 export type BuildAppOptions = {
   config: AppConfig;
-  mailer?: Mailer;
+  /** A mailer that implements only the stage 1 emails is accepted; see completeMailer(). */
+  mailer?: Mailer & Partial<SecurityMailer>;
   blocklist?: ReadonlySet<string>;
   dummyHash?: string;
   /** Source of time for security decisions. Defaults to the system clock; tests inject their own. */
   clock?: Clock;
+  /**
+   * Where to write the request log, for tests that scan it. Request logging is otherwise off
+   * when NODE_ENV=test. This only adds a log destination; it changes no behaviour.
+   */
+  logStream?: NodeJS.WritableStream;
 };
 
 export async function buildApp(opts: BuildAppOptions) {
   const cfg = opts.config;
-  const mailer = opts.mailer ?? createMailer(cfg);
   const blocklist = opts.blocklist ?? loadBlocklist(cfg.passwordBlocklist.path);
   const dummyHash = opts.dummyHash ?? (await createDummyHash(cfg.argon2));
   const clock = opts.clock ?? systemClock;
 
+  const redact = {
+    paths: [
+      "req.headers.cookie",
+      "req.headers.authorization",
+      "req.headers['x-csrf-token']",
+      "res.headers['set-cookie']",
+    ],
+    censor: "[REDACTED]",
+  };
   const app = Fastify({
     bodyLimit: 16 * 1024,
-    logger: cfg.nodeEnv === "test"
-      ? false
-      : {
-          level: cfg.logLevel,
-          redact: {
-            paths: [
-              "req.headers.cookie",
-              "req.headers.authorization",
-              "req.headers['x-csrf-token']",
-              "res.headers['set-cookie']",
-            ],
-            censor: "[REDACTED]",
-          },
-        },
+    logger: opts.logStream
+      ? { level: "trace", stream: opts.logStream, redact }
+      : cfg.nodeEnv === "test"
+        ? false
+        : { level: cfg.logLevel, redact },
   });
+
+  const mailer = opts.mailer
+    ? completeMailer(opts.mailer, (method) => app.log.warn({ event: "mail.not_implemented", method }, "injected mailer cannot send this email"))
+    : createMailer(cfg);
 
   app.setValidatorCompiler(validatorCompiler);
   app.setSerializerCompiler(serializerCompiler);
@@ -62,6 +71,8 @@ export async function buildApp(opts: BuildAppOptions) {
     reply.header("X-Content-Type-Options", "nosniff");
     reply.header("Referrer-Policy", "strict-origin-when-cross-origin");
     reply.header("Content-Security-Policy", "default-src 'self'; frame-ancestors 'none'");
+    // Responses carry session state, CSRF tokens and, in stage 2, secrets that are shown once.
+    reply.header("Cache-Control", "no-store");
     const origin = req.headers.origin;
     if (typeof origin === "string" && allowedOrigins.has(origin)) {
       reply.header("Access-Control-Allow-Origin", origin);

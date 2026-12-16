@@ -88,9 +88,9 @@ Rules checked on every authenticated request, from the database, not from what w
   default, not an option a route has to remember.
 - A session is treated as `enroll_only` if it was created as one, or if the policy now requires
   MFA and the user has no confirmed enrollment.
-- A `full` session whose `mfa_verified_at` is empty, belonging to a user who now has a confirmed
-  enrollment, is refused with `401 unauthenticated`. It was created before the second factor
-  existed and must not outlive it.
+- A session of either scope whose `mfa_verified_at` is empty, belonging to a user who now has a
+  confirmed enrollment, is refused with `401 unauthenticated`. It was created before the second
+  factor existed (or by a password login that raced with the enrollment) and must not outlive it.
 
 `GET /me` reports the scope after these rules.
 

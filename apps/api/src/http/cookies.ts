@@ -19,6 +19,13 @@ export function clearSessionCookieHeader(name: string): string {
   return `${name}=; HttpOnly; Secure; SameSite=Lax; Path=/; Max-Age=0; Expires=Thu, 01 Jan 1970 00:00:00 GMT`;
 }
 
+/** Holds the MFA challenge token between the password step and the second factor. */
+export function mfaCookieHeader(name: string, rawToken: string, maxAgeSeconds: number): string {
+  return `${name}=${rawToken}; HttpOnly; Secure; SameSite=Lax; Path=/; Max-Age=${Math.max(1, Math.floor(maxAgeSeconds))}`;
+}
+
+export const clearMfaCookieHeader = clearSessionCookieHeader;
+
 export function computeCsrfToken(csrfSecret: Buffer, sessionId: string): string {
   return createHmac("sha256", csrfSecret).update(sessionId).digest("base64url");
 }

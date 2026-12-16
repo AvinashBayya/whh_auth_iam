@@ -11,6 +11,10 @@ export type SessionScope = "full" | "enroll_only";
 export type AuthContext = {
   tenantId: string; userId: string; sessionId: string; role: Role; scope: SessionScope;
   mfaVerifiedAt: Date | null; authTime: Date; idleExpiresAt: Date; absoluteExpiresAt: Date;
+  /** The user has a CONFIRMED second factor right now (read in this request's transaction). */
+  hasConfirmedMfa: boolean;
+  /** The organisation's policy requires a second factor right now. */
+  mfaRequired: boolean;
 };
 
 /** Marks "not signed in" so it can never be confused with a handler's own return value. */
@@ -28,7 +32,12 @@ export async function withAuth<T>(
   const t = (await pool.query("SELECT status FROM tenants WHERE id = $1", [s.tenant_id])).rows[0];
   if (!t || t.status !== "active") return UNAUTHENTICATED;
   return withTenant(s.tenant_id, async (db) => {
-    const u = (await db.query("SELECT role, status FROM users WHERE id = $1 AND tenant_id = $2",
+    const u = (await db.query(
+      `SELECT u.role, u.status,
+              EXISTS (SELECT 1 FROM mfa_enrollments m
+                       WHERE m.tenant_id = u.tenant_id AND m.user_id = u.id AND m.confirmed_at IS NOT NULL) AS has_mfa,
+              COALESCE((SELECT p.mfa_required FROM tenant_policies p WHERE p.tenant_id = u.tenant_id), TRUE) AS mfa_required
+         FROM users u WHERE u.id = $1 AND u.tenant_id = $2`,
       [s.user_id, s.tenant_id])).rows[0];
     if (!u || u.status !== "active") return UNAUTHENTICATED;
     // Slide idle_expires_at forward at most once per minute per session.
@@ -52,8 +61,25 @@ export async function withAuth<T>(
       authTime: s.auth_time,
       idleExpiresAt: refreshed?.idle_expires_at ?? s.idle_expires_at,
       absoluteExpiresAt: s.absolute_expires_at,
+      hasConfirmedMfa: u.has_mfa === true,
+      mfaRequired: u.mfa_required !== false,
     }, db);
   });
+}
+
+export type LoginChallenge = {
+  id: string; tenantId: string; userId: string; purpose: string; attempts: number; maxAttempts: number;
+};
+
+/**
+ * The only way to find an MFA challenge: by the SHA-256 of the cookie token, through
+ * auth_challenge_lookup(), which returns live rows only (not used, not expired, attempts left).
+ */
+export async function findChallenge(rawToken: string | undefined): Promise<LoginChallenge | null> {
+  if (!rawToken) return null;
+  const c = (await pool.query("SELECT * FROM auth_challenge_lookup($1)", [hashToken(rawToken)])).rows[0];
+  if (!c) return null;
+  return { id: c.id, tenantId: c.tenant_id, userId: c.user_id, purpose: c.purpose, attempts: c.attempts, maxAttempts: c.max_attempts };
 }
 
 // Authorization = static role -> permission map (deny by default) + explicit object-ownership checks.

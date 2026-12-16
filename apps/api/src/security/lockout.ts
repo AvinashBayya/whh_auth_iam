@@ -41,11 +41,15 @@ export async function reserveAuthAttempt(tenantId: string, userId: string, limit
 
 /**
  * Give a reservation back: the factor was correct but the sign-in is not complete yet (password
- * accepted, second factor still to come). It never clears failures counted by other attempts.
+ * accepted, second factor still to come). It never clears failures counted by other attempts,
+ * so knowing the password is not a way to reset the count between code guesses.
+ * Runs inside the caller's transaction; if that rolls back the reservation simply stays counted.
  */
-export async function releaseAuthAttempt(tenantId: string, userId: string): Promise<void> {
-  await withTenant(tenantId, (db) =>
-    db.query("UPDATE users SET auth_attempts = GREATEST(auth_attempts - 1, 0) WHERE id = $1 AND tenant_id = $2", [userId, tenantId]));
+export async function releaseAuthAttemptInTx(db: PoolClient, tenantId: string, userId: string): Promise<void> {
+  await db.query(
+    "UPDATE users SET auth_attempts = GREATEST(auth_attempts - 1, 0) WHERE id = $1 AND tenant_id = $2",
+    [userId, tenantId],
+  );
 }
 
 /**

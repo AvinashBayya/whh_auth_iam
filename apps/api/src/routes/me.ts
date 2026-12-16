@@ -9,7 +9,7 @@ import { uuidParamsSchema } from "../http/schemas.ts";
 export function meRoutes(cfg: AppConfig): FastifyPluginAsyncZod {
   return async (app) => {
     app.get("/me", async (req, reply) => {
-      const payload = await runWithAuth(req, cfg, {}, async (ctx, db) => {
+      const payload = await runWithAuth(req, cfg, { allowEnrollOnly: true }, async (ctx, db) => {
         const uRes = await db.query<{ email: string; role: string; status: string }>(
           "SELECT email, role, status FROM users WHERE id = $1 AND tenant_id = $2",
           [ctx.userId, ctx.tenantId],
@@ -38,7 +38,7 @@ export function meRoutes(cfg: AppConfig): FastifyPluginAsyncZod {
     });
 
     app.get("/me/sessions", async (req, reply) => {
-      const sessions = await runWithAuth(req, cfg, { fullScope: true }, async (ctx, db) => {
+      const sessions = await runWithAuth(req, cfg, {}, async (ctx, db) => {
         const res = await db.query<{
           id: string;
           created_at: Date;
@@ -75,7 +75,7 @@ export function meRoutes(cfg: AppConfig): FastifyPluginAsyncZod {
         const ip = clientIp(req);
         const ua = clientUserAgent(req);
 
-        await runWithAuth(req, cfg, { csrf: true, fullScope: true }, async (ctx, db) => {
+        await runWithAuth(req, cfg, { csrf: true }, async (ctx, db) => {
           const upd = await db.query(
             `UPDATE sessions
                 SET revoked_at = now(), revoked_reason = 'user_revoked'

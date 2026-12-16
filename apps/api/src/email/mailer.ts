@@ -1,18 +1,83 @@
 import nodemailer from "nodemailer";
 import type { AppConfig } from "../../../../packages/core/src/config.ts";
 
+/** Stage 1 emails: each carries a one-time link. */
 export interface Mailer {
   sendVerification(to: string, slug: string, token: string): Promise<void>;
   sendInvitation(to: string, slug: string, orgName: string, role: string, token: string): Promise<void>;
 }
 
-export function buildActionLink(webOrigin: string, slug: string, action: "verify" | "accept", token: string): string {
+/**
+ * Stage 2 emails. Only sendPasswordReset carries a link (and so a token). The others are
+ * notifications: they tell the account holder that something security-relevant happened and
+ * contain no secrets and no codes.
+ */
+export interface SecurityMailer {
+  sendPasswordReset(to: string, slug: string, token: string): Promise<void>;
+  sendMfaEnrolled(to: string, slug: string): Promise<void>;
+  sendMfaRemoved(to: string, slug: string): Promise<void>;
+  sendMfaReset(to: string, slug: string): Promise<void>;
+  sendRecoveryCodeUsed(to: string, slug: string, remaining: number): Promise<void>;
+  sendPasswordChanged(to: string, slug: string): Promise<void>;
+  sendPasswordResetDone(to: string, slug: string): Promise<void>;
+}
+
+export type FullMailer = Mailer & SecurityMailer;
+
+type LinkAction = "verify" | "accept" | "reset";
+
+export function buildActionLink(webOrigin: string, slug: string, action: LinkAction, token: string): string {
   return `${webOrigin}/t/${encodeURIComponent(slug)}/${action}#token=${encodeURIComponent(token)}`;
 }
 
-export function createMailer(cfg: AppConfig): Mailer {
-  const logLinksInConsole = cfg.nodeEnv === "development";
+type Message = { subject: string; text: string };
 
+const CONTACT = "If this was not you, contact your organisation's administrator straight away.";
+
+/** The wording of every email, in one place. None of the notifications takes a secret as input. */
+export const messages = {
+  verification: (link: string): Message => ({
+    subject: "Verify your email address",
+    text: `Verify your organisation account and set your password:\n\n${link}\n\nThis link expires in 24 hours.`,
+  }),
+  invitation: (orgName: string, role: string, link: string): Message => ({
+    subject: `Invitation to join ${orgName}`,
+    text: `You have been invited to join ${orgName} as ${role}.\n\nAccept the invitation and set your password:\n\n${link}\n\nThis link expires in 7 days.`,
+  }),
+  passwordReset: (link: string): Message => ({
+    subject: "Reset your password",
+    text: `Someone asked to reset the password for this account. To choose a new password, open:\n\n${link}\n\nThis link works once and expires in 30 minutes. If you did not ask for it, ignore this email: your password has not changed. Resetting the password does not remove your second sign-in step.`,
+  }),
+  mfaEnrolled: (): Message => ({
+    subject: "A second sign-in step was set up on your account",
+    text: `An authenticator app was set up for your account, and new recovery codes were issued. Any earlier authenticator and recovery codes no longer work.\n\n${CONTACT}`,
+  }),
+  mfaRemoved: (): Message => ({
+    subject: "The second sign-in step was removed from your account",
+    text: `The authenticator app and recovery codes were removed from your account. It is now protected by its password only.\n\n${CONTACT}`,
+  }),
+  mfaReset: (): Message => ({
+    subject: "An administrator reset your second sign-in step",
+    text: `An administrator of your organisation reset the authenticator app and recovery codes on your account, and you have been signed out everywhere. The next time you sign in you will be asked to set up an authenticator app again.\n\n${CONTACT}`,
+  }),
+  recoveryCodeUsed: (remaining: number): Message => ({
+    subject: "A recovery code was used to sign in to your account",
+    text: `A recovery code was used to sign in to your account. You have ${remaining} recovery code${remaining === 1 ? "" : "s"} left.\n\n${CONTACT}`,
+  }),
+  passwordChanged: (): Message => ({
+    subject: "Your password was changed",
+    text: `The password for your account was changed, and your other sessions were signed out.\n\n${CONTACT}`,
+  }),
+  passwordResetDone: (): Message => ({
+    subject: "Your password was reset",
+    text: `The password for your account was reset using an emailed link, and you have been signed out everywhere. Your second sign-in step is unchanged.\n\n${CONTACT}`,
+  }),
+};
+
+export function createMailer(cfg: AppConfig): FullMailer {
+  const link = (slug: string, action: LinkAction, token: string) => buildActionLink(cfg.origins.web, slug, action, token);
+
+  let deliver: (to: string, m: Message, kind: string, devLink?: string) => Promise<void>;
   if (cfg.email.provider === "smtp") {
     const smtp = cfg.email.smtp!;
     const transport = nodemailer.createTransport({
@@ -21,40 +86,77 @@ export function createMailer(cfg: AppConfig): Mailer {
       secure: smtp.port === 465,
       auth: { user: smtp.user, pass: smtp.pass },
     });
-    return {
-      async sendVerification(to, slug, token) {
-        const link = buildActionLink(cfg.origins.web, slug, "verify", token);
-        await transport.sendMail({
-          from: cfg.email.from,
-          to,
-          subject: "Verify your email address",
-          text: `Verify your organisation account and set your password:\n\n${link}\n\nThis link expires in 24 hours.`,
-        });
-      },
-      async sendInvitation(to, slug, orgName, role, token) {
-        const link = buildActionLink(cfg.origins.web, slug, "accept", token);
-        await transport.sendMail({
-          from: cfg.email.from,
-          to,
-          subject: `Invitation to join ${orgName}`,
-          text: `You have been invited to join ${orgName} as ${role}.\n\nAccept the invitation and set your password:\n\n${link}\n\nThis link expires in 7 days.`,
-        });
-      },
+    deliver = async (to, m) => {
+      await transport.sendMail({ from: cfg.email.from, to, subject: m.subject, text: m.text });
+    };
+  } else {
+    // The console provider prints one-time links in development only, so a link never reaches
+    // the logs of a test run, a staging server or production.
+    const dev = cfg.nodeEnv === "development";
+    deliver = async (_to, m, kind, devLink) => {
+      if (!dev) return;
+      console.log(`[mail:console] ${kind}: ${devLink ?? m.subject}`);
     };
   }
 
   return {
-    async sendVerification(_to, slug, token) {
-      if (logLinksInConsole) {
-        const link = buildActionLink(cfg.origins.web, slug, "verify", token);
-        console.log(`[mail:console] verification link: ${link}`);
-      }
+    async sendVerification(to, slug, token) {
+      const l = link(slug, "verify", token);
+      await deliver(to, messages.verification(l), "verification link", l);
     },
-    async sendInvitation(_to, slug, orgName, role, token) {
-      if (logLinksInConsole) {
-        const link = buildActionLink(cfg.origins.web, slug, "accept", token);
-        console.log(`[mail:console] invitation link (${orgName}, ${role}): ${link}`);
-      }
+    async sendInvitation(to, slug, orgName, role, token) {
+      const l = link(slug, "accept", token);
+      await deliver(to, messages.invitation(orgName, role, l), `invitation link (${orgName}, ${role})`, l);
     },
+    async sendPasswordReset(to, slug, token) {
+      const l = link(slug, "reset", token);
+      await deliver(to, messages.passwordReset(l), "password reset link", l);
+    },
+    sendMfaEnrolled: (to) => deliver(to, messages.mfaEnrolled(), "mfa enrolled"),
+    sendMfaRemoved: (to) => deliver(to, messages.mfaRemoved(), "mfa removed"),
+    sendMfaReset: (to) => deliver(to, messages.mfaReset(), "mfa reset by administrator"),
+    sendRecoveryCodeUsed: (to, _slug, remaining) => deliver(to, messages.recoveryCodeUsed(remaining), "recovery code used"),
+    sendPasswordChanged: (to) => deliver(to, messages.passwordChanged(), "password changed"),
+    sendPasswordResetDone: (to) => deliver(to, messages.passwordResetDone(), "password reset done"),
   };
+}
+
+/**
+ * A mailer injected by a caller may implement the stage 1 emails only. Fill in the stage 2 ones
+ * so the routes never have to check; a missing one is reported, not silently skipped.
+ */
+export function completeMailer(m: Mailer & Partial<SecurityMailer>, onMissing: (method: string) => void): FullMailer {
+  const names: (keyof SecurityMailer)[] = [
+    "sendPasswordReset", "sendMfaEnrolled", "sendMfaRemoved", "sendMfaReset",
+    "sendRecoveryCodeUsed", "sendPasswordChanged", "sendPasswordResetDone",
+  ];
+  const filled: Partial<SecurityMailer> = {};
+  for (const name of names) {
+    const own = m[name];
+    (filled as Record<string, unknown>)[name] = typeof own === "function"
+      ? (own as (...a: unknown[]) => Promise<void>).bind(m)
+      : async () => { onMissing(name); };
+  }
+  return {
+    sendVerification: (...a) => m.sendVerification(...a),
+    sendInvitation: (...a) => m.sendInvitation(...a),
+    ...(filled as SecurityMailer),
+  };
+}
+
+type ErrorLog = { error: (obj: object, msg: string) => void };
+
+/**
+ * Send an email after the transaction has committed, without making the request wait for the
+ * mail server and without letting a mail failure change the answer. The failure is logged with
+ * the kind of email only: no address, no content.
+ */
+export function notify(log: ErrorLog, kind: string, send: () => Promise<void>): void {
+  const failed = (err: unknown) =>
+    log.error({ event: "mail.send_failed", mail: kind, err: { name: (err as Error)?.name } }, "email could not be sent");
+  try {
+    void send().catch(failed);
+  } catch (err) {
+    failed(err);
+  }
 }
