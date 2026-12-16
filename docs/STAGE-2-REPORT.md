@@ -1,6 +1,7 @@
 # Stage 2 report: second factor, recovery and password reset
 
-Date: 16 December 2026. Branch `stage-2`, from `main` at `dccce5d`. Run locally on Windows 11,
+Date: 16 December 2026, updated the same day after the owner's decisions on the review. Branch
+`stage-2`, from `main` at `dccce5d`. Run locally on Windows 11,
 Node 24.18.0, PostgreSQL 16 (`postgres:16` in Docker, port 5433). CI runs Node 22 and
 PostgreSQL 16 on Ubuntu.
 
@@ -14,27 +15,36 @@ request from `stage-2` to `main` is open for the owner to review.
 | `npm test`: unit tests (`packages/core/tests`) | Pass |
 | `npm test`: no-outside-calls check | Pass (31 source files, 6 runtime dependencies) |
 | `npm test`: type check | Pass |
-| `npm run test:db`: migrations `001`, `002`, `003` | Applied |
+| `npm run test:db`: migrations `001` to `006` | Applied |
 | `npm run test:db`: `db/tests/audit_tamper.sql`, `db/tests/rls_isolation.sql` | Pass |
-| `npm run test:db`: `db.integration.test.ts` (Stage 0) | 13 of 13 pass |
-| `npm run test:db`: `stage1.acceptance.test.ts` | 23 of 23 pass |
-| `npm run test:db`: `stage1.audit.test.ts` | 4 of 4 pass |
-| `npm run test:db`: `stage2.acceptance.test.ts` | 28 of 28 pass |
-| `npm run test:db`: `stage2.review.test.ts` (fixes after the security review) | 6 of 6 pass |
+| `db.integration.test.ts` (Stage 0) | 13 of 13 pass |
+| `stage1.acceptance.test.ts` | 23 of 23 pass |
+| `stage1.argon2.test.ts` (audit M-4) | 2 of 2 pass |
+| `stage1.audit.test.ts` | 4 of 4 pass |
+| `stage1.followup.test.ts` (audit follow-up) | 10 of 10 pass |
+| `stage2.acceptance.test.ts` | 28 of 28 pass |
+| `stage2.decisions.test.ts` (the owner's decisions) | 18 of 18 pass |
+| `stage2.overlap.test.ts` (lock order, deadlock) | 5 of 5 pass |
+| `stage2.review.test.ts` (fixes after the first review) | 6 of 6 pass |
+| `stage2.smtp.test.ts` | 5 of 5 pass |
 | `npm audit --audit-level=high` | 0 vulnerabilities |
-| CI on GitHub (run 49735381880, commit `d88ff65`) | Pass, every step |
+| CI on GitHub | See "What was run" |
 
-Every number above is from a run made in the session that wrote this report, on the code as
-committed. Nothing is reported as passing that was not run.
+Every number above is from a run made in the session that wrote this report, on commit `67aa42b`,
+which has all the code and tests. Nothing is reported as passing that was not run.
 
-Three things the owner should read first:
+Four things the owner should read first:
 
-1. The independent review found no way to log in without the second factor and no way across
-   an organisation boundary. It found ten other issues, none rated Critical or High. Four were
-   fixed. Six are design questions left open with a proposal each (see "Independent security
-   review"). Finding 2, guessing one-time codes slowly, is the one to decide first.
-2. The fixes made after the review have not themselves been independently reviewed.
-3. The work was not committed item by item as the brief asked (see "Departures").
+1. Every decision in "Decisions on the Stage 2 review" is carried out. See "After the owner's
+   decisions" below.
+2. A second independent review, on the final code, found no Critical or High issue: no way to a
+   full session without the second factor, no code reuse, no path across an organisation
+   boundary. It found four new Medium and Low issues. They are recorded, not fixed, as the
+   decision said. The first is the one to decide: after `iam recover-owner`, "forgot password"
+   still works for that owner, so the printed link is not the only way back in.
+3. Three existing tests and one shared test helper were changed. Each is listed with its reason
+   under "Existing tests that were changed".
+4. The work was not committed item by item during the first build (see "Departures").
 
 ## What was built
 
@@ -181,13 +191,21 @@ both reproduced against a real database before being fixed, each with a regressi
 | H-1 | `POST /invitations` took a second pooled connection inside its transaction. Thirty concurrent requests hung the whole service. | Fixed in `c3056ae`, with a test |
 | H-2 | The account lockout did not hold under concurrent guesses: 40 concurrent wrong passwords were all verified, where 5 are allowed. | Fixed in `334d038`, with tests |
 | M-1 | A successful login did not reset the failure window. | Fixed with H-2, with a test |
-| M-2 | The `enroll_only` restriction was opt-in per route. | Fixed in Stage 2: deny by default |
-| M-3 | Stage 1 acceptance test 23 (log scan) cannot fail, because logging is off in tests. | Covered by Stage 2 test 27, which scans real logs. The Stage 1 test is unchanged |
-| M-4 | Stage 1 test 9 does not count Argon2id verifications. | Open |
+| M-2 | The `enroll_only` restriction was opt-in per route. | Fixed in Stage 2: deny by default. Test `M-2` |
+| M-3 | Stage 1 acceptance test 23 (log scan) cannot fail, because logging is off in tests. | Tests `M-3 (local mode)` and `M-3`: logger on, every route, every audit row |
+| M-4 | Stage 1 test 9 does not count Argon2id verifications. | Test `M-4` counts them directly, an inactive organisation included |
 | M-5 | No reverse-proxy setting; behind a proxy every client shares one per-address bucket. | Open. Decide before hosted deployment |
-| L-1 to L-12 | Twelve Low findings. | L-5 (`Cache-Control: no-store`) fixed in Stage 2. The rest are open and listed in the audit |
+| L-1, L-9 | Contract and README behind the code. | Brought in line |
+| L-2, L-3, L-4, L-5 | Missing tests. | Tests of the same names. L-2 also found that invitation expiry ignored the injected clock; fixed |
+| L-7, L-12 | Swallowed audit failure; `500` on accepting an invitation for an existing user. | Fixed, each with a test |
+| L-6, L-8, L-10, L-11 | | Open, no code, in `docs/DECISIONS.md` |
 
-## Independent security review
+The follow-up table with every test name is at the end of `docs/STAGE-1-AUDIT.md`.
+
+## First independent security review (commit `e37f330`)
+
+The table below is the record of the first review as it stood. Its "Open" entries were then
+decided by the owner; what was done is in the next section.
 
 **How it was run.** After the Stage 2 tests passed, a separate reviewer agent was started with a
 fresh context. It was given the repository and the brief's instruction, word for word, and
@@ -255,9 +273,96 @@ fixed, so they are left for the owner, each with a proposal.
   relay without TLS.
 - **Finding 10.** No action proposed for now.
 
+## After the owner's decisions
+
+Each test was written first and run against the code as it was. The line under "Failed first"
+is from that run.
+
+| Decision | Commit | Tests | Failed first on the old code |
+|---|---|---|---|
+| Overlapping requests: one lock order; a deadlock is retried once, then `503` | `20ed2a1` | `overlap 1` to `5` | 0 of 5. "the overlapping request was answered 500"; `500 !== 200`; `1 !== 2` runs |
+| Finding 2: ten second-factor failures in a row | `ec2aa8f` | `finding 2a` to `2d` | 0 of 4. `96 !== 10` guesses compared across challenges; `200 !== 401` for a right code after ten wrong ones; `20 !== 10` in a burst of thirty |
+| Finding 4: first enrollment needs a recent password check | `bb4a757` | `finding 4a` to `4d` | `200 !== 403` |
+| Finding 3: inviting an administrator needs fresh step-up | `948333b` | `finding 3a` to `3c` | 3a and 3b: `201 !== 403`. 3c passed (see below) |
+| Finding 8: `iam recover-owner` makes the old password unusable | `0a6cdd1` | `finding 8a`, `8b` | 8a: `200 !== 401`, the old password logged in. 8b: scope `full` where `enroll_only` was due |
+| Finding 9: SMTP over verified TLS | `a3b307f` | `smtp 1` to `5`, and additions to `packages/core/tests/config.test.ts` | 0 of 5. The service started with a plain relay in hosted mode; a message was sent in clear |
+| `DELETE /me/mfa`: kept | `43e81bb` | `remove mfa 1` to `5` | Passed from the start (see below) |
+| Stage 1 audit L-7, L-12, L-2 | `d893785` | `L-7`, `L-12`, `L-2` | No `audit.write_failed` line where 8 were due; `500 !== 409`; `200 !== 400` |
+| Finding 10 | none | | No action, decision 50 |
+
+**Tests that could not fail first.** The behaviour was already there, so each was checked the
+other way round: one line of the code was broken, the test was seen to fail, and the line was
+put back.
+
+| Test | What was broken | Result |
+|---|---|---|
+| `remove mfa 1` to `5` | Each of the five conditions in turn | The matching test failed each time (the step-up removal also failed test 4) |
+| `M-2` | The deny-by-default check in `guards.ts` | `M-2` failed |
+| `L-5` | The header removed; then removed for preflight answers only | Every test failed; then `L-5` failed on `OPTIONS /me` |
+| `L-3` | The `session.revoked` audit write | `L-3` failed |
+| `M-4` | The dummy verification for an inactive organisation | "0 Argon2id verifications, expected exactly 1" |
+| `M-3` | A password written to the log; a token written to audit metadata | "password in the request log"; "token in the audit log" |
+| `finding 3c`, `L-9`, `L-4` | Nothing: the first two read the source for a statement that must not appear; login never reads the cookie | Not checked by breaking code |
+
+**How each decision was read**, where the wording left a choice:
+
+- **Finding 2.** The count is a column on the same row, written only by `lockout.ts`. Replayed
+  codes count. Wrong passwords do not, so nobody can force a stranger to reset theirs. While the
+  password is treated as compromised it is refused at the password step too, and an
+  administrator's MFA reset does not lift it. An installation with no working email can release
+  only an owner (open item).
+- **Finding 3.** An inviter with a second factor needs fresh step-up. An inviter with none
+  exists only where the policy does not require MFA; that inviter needs a password check on the
+  session within 10 minutes. The stricter reading, step-up always, would stop such organisations
+  inviting administrators and needs Stage 1 test 6 and Stage 2 test 26 changed. `owner` cannot be
+  invited, and no endpoint changes a role, so the second half of the decision has nothing to
+  guard today; `finding 3c` fails when that changes.
+- **Finding 4.** The check is at `start`. A session created by the MFA step has no password
+  time, so it must send the password to enroll again after removing its factor.
+- **Finding 8.** The account must enroll after recovery even where the policy does not require
+  MFA. The hosted runbook was not changed (open item).
+- **Finding 9.** With `SMTP_ALLOW_PLAINTEXT=true` the upgrade to TLS becomes optional; the
+  certificate is still verified whenever TLS is used. Port 465 is asserted on the transport
+  options only, not against a live server.
+
+### Existing tests that were changed
+
+Rule 10 says to stop and report before changing a test. These were changed because an owner's
+decision made the old assertion wrong, or to make a test stricter. None was weakened or removed.
+
+| Test | Change | Why |
+|---|---|---|
+| `review 5`, `review 6` (`stage2.review.test.ts`) | The statement at which each holds a request moved | The fixed lock order changed which statement runs first. What they assert is unchanged |
+| Stage 2 acceptance test 24 | "the password is not changed by the command" became "the password hash is NULL" | The owner's decision on finding 8 reverses decision 29 |
+| `finding 4a`, `4d` (new in this pull request) | Asserted audit action `mfa.totp.start` became `auth.password.confirm` | Finding 3 moved the password check into one shared function |
+| `stage2.helpers.ts`, `makeApp()` | Every response of every test using it must carry `Cache-Control: no-store`; each answer is recorded | Audit L-5. Stricter for every Stage 2 test |
+
+## Second independent security review (commit `67aa42b`)
+
+**How it was run.** A new reviewer agent with a fresh context was given the repository path, the
+same instruction word for word, and "pay particular attention to every commit after `e37f330`".
+It read the source, the migrations and the runbook, ran its own proofs in a throwaway database,
+and changed nothing in the repository (`git status` was clean afterwards).
+
+**Its verdict.** No Critical or High finding. No way to a full session without the second factor,
+no reuse of a one-time or recovery code, no path across an organisation boundary, step-up
+required where the contract says. Four new findings, the first three reproduced. None is fixed:
+the decision was to fix Critical and High and record the rest.
+
+| # | Severity | Finding | Proposal |
+|---|---|---|---|
+| R2-1 | Medium | After `iam recover-owner`, "forgot password" still works for that owner. It deletes the operator's link and emails a new one. So the owner's mailbox alone is enough to take the account, the window does not close after 30 minutes, and anyone who knows the address can cancel the operator's link. The contract's "only way back in" was wrong and has been corrected. | Answer `202` and send nothing while the account is in recovery; or give recovery links their own kind that "forgot password" neither deletes nor issues |
+| R2-2 | Medium/Low | The limit of ten is per interval, not for ever. (a) Each completed sign-in or step-up by the real user sets it back, so someone who knows the password gets up to 9 guesses between two of the user's own logins, and the user is told nothing before the tenth. (b) A reset by email clears it, so someone who has the mailbox and the password can reset and guess again, about 15 guesses an hour; each reset emails the user and ends their sessions. | Do not clear the count on a password reset; email the user at the first wrong code after a correct password |
+| R2-3 | Low | Step-up failures count toward the ten, and step-up needs only a session. A stolen session, without the password, can therefore force the user to reset their password. The email then says "someone entered the correct password", which is not true in that case. | Count step-up failures apart: end the session instead |
+| R2-4 | Low | The handler for unexpected errors logs the error's message. Decision 53 keeps database messages out of the log for audit failures; this handler does not. An SMTP refusal of an invitation or verification email lands here and can quote the recipient's address. No path was found that puts a token, code or password there. | Log the kind of error and its class only, as decision 53 does |
+
+It also noted, correctly, that decision 41 describes a second check in `start` that the row lock
+of decision 52 has since replaced. Decision 56 records that.
+
 ## Decisions made
 
-All are recorded in `docs/DECISIONS.md` with their reasons (numbers 19 to 43).
+All are recorded in `docs/DECISIONS.md` with their reasons (numbers 19 to 56). 44 to 56 were
+added after the owner's decisions; 43 is replaced by 44.
 
 | # | Decision |
 |---|---|
@@ -298,31 +403,30 @@ All are recorded in `docs/DECISIONS.md` with their reasons (numbers 19 to 43).
   own. But the history does not show the order in which the work was really done.
 - **There is no separate "emails" commit.** The mailer is in the plumbing commit (`131d363`) and
   each notification is asserted in the tests of the feature that sends it.
-- **`DELETE /me/mfa` is not in the brief** (decision 24), and nor is its "MFA removed" email.
+- **`DELETE /me/mfa` is not in the brief** (decision 24), and nor is its "MFA removed" email. The
+  owner has since decided to keep it (decision 51).
+- **Rule 10 and changed tests.** See "Existing tests that were changed".
+- **One full local run was interrupted.** The laptop was on battery and went into standby for
+  seven minutes during a run on commit `948333b`; `overlap 1` was reported as timed out after
+  424 seconds. The Windows event log shows the standby. The file was run three more times on that
+  commit (5 of 5 each) and every later full run passed. Power settings were not changed.
 
 **Not verified**
 
-- **The fixes made after the review** have had no independent review (see above).
-- **Sending through a real SMTP server.** Tests use an in-memory mailer. Test 27 checks that the
-  real console mailer prints nothing outside `development`.
-- **Timing of forgot-password.** The answer is identical for known and unknown addresses (test
-  18). The time it takes was not measured.
-- **Number of Argon2id verifications on login failure paths** (audit M-4). Still by code reading
-  only.
+- **The four findings of the second review** are not fixed.
+- **Sending through a real mail provider.** `smtp 1` to `5` use a local SMTP stub with a
+  certificate made for the test. Port 465 was not exercised against a live server.
+- **Timing.** Forgot-password and login answer identically for known and unknown addresses. The
+  time they take was not measured (audit L-8).
 - **Load.** The concurrency tests use 6 to 40 requests. Nothing larger was run.
 
 **Limits of what was built**
 
-- **The six open review findings** (2, 3, 4, 8, 9, 10).
-- **The first enrollment is protected by the password alone.** A new user, or a user whose MFA
-  an administrator has just reset, logs in with a password and receives an `enroll_only` session
-  that can only enroll. Whoever holds the password at that moment sets the second factor. This
-  follows from the enroll-at-first-login design, and the "MFA enrolled" email is the only signal.
-- **Two overlapping requests of the same user can, rarely, block each other.** A request made
-  with a session may first refresh that session's idle time (at most once a minute) and then
-  wait for the user's row, while a reset or a change that holds the user's row waits to revoke
-  that session. PostgreSQL ends one of the two after a second; that request answers `500` and
-  nothing is changed. This was not reproduced or tested.
+- **The enrollment after an administrator's MFA reset is protected by the password alone.**
+  Whoever logs in first sets the second factor. Finding 8 fixed this for `iam recover-owner`
+  only. The hosted runbook has the same gap.
+- **An account whose password is treated as compromised needs email to be released.** Where
+  email does not work, only an owner can be released, with `iam recover-owner`.
 - **Attempts on a dead challenge are in the application log, not the audit log.**
   `auth_challenge_lookup()` returns live rows only, so an attempt on an exhausted or expired
   challenge has no tenant to audit under.
@@ -333,45 +437,26 @@ All are recorded in `docs/DECISIONS.md` with their reasons (numbers 19 to 43).
 - **No `trustProxy` setting** (audit M-5). Behind a reverse proxy every client shares the
   per-address limits.
 
-**Open decisions for the owner** (also in `docs/DECISIONS.md`, "Still open")
+**Open decisions for the owner** (all in `docs/DECISIONS.md`, "Still open")
 
-- The proposals for review findings 2, 3, 4, 8 and 9.
-- Hosted-mode owner recovery: which second channel proves the request is the owner's, and how
-  long to wait after notifying them.
-- Whether a user may remove their own MFA when the policy does not require it.
-- The real client address behind a reverse proxy.
+- Second review findings R2-1 to R2-4.
+- Whether the hosted runbook should also make the old password unusable.
+- How to release a compromised-password account where there is no email.
+- Stage 1 audit M-5, L-6, L-8, L-10, L-11.
+- Hosted-mode owner recovery: the second channel and the waiting period.
 
 ## What was run
 
-On the final code, in this session:
+On commit `67aa42b`, in this session:
 
 | Command | Output |
 |---|---|
 | `npm test` | Exit 0. "ALL TESTS PASS", "CONFIG TESTS PASS", "NO-OUTSIDE-CALLS CHECK PASSED (31 source files, 6 runtime dependency)", type check clean |
-| `npm run test:db` | Exit 0. Migrations `001`, `002`, `003` applied. "ALL AUDIT TAMPER TESTS PASSED", "ALL RLS ISOLATION TESTS PASSED". 13 of 13, 23 of 23, 4 of 4, 28 of 28, 6 of 6 |
+| `node scripts/db-test.mjs` (what `npm run test:db` runs) | Exit 0. Migrations `001` to `006` applied. "ALL AUDIT TAMPER TESTS PASSED", "ALL RLS ISOLATION TESTS PASSED". 13, 23, 2, 4, 10, 28, 18, 5, 6 and 5 pass; 0 fail, 0 cancelled |
 | `npm audit --audit-level=high` | "found 0 vulnerabilities" |
-| `node scripts/db-test.mjs --only=stage2.review.test.ts`, before the fixes | 0 of 6 pass |
-| The same, after the fixes | 6 of 6 pass |
 
-Earlier in the session, before the review fixes: the same two suites passed at each of the six
-Phase 2 commits (the tests that existed at that commit), and at each of the four fix commits the
-type check and the review tests that existed at that commit passed.
+Earlier in the session the same two suites were run in full after the overlap fix, after
+findings 2, 4 and 9, and on `d893785`; all passed except the interrupted run described under
+"Departures". The commits after `67aa42b` change documents only.
 
-CI on GitHub (`.github/workflows/ci.yml`), run 49735381880 on commit `d88ff65`: success. That
-commit has all the code and tests; the only change after it is this paragraph and the CI row in
-the table above. The whole log was read:
-
-| CI step | Output |
-|---|---|
-| Unit tests, no-outside-calls check, type check | "ALL TESTS PASS", "CONFIG TESTS PASS", "NO-OUTSIDE-CALLS CHECK PASSED (31 source files, 6 runtime dependency)" |
-| `npm run test:db`, non-superuser owner | Migrations `001` to `003` applied; both SQL test files passed; 13 of 13, 23 of 23, 4 of 4, 28 of 28, 6 of 6 |
-| Stage 1 acceptance tests, standalone | 23 of 23 |
-| Stage 2 acceptance tests, standalone | 28 of 28 |
-| `npm run test:db`, superuser owner | Both SQL test files passed; 13 of 13, 23 of 23, 4 of 4, 28 of 28, 6 of 6 |
-| Migration by an owner that did not create the runtime role | Warned, and applied `001` to `003` |
-| Dependency audit | "found 0 vulnerabilities" |
-
-One annotation: GitHub warns that `actions/setup-node@v4` targets Node 20, which it has
-deprecated. Nothing fails because of it today.
-
-An earlier run, 49728706568 on commit `e37f330` (before the review fixes), also succeeded.
+CI on GitHub (`.github/workflows/ci.yml`): CI_PENDING

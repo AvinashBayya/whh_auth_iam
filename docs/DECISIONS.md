@@ -58,6 +58,8 @@ Short record of what was decided and why. Add to it; do not rewrite history. New
 | 52 | Every transaction takes its locks in one order (policy row, invitation row, one user row with `FOR NO KEY UPDATE`, that user's rows, session rows, organisation row, audit chain head). A deadlock victim is run once more; a second deadlock is `503 service_unavailable` with `Retry-After`, never `500`. | Two overlapping requests of one user could block each other and one answered `500`. |
 | 53 | A failure audit event that cannot be written is logged at error level with the action, the kind of error and the database error class, and nothing else. The request is answered as usual. | Stage 1 audit L-7: these writes ended in an empty `catch`. The message of a database error can quote the row, so it is not logged. |
 | 54 | Accepting an invitation for an address that already has an account answers `409 already_member`, leaves that account and the invitation untouched, and is audited. Invitation expiry reads the injected clock everywhere. | Stage 1 audit L-12 (it answered `500`) and L-2 (the expiry could not be tested without waiting). |
+| 55 | The second independent review (on `67aa42b`) found no Critical or High issue. Its four findings, R2-1 to R2-4, are recorded under "Still open" and in `docs/STAGE-2-REPORT.md`, not fixed. Decision 48 said the recovery link is the only way back in; that is not so while "forgot password" works for the same account (R2-1). | The owner's instruction: fix Critical and High, record the rest. |
+| 56 | The second check in `start` (decision 41) is gone. `start` takes the user's row lock first (decision 52) and reads "is there a confirmed enrollment?" under it, which closes the same overlap. Test `review 6` still covers it. | A record that decision 41 no longer describes the code. |
 
 ## Still open
 
@@ -75,6 +77,10 @@ Short record of what was decided and why. Add to it; do not rewrite history. New
 | The wrong-password path of login does a little more database work than the unknown-user path, which is measurable in principle next to one Argon2id verification (stage 1 audit L-8). No code now | Independent security test |
 | Login failures for unknown users write audit rows, so an anonymous caller can grow an organisation's audit log at the per-address rate (stage 1 audit L-10). No code now | Hosted staging, with M-5 |
 | No `Strict-Transport-Security` header. Decide whether the service or the reverse proxy sets it (stage 1 audit L-11). No code now | Hosted staging |
+| R2-1: after `iam recover-owner`, "forgot password" still works for that owner and replaces the operator's link, so the mailbox alone is enough (second review, Medium) | Before the first local installation |
+| R2-2: the ten-failure limit starts again after each completed sign-in and after a password reset, and the user is told nothing before the tenth failure (second review, Medium/Low) | Before the pilot |
+| R2-3: step-up failures from a stolen session can force a password reset, and the email then wrongly says the password was entered (second review, Low) | Before the pilot |
+| R2-4: the handler for unexpected errors logs the error message, which for a mail failure can quote an email address (second review, Low) | Hosted staging |
 | An account whose password is treated as compromised (decision 45) is released only by a reset link. In an installation with no working email, only an owner can be released, with `iam recover-owner`; nobody else can | Before the first local installation |
 | Whether the hosted owner-recovery runbook should also make the old password unusable and force enrollment, as the command now does (decision 48) | Hosted staging / pilot |
 | The enrollment after an administrator's MFA reset is still protected by the password alone: whoever logs in first sets the second factor (review finding 8, first part; the brief's design) | Before the pilot |

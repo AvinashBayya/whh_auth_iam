@@ -711,7 +711,8 @@ iam recover-owner --slug acme [--email owner@acme.example]
   (`users.mfa_enrollment_required_at`). A login already under way with the old password is
   refused when it reads the row again.
 - Prints a one-time link in the `/t/{slug}/reset#token=…` form, valid 30 minutes, single use.
-  It is the only way back in. The owner sets a new password with it, logs in, and gets an
+  The old password no longer works. "Forgot password" still does, for whoever reads the owner's
+  mailbox, and it replaces this link (second review, R2-1, open). The owner sets a new password with it, logs in, and gets an
   `enroll_only` session to set up MFA again, whether or not the organisation's policy requires
   MFA. Confirming the enrollment clears the mark. Running the command again replaces the link.
 - Writes `owner.recover` to the audit log (`metadata.via` `cli`, `metadata.sessions_revoked`,
