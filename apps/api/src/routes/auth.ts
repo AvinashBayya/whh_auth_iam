@@ -1,14 +1,13 @@
-import { randomBytes, randomUUID } from "node:crypto";
 import type { FastifyPluginAsyncZod } from "fastify-type-provider-zod";
 import type { AppConfig } from "../../../../packages/core/src/config.ts";
-import { hashToken } from "../db/auth-context.ts";
 import { auditInTx, findTenantBySlug, rateLimitHit, recordAudit, withTenant } from "../db/tenant-db.ts";
-import { clearSessionCookieHeader, sessionCookieHeader } from "../http/cookies.ts";
+import { createLoginChallenge, createSession } from "../db/sessions.ts";
+import { clearSessionCookieHeader, mfaCookieHeader, sessionCookieHeader } from "../http/cookies.ts";
 import { invalidCredentials, rateLimited } from "../http/errors.ts";
 import { clientIp, clientUserAgent, requireAllowedOrigin, runWithAuth, sha256Hex } from "../http/guards.ts";
 import { loginBodySchema, pathSlugParamsSchema } from "../http/schemas.ts";
 import type { Clock } from "../security/clock.ts";
-import { clearAuthFailuresInTx, recordAuthFailure, reserveAuthAttempt } from "../security/lockout.ts";
+import { clearAuthFailuresInTx, recordAuthFailure, releaseAuthAttemptInTx, reserveAuthAttempt } from "../security/lockout.ts";
 import { hashPassword, needsRehash, verifyPassword } from "../security/passwords.ts";
 
 export type AuthDeps = {
@@ -184,10 +183,46 @@ export function authRoutes(deps: AuthDeps): FastifyPluginAsyncZod {
           ? await hashPassword(password, cfg.argon2)
           : null;
 
-        const rawSessionToken = randomBytes(32).toString("base64url");
-        const sessionTokenHash = hashToken(rawSessionToken);
-        const sessionId = randomUUID();
-        const scope = policy.mfa_required && !hasConfirmedMfa ? "enroll_only" : "full";
+        if (hasConfirmedMfa) {
+          // The password is right, but this account has a second factor: NO session yet.
+          // The failure count is not cleared here, only when the second factor succeeds;
+          // otherwise knowing the password would reset the count between code guesses.
+          const now = clock();
+          const challenge = await withTenant(tenant.id, async (db) => {
+            if (updatedHash) {
+              await db.query(
+                "UPDATE users SET password_hash = $1, updated_at = now() WHERE id = $2 AND tenant_id = $3",
+                [updatedHash, user.id, tenant.id],
+              );
+            }
+            await releaseAuthAttemptInTx(db, tenant.id, user.id);
+            const c = await createLoginChallenge(db, {
+              tenantId: tenant.id,
+              userId: user.id,
+              ip,
+              expiresAt: new Date(now.getTime() + cfg.session.mfaChallengeTtlSeconds * 1000),
+              maxAttempts: cfg.session.mfaChallengeMaxAttempts,
+            });
+            await auditInTx(db, tenant.id, {
+              actorUserId: user.id,
+              action: "auth.mfa.challenge",
+              resourceType: "mfa_challenge",
+              resourceId: c.id,
+              outcome: "success",
+              ip,
+              userAgent: ua,
+            });
+            return c;
+          });
+
+          reply.header(
+            "Set-Cookie",
+            mfaCookieHeader(cfg.session.mfaCookieName, challenge.rawToken, cfg.session.mfaChallengeTtlSeconds),
+          );
+          return reply.status(200).send({ status: "mfa_required" });
+        }
+
+        const scope = policy.mfa_required ? "enroll_only" : "full";
 
         const created = await withTenant(tenant.id, async (db) => {
           await clearAuthFailuresInTx(db, tenant.id, user.id);
@@ -200,52 +235,38 @@ export function authRoutes(deps: AuthDeps): FastifyPluginAsyncZod {
             [updatedHash, user.id, tenant.id],
           );
 
-          const ins = await db.query<{ idle_expires_at: Date; absolute_expires_at: Date }>(
-            `INSERT INTO sessions (
-               id, tenant_id, user_id, token_hash, scope,
-               idle_expires_at, absolute_expires_at, auth_methods, ip, user_agent
-             )
-             VALUES (
-               $1, $2, $3, $4, $5,
-               now() + make_interval(secs => $6),
-               now() + make_interval(secs => $7),
-               ARRAY['pwd']::text[], $8, $9
-             )
-             RETURNING idle_expires_at, absolute_expires_at`,
-            [
-              sessionId,
-              tenant.id,
-              user.id,
-              sessionTokenHash,
-              scope,
-              policy.session_idle_seconds,
-              policy.session_absolute_seconds,
-              ip,
-              ua,
-            ],
-          );
+          const session = await createSession(db, {
+            tenantId: tenant.id,
+            userId: user.id,
+            scope,
+            authMethods: ["pwd"],
+            mfaVerifiedAt: null,
+            ip,
+            userAgent: ua,
+            policy,
+          });
 
           await auditInTx(db, tenant.id, {
             actorUserId: user.id,
             action: "auth.login.success",
             resourceType: "session",
-            resourceId: sessionId,
+            resourceId: session.id,
             outcome: "success",
             ip,
             userAgent: ua,
             metadata: { scope },
           });
 
-          return ins.rows[0];
+          return session;
         });
 
-        reply.header("Set-Cookie", sessionCookieHeader(cfg.session.cookieName, rawSessionToken));
+        reply.header("Set-Cookie", sessionCookieHeader(cfg.session.cookieName, created.rawToken));
         return reply.status(200).send({
           status: "authenticated",
           session: {
             scope,
-            idle_expires_at: created.idle_expires_at.toISOString(),
-            absolute_expires_at: created.absolute_expires_at.toISOString(),
+            idle_expires_at: created.idleExpiresAt.toISOString(),
+            absolute_expires_at: created.absoluteExpiresAt.toISOString(),
           },
         });
       },

@@ -1,0 +1,731 @@
+// Stage 2 acceptance tests: the 28 items of docs/api/stage-2-contract.md section 9.
+// Real PostgreSQL, runtime role iam_app, no database mocks. Time is injected: nothing here sleeps.
+import { after, before, test } from "node:test";
+import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
+import { randomBytes, randomUUID } from "node:crypto";
+import { readFile } from "node:fs/promises";
+import path from "node:path";
+import { fileURLToPath, pathToFileURL } from "node:url";
+import pg from "pg";
+import { base32Decode, base32Encode } from "../../../packages/core/src/base32.ts";
+import type { AppConfig } from "../../../packages/core/src/config.ts";
+import { buildApp } from "../src/app.ts";
+import { pool } from "../src/db/tenant-db.ts";
+import { openTotpSecret, PURPOSE_CONFIRMED, PURPOSE_PENDING } from "../src/security/mfa.ts";
+import { createDummyHash, loadBlocklist } from "../src/security/passwords.ts";
+import {
+  addUser, ALT_PW, cookieFrom, createOrg, json, login, loginSession, makeTestEnv, ORIGIN, rawSetCookie,
+  setMfaRequired, STRONG_PW, testConfig, THIRD_PW, whoAmI, type App, type SentMail, type Signed,
+} from "./helpers.ts";
+import {
+  advance, allSent, auditOf, capturedLogs, clock, closeApps, codeFor, colleague, countAudit, enroll, expectError,
+  factorSnapshot, freshCode, hasAudit, isAlive, makeApp, mfaLogin, nowIso, nowMillis, orgWithEnrolledOwner,
+  passwordStep, requestCount, rows, seen, sess, stepUp, userIdByEmail, userRow, verify, wrongCode, type Res, type Shared,
+} from "./stage2.helpers.ts";
+
+const ROOT = path.join(path.dirname(fileURLToPath(import.meta.url)), "..", "..", "..");
+const NEW_PW = "fresh-lantern-velvet-harbour-31";
+const NEW_PW_2 = "quiet-meadow-copper-window-58";
+const RECOVERY_CODE_FORMAT = /^[A-Z2-7]{4}(-[A-Z2-7]{4}){3}$/;
+
+let shared: Shared;
+let A: App;
+let cfgA: AppConfig;
+let sentA: SentMail[];
+
+before(async () => {
+  shared = { blocklist: loadBlocklist(), dummyHash: await createDummyHash(testConfig().argon2) };
+  ({ app: A, config: cfgA, sent: sentA } = await makeApp(shared));
+});
+
+after(async () => {
+  await closeApps();
+  await pool.end();
+});
+
+const getMfa = (app: App, s: { cookie: string }) => app.inject({ method: "GET", url: "/me/mfa", headers: { cookie: `sid=${s.cookie}` } });
+const startTotp = (app: App, s: Signed) => app.inject({ method: "POST", url: "/me/mfa/totp/start", headers: sess(s, false) });
+const confirmTotp = (app: App, s: Signed, code: string) =>
+  app.inject({ method: "POST", url: "/me/mfa/totp/confirm", headers: sess(s), payload: { code } });
+const regenerate = (app: App, s: Signed) =>
+  app.inject({ method: "POST", url: "/me/mfa/recovery-codes/regenerate", headers: sess(s, false) });
+const removeMfa = (app: App, s: Signed) => app.inject({ method: "DELETE", url: "/me/mfa", headers: sess(s, false) });
+const changePassword = (app: App, s: Signed, current: string, next: string) =>
+  app.inject({ method: "POST", url: "/me/password", headers: sess(s), payload: { current_password: current, new_password: next } });
+const resetMfaOf = (app: App, s: Signed, userId: string) =>
+  app.inject({ method: "POST", url: `/users/${userId}/mfa/reset`, headers: sess(s, false) });
+const forgot = (app: App, slug: string, email: string, remoteAddress?: string) =>
+  app.inject({
+    method: "POST", url: `/t/${slug}/auth/password/forgot`, headers: json, payload: { email },
+    ...(remoteAddress ? { remoteAddress } : {}),
+  });
+const resetPassword = (app: App, slug: string, token: string, password: string) =>
+  app.inject({ method: "POST", url: `/t/${slug}/auth/password/reset`, headers: json, payload: { token, password } });
+const lastResetToken = (sent: SentMail[], email: string): string => {
+  const t = sent.findLast((m) => m.kind === "password_reset" && m.to === email)?.token;
+  assert.ok(t, `a password reset email for ${email} was expected`);
+  return t;
+};
+const mailsOf = (sent: SentMail[], kind: string, to: string) => sent.filter((m) => m.kind === kind && m.to === to);
+
+// ------------------------------------------------------------------------------------------
+// Enrollment
+// ------------------------------------------------------------------------------------------
+
+test("1. start then confirm enrolls, returns 10 recovery codes once, and rotates the session to full", async () => {
+  const org = await createOrg(A, sentA, { slug: "enroll-org", orgName: "Enroll & Sons" });
+  const first = await loginSession(A, org.slug, org.ownerEmail, org.ownerPassword);
+  const otherDevice = await loginSession(A, org.slug, org.ownerEmail, org.ownerPassword);
+  assert.equal(first.scope, "enroll_only");
+
+  // An enroll_only session can reach the enrollment endpoints and nothing else.
+  expectError(await stepUp(A, first, "123456"), 403, "mfa_enrollment_required");
+  expectError(await regenerate(A, first), 403, "mfa_enrollment_required");
+  expectError(await A.inject({ method: "GET", url: "/users", headers: { cookie: `sid=${first.cookie}` } }), 403, "mfa_enrollment_required");
+
+  assert.deepEqual((await getMfa(A, first)).json(), {
+    mfa_required: true, totp: { enrolled: false, confirmed_at: null, pending: false }, recovery_codes_remaining: 0,
+  });
+
+  const start = await startTotp(A, first);
+  assert.equal(start.statusCode, 200, start.body);
+  assert.equal(start.headers["cache-control"], "no-store");
+  const started = start.json();
+  assert.match(started.secret, /^[A-Z2-7]{32}$/);
+  assert.equal(base32Decode(started.secret).length, 20, "20 random bytes of secret");
+  assert.equal(new Date(started.expires_at).getTime(), nowMillis() + 900_000, "15 minutes to confirm");
+  const uri = new URL(started.otpauth_uri);
+  assert.equal(uri.protocol, "otpauth:");
+  assert.equal(uri.host, "totp");
+  assert.equal(decodeURIComponent(uri.pathname.slice(1)), `Enroll & Sons:${org.ownerEmail}`);
+  assert.deepEqual(Object.fromEntries(uri.searchParams), {
+    secret: started.secret, issuer: "Enroll & Sons", algorithm: "SHA1", digits: "6", period: "30",
+  });
+
+  const pendingStatus = await getMfa(A, first);
+  assert.deepEqual(pendingStatus.json().totp, { enrolled: false, confirmed_at: null, pending: true });
+  assert.equal(pendingStatus.body.includes(started.secret), false, "a GET never returns the secret");
+
+  const confirm = await confirmTotp(A, first, freshCode(started.secret));
+  const confirmedAt = nowIso();
+  assert.equal(confirm.statusCode, 200, confirm.body);
+  assert.equal(confirm.headers["cache-control"], "no-store");
+  const body = confirm.json();
+  assert.equal(body.status, "enrolled");
+  assert.equal(body.session.scope, "full");
+  assert.equal(body.recovery_codes.length, 10);
+  assert.equal(new Set(body.recovery_codes).size, 10);
+  for (const c of body.recovery_codes) assert.match(c, RECOVERY_CODE_FORMAT);
+
+  const newCookie = cookieFrom(confirm.headers["set-cookie"], "sid");
+  assert.ok(newCookie);
+  assert.notEqual(newCookie, first.cookie);
+  assert.equal(await isAlive(A, first.cookie), false, "the old session token stops working");
+  assert.equal(await isAlive(A, otherDevice.cookie), false, "sessions opened before the second factor existed are ended");
+
+  const me = await A.inject({ method: "GET", url: "/me", headers: { cookie: `sid=${newCookie}` } });
+  assert.equal(me.statusCode, 200);
+  assert.equal(me.json().session.scope, "full");
+  assert.equal(me.json().session.mfa_verified_at, confirmedAt);
+  const now = await whoAmI(A, newCookie);
+
+  const sessions = await rows<{
+    id: string; scope: string; revoked_reason: string | null; auth_methods: string[]; parent_session_id: string | null;
+    auth_time: Date; absolute_expires_at: Date;
+  }>(org.tenantId, "SELECT id, scope, revoked_reason, auth_methods, parent_session_id, auth_time, absolute_expires_at FROM sessions WHERE tenant_id = $1", [org.tenantId]);
+  const byId = new Map(sessions.map((s) => [s.id, s]));
+  const oldRow = byId.get(first.sessionId)!;
+  const newRow = byId.get(now.sessionId)!;
+  assert.equal(oldRow.revoked_reason, "rotated");
+  assert.equal(byId.get(otherDevice.sessionId)!.revoked_reason, "mfa_enrolled");
+  assert.deepEqual(newRow.auth_methods, ["pwd", "otp"]);
+  assert.equal(newRow.parent_session_id, first.sessionId);
+  assert.equal(newRow.auth_time.getTime(), oldRow.auth_time.getTime(), "rotation keeps the login time");
+  assert.equal(newRow.absolute_expires_at.getTime(), oldRow.absolute_expires_at.getTime(), "rotation never extends a login");
+
+  // Even if the pre-enrollment session's revocation were undone in the database, a session with
+  // no second-factor check must not work for an account that now has a second factor, whatever its scope.
+  for (const scope of ["enroll_only", "full"]) {
+    await rows(org.tenantId, "UPDATE sessions SET revoked_at = NULL, revoked_reason = NULL, scope = $2 WHERE id = $1", [otherDevice.sessionId, scope]);
+    assert.equal(await isAlive(A, otherDevice.cookie), false, `a ${scope} session with no second-factor check is refused once the user is enrolled`);
+    expectError(await startTotp(A, otherDevice), 401, "unauthenticated");
+  }
+  await rows(org.tenantId, "UPDATE sessions SET revoked_at = now(), revoked_reason = 'mfa_enrolled', scope = 'enroll_only' WHERE id = $1", [otherDevice.sessionId]);
+
+  // "Once": nothing returns the codes or the secret again.
+  expectError(await confirmTotp(A, now, freshCode(started.secret)), 409, "enrollment_not_pending");
+  const after = await getMfa(A, now);
+  assert.deepEqual(after.json(), {
+    mfa_required: true, totp: { enrolled: true, confirmed_at: confirmedAt, pending: false }, recovery_codes_remaining: 10,
+  });
+
+  const stored = await rows<{ code_hmac: Buffer; used_at: Date | null }>(
+    org.tenantId, "SELECT code_hmac, used_at FROM recovery_codes WHERE tenant_id = $1", [org.tenantId]);
+  assert.equal(stored.length, 10);
+  for (const r of stored) {
+    assert.equal(r.code_hmac.length, 32, "a keyed hash, not the code");
+    assert.equal(r.used_at, null);
+  }
+  assert.equal((await rows(org.tenantId, "SELECT 1 FROM mfa_pending_enrollments WHERE tenant_id = $1", [org.tenantId])).length, 0);
+  assert.equal((await rows(org.tenantId, "SELECT 1 FROM mfa_enrollments WHERE tenant_id = $1 AND confirmed_at IS NOT NULL", [org.tenantId])).length, 1);
+
+  assert.equal(mailsOf(sentA, "mfa_enrolled", org.ownerEmail).length, 1, "the account holder is told");
+  const audit = await auditOf(org.tenantId);
+  assert.ok(hasAudit(audit, "mfa.totp.start", "success", { replacement: false }));
+  assert.ok(hasAudit(audit, "mfa.totp.confirm", "success", { replacement: false }));
+});
+
+test("2. a wrong code does not confirm, and a pending secret cannot pass login verification", async () => {
+  const org = await createOrg(A, sentA, { slug: "pending-org" });
+  const first = await loginSession(A, org.slug, org.ownerEmail, org.ownerPassword);
+  const s1 = (await startTotp(A, first)).json().secret as string;
+
+  const bad = await confirmTotp(A, first, wrongCode(s1));
+  expectError(bad, 401, "mfa_verification_failed");
+  assert.equal(bad.headers["set-cookie"], undefined);
+  assert.deepEqual((await getMfa(A, first)).json().totp, { enrolled: false, confirmed_at: null, pending: true });
+  assert.equal((await whoAmI(A, first.cookie)).scope, "enroll_only", "still not enrolled");
+
+  // A pending secret is not a second factor: the password login still gives an enroll_only
+  // session and no challenge, and a code from the pending secret verifies nothing.
+  const pwOnly = await login(A, org.slug, org.ownerEmail, org.ownerPassword);
+  assert.equal(pwOnly.json().session.scope, "enroll_only");
+  assert.equal(cookieFrom(pwOnly.headers["set-cookie"], "mfa"), undefined);
+  expectError(await verify(A, org.slug, null, { code: freshCode(s1) }), 401, "mfa_verification_failed");
+
+  // Now with a confirmed secret (s1) and a pending replacement (s2).
+  const confirmed = await confirmTotp(A, first, freshCode(s1));
+  assert.equal(confirmed.statusCode, 200, confirmed.body);
+  const session = await whoAmI(A, cookieFrom(confirmed.headers["set-cookie"], "sid")!);
+  const replacement = await startTotp(A, session);
+  assert.equal(replacement.statusCode, 200, replacement.body);
+  const s2 = replacement.json().secret as string;
+  assert.notEqual(s2, s1);
+
+  const ch = await passwordStep(A, org.slug, org.ownerEmail, org.ownerPassword);
+  expectError(await verify(A, org.slug, ch, { code: freshCode(s2) }), 401, "mfa_verification_failed");
+  expectError(await stepUp(A, session, freshCode(s2)), 401, "mfa_verification_failed");
+  const ok = await verify(A, org.slug, ch, { code: freshCode(s1) });
+  assert.equal(ok.statusCode, 200, ok.body);
+
+  const enr = (await rows<{ secret_ciphertext: Buffer; secret_nonce: Buffer; key_version: number }>(
+    org.tenantId, "SELECT secret_ciphertext, secret_nonce, key_version FROM mfa_enrollments WHERE tenant_id = $1", [org.tenantId]));
+  assert.equal(enr.length, 1);
+  const owner = { tenantId: org.tenantId, userId: session.userId };
+  assert.equal(base32Encode(openTotpSecret(cfgA.keys, owner, PURPOSE_CONFIRMED, enr[0])), s1, "the confirmed secret is still the first one");
+
+  const audit = await auditOf(org.tenantId);
+  assert.ok(hasAudit(audit, "mfa.totp.confirm", "failure", { reason: "bad_code" }));
+  assert.ok(hasAudit(audit, "auth.mfa.verify", "failure", { reason: "bad_code" }));
+  assert.ok(hasAudit(audit, "auth.step_up", "failure", { reason: "bad_code" }));
+});
+
+test("3. replacing an enrollment needs fresh step-up; the old secret works until the new one is confirmed, then stops", async () => {
+  const { org, owner } = await orgWithEnrolledOwner(A, sentA, "replace-org");
+  const s1 = owner.secret;
+
+  advance(301);
+  expectError(await startTotp(A, owner.session), 403, "step_up_required");
+  assert.equal((await stepUp(A, owner.session, freshCode(s1))).statusCode, 200);
+
+  const start = await startTotp(A, owner.session);
+  assert.equal(start.statusCode, 200, start.body);
+  const s2 = start.json().secret as string;
+
+  // Before the replacement is confirmed: the old secret logs in, the new one does not.
+  const elsewhere = await mfaLogin(A, org.slug, owner.email, owner.password, s1);
+  const ch1 = await passwordStep(A, org.slug, owner.email, owner.password);
+  expectError(await verify(A, org.slug, ch1, { code: freshCode(s2) }), 401, "mfa_verification_failed");
+
+  const confirm = await confirmTotp(A, owner.session, freshCode(s2));
+  assert.equal(confirm.statusCode, 200, confirm.body);
+  const newCodes = confirm.json().recovery_codes as string[];
+  assert.equal(newCodes.filter((c) => owner.recoveryCodes.includes(c)).length, 0, "a new batch of recovery codes");
+  assert.equal(await isAlive(A, elsewhere.cookie), false, "other sessions end when the second factor changes");
+  assert.equal(await isAlive(A, owner.session.cookie), false, "the confirming session is rotated");
+  assert.equal(await isAlive(A, cookieFrom(confirm.headers["set-cookie"], "sid")!), true);
+
+  // After: the old secret and the old recovery codes are dead, the new secret works.
+  const ch2 = await passwordStep(A, org.slug, owner.email, owner.password);
+  expectError(await verify(A, org.slug, ch2, { code: freshCode(s1) }), 401, "mfa_verification_failed");
+  expectError(await verify(A, org.slug, ch2, { recovery_code: owner.recoveryCodes[0] }), 401, "mfa_verification_failed");
+  assert.equal((await verify(A, org.slug, ch2, { code: freshCode(s2) })).statusCode, 200);
+
+  assert.equal((await rows(org.tenantId, "SELECT 1 FROM mfa_enrollments WHERE tenant_id = $1", [org.tenantId])).length, 1);
+  const audit = await auditOf(org.tenantId);
+  assert.ok(hasAudit(audit, "auth.step_up.required", "failure", { action: "mfa.totp.start" }));
+  assert.ok(hasAudit(audit, "mfa.totp.start", "success", { replacement: true }));
+  assert.ok(hasAudit(audit, "mfa.totp.confirm", "success", { replacement: true }));
+  assert.equal(mailsOf(sentA, "mfa_enrolled", owner.email).length, 2);
+});
+
+test("4. the stored secret is not plaintext, and it does not decrypt under another user's or tenant's identifiers", async () => {
+  const { org, owner } = await orgWithEnrolledOwner(A, sentA, "sealed-org");
+  const mate = await colleague(A, sentA, owner.session, org, "mate@sealed.test", "member");
+  const { org: orgB, owner: ownerB } = await orgWithEnrolledOwner(A, sentA, "sealed-other");
+
+  type Sealed = { secret_ciphertext: Buffer; secret_nonce: Buffer; key_version: number };
+  const rowOf = async (tenantId: string, userId: string) => (await rows<Sealed>(tenantId,
+    "SELECT secret_ciphertext, secret_nonce, key_version FROM mfa_enrollments WHERE tenant_id = $1 AND user_id = $2", [tenantId, userId]))[0];
+  const row = await rowOf(org.tenantId, owner.userId);
+  const raw = Buffer.from(base32Decode(owner.secret));
+
+  assert.equal(row.secret_ciphertext.length, 20 + 16, "20 bytes of ciphertext and a 16-byte tag");
+  assert.equal(row.secret_ciphertext.includes(raw), false);
+  assert.equal(row.secret_ciphertext.includes(Buffer.from(owner.secret)), false);
+  const wholeRow = (await rows<{ j: string }>(org.tenantId,
+    "SELECT row_to_json(m)::text AS j FROM mfa_enrollments m WHERE tenant_id = $1 AND user_id = $2", [org.tenantId, owner.userId]))[0].j;
+  for (const form of [owner.secret, raw.toString("hex"), raw.toString("base64")]) assert.equal(wholeRow.includes(form), false);
+
+  const me = { tenantId: org.tenantId, userId: owner.userId };
+  assert.deepEqual(openTotpSecret(cfgA.keys, me, PURPOSE_CONFIRMED, row), raw);
+  assert.throws(() => openTotpSecret(cfgA.keys, { tenantId: org.tenantId, userId: mate.userId }, PURPOSE_CONFIRMED, row), "another user");
+  assert.throws(() => openTotpSecret(cfgA.keys, { tenantId: orgB.tenantId, userId: owner.userId }, PURPOSE_CONFIRMED, row), "another tenant");
+  assert.throws(() => openTotpSecret(cfgA.keys, { tenantId: orgB.tenantId, userId: ownerB.userId }, PURPOSE_CONFIRMED, row), "another tenant's user");
+  assert.throws(() => openTotpSecret(cfgA.keys, me, PURPOSE_PENDING, row), "another purpose");
+
+  // A pending secret is sealed the same way, under its own purpose.
+  const pendingSecret = (await startTotp(A, owner.session)).json().secret as string;
+  const pending = (await rows<Sealed>(org.tenantId,
+    "SELECT secret_ciphertext, secret_nonce, key_version FROM mfa_pending_enrollments WHERE tenant_id = $1 AND user_id = $2", [org.tenantId, owner.userId]))[0];
+  assert.equal(pending.secret_ciphertext.includes(Buffer.from(base32Decode(pendingSecret))), false);
+  assert.equal(base32Encode(openTotpSecret(cfgA.keys, me, PURPOSE_PENDING, pending)), pendingSecret);
+  assert.throws(() => openTotpSecret(cfgA.keys, me, PURPOSE_CONFIRMED, pending), "a pending secret cannot stand in for a confirmed one");
+
+  // End to end: the owner's ciphertext copied onto a colleague's row, and onto a user of another
+  // organisation, logs nobody in.
+  const transplant = (tenantId: string, userId: string) => rows(tenantId,
+    "UPDATE mfa_enrollments SET secret_ciphertext = $3, secret_nonce = $4, key_version = $5, last_used_step = NULL WHERE tenant_id = $1 AND user_id = $2",
+    [tenantId, userId, row.secret_ciphertext, row.secret_nonce, row.key_version]);
+  await transplant(org.tenantId, mate.userId);
+  await transplant(orgB.tenantId, ownerB.userId);
+  for (const [slug, who] of [[org.slug, mate], [orgB.slug, ownerB]] as const) {
+    const ch = await passwordStep(A, slug, who.email, who.password);
+    for (const code of [freshCode(owner.secret), freshCode(who.secret)]) {
+      const res = await verify(A, slug, ch, { code });
+      expectError(res, 500, "internal_error");
+      assert.equal(res.headers["set-cookie"], undefined);
+    }
+  }
+});
+
+test("5. a row written under an older key version still decrypts after the active version changes", async () => {
+  const { org, owner } = await orgWithEnrolledOwner(A, sentA, "rotate-org");
+  const keyVersionOf = async (userId: string) => (await rows<{ key_version: number }>(org.tenantId,
+    "SELECT key_version FROM mfa_enrollments WHERE tenant_id = $1 AND user_id = $2", [org.tenantId, userId]))[0].key_version;
+  assert.equal(await keyVersionOf(owner.userId), 1);
+
+  // The same service, restarted with a second master key that is now the active one.
+  const { app: B, config: cfgB, sent: sentB } = await makeApp(shared, {
+    MASTER_KEY_V2: randomBytes(32).toString("base64"), ACTIVE_KEY_VERSION: "2",
+  });
+  assert.equal(cfgB.keys.activeVersion, 2);
+
+  const session = await mfaLogin(B, org.slug, owner.email, owner.password, owner.secret);
+  assert.equal(session.scope, "full");
+  assert.equal(await keyVersionOf(owner.userId), 1, "the old row is read with the key version it names");
+  assert.equal((await stepUp(B, session, freshCode(owner.secret))).statusCode, 200);
+
+  // New secrets are written under the new active version; both kinds of row keep working.
+  const mate = await colleague(B, sentB, session, org, "mate@rotate.test", "member");
+  assert.equal(await keyVersionOf(mate.userId), 2);
+  await mfaLogin(B, org.slug, mate.email, mate.password, mate.secret);
+  await mfaLogin(B, org.slug, owner.email, owner.password, owner.secret);
+
+  // The key is chosen by the row, not by trying keys: without version 1 the old row is unreadable.
+  const row = (await rows<{ secret_ciphertext: Buffer; secret_nonce: Buffer; key_version: number }>(org.tenantId,
+    "SELECT secret_ciphertext, secret_nonce, key_version FROM mfa_enrollments WHERE tenant_id = $1 AND user_id = $2", [org.tenantId, owner.userId]))[0];
+  const onlyV2 = { ...cfgB.keys, byVersion: { 2: cfgB.keys.byVersion[2] } };
+  assert.throws(() => openTotpSecret(onlyV2, { tenantId: org.tenantId, userId: owner.userId }, PURPOSE_CONFIRMED, row), /Unknown key version/);
+
+  // Replacing the enrollment re-seals under the active version.
+  const again = await mfaLogin(B, org.slug, owner.email, owner.password, owner.secret);
+  const s2 = (await startTotp(B, again)).json().secret as string;
+  assert.equal((await confirmTotp(B, again, freshCode(s2))).statusCode, 200);
+  assert.equal(await keyVersionOf(owner.userId), 2);
+  await mfaLogin(B, org.slug, owner.email, owner.password, s2);
+});
+
+// ------------------------------------------------------------------------------------------
+// Login
+// ------------------------------------------------------------------------------------------
+
+test("6. password plus a valid code gives a full session; the password alone gives none", async () => {
+  const { org, owner } = await orgWithEnrolledOwner(A, sentA, "login-org");
+  const sessionCount = async () => (await rows(org.tenantId, "SELECT 1 FROM sessions WHERE tenant_id = $1", [org.tenantId])).length;
+  const before = await sessionCount();
+  const lastLogin = (await userRow(org.tenantId, owner.userId)).last_login_at;
+
+  const pw = await login(A, org.slug, owner.email, owner.password);
+  assert.equal(pw.statusCode, 200, pw.body);
+  assert.deepEqual(pw.json(), { status: "mfa_required" });
+  assert.equal(cookieFrom(pw.headers["set-cookie"], "sid"), undefined, "no session cookie");
+  const rawMfa = rawSetCookie(pw.headers["set-cookie"], "mfa")!;
+  for (const attr of ["HttpOnly", "Secure", "SameSite=Lax", "Path=/", "Max-Age=300"]) {
+    assert.ok(rawMfa.split("; ").includes(attr), `challenge cookie needs ${attr}: ${rawMfa.replace(/=[^;]+/, "=…")}`);
+  }
+  assert.equal(/domain=/i.test(rawMfa), false);
+  assert.equal(await sessionCount(), before, "no session row is created by the password alone");
+  assert.deepEqual((await userRow(org.tenantId, owner.userId)).last_login_at, lastLogin, "not a login yet");
+
+  const ch = cookieFrom(pw.headers["set-cookie"], "mfa")!;
+  assert.match(ch, /^[A-Za-z0-9_-]{43}$/, "32 random bytes, base64url");
+  assert.equal(await isAlive(A, ch), false, "the challenge token is not a session token");
+  const stored = await rows<{ token_hash: Buffer }>(org.tenantId, "SELECT token_hash FROM mfa_challenges WHERE tenant_id = $1", [org.tenantId]);
+  assert.equal(stored.some((r) => r.token_hash.includes(Buffer.from(ch))), false, "only a hash of the challenge token is stored");
+
+  expectError(await verify(A, org.slug, null, { code: codeFor(owner.secret) }), 401, "mfa_verification_failed");
+  expectError(await verify(A, org.slug, ch, { code: "12345" }), 400, "invalid_request");
+  expectError(await verify(A, org.slug, ch, { code: codeFor(owner.secret), recovery_code: owner.recoveryCodes[0] }), 400, "invalid_request");
+  expectError(await verify(A, org.slug, ch, {}), 400, "invalid_request");
+
+  const ok = await verify(A, org.slug, ch, { code: freshCode(owner.secret) });
+  const at = nowIso();
+  assert.equal(ok.statusCode, 200, ok.body);
+  assert.equal(ok.headers["cache-control"], "no-store");
+  assert.deepEqual(Object.keys(ok.json()).sort(), ["session", "status"]);
+  assert.equal(ok.json().status, "authenticated");
+  assert.equal(ok.json().session.scope, "full");
+  assert.match(rawSetCookie(ok.headers["set-cookie"], "mfa")!, /^mfa=; .*Max-Age=0/, "the challenge cookie is cleared");
+  const sid = cookieFrom(ok.headers["set-cookie"], "sid")!;
+  for (const attr of ["HttpOnly", "Secure", "SameSite=Lax", "Path=/"]) {
+    assert.ok(rawSetCookie(ok.headers["set-cookie"], "sid")!.split("; ").includes(attr));
+  }
+
+  const me = await A.inject({ method: "GET", url: "/me", headers: { cookie: `sid=${sid}` } });
+  assert.equal(me.json().session.scope, "full");
+  assert.equal(me.json().session.mfa_verified_at, at);
+  assert.equal(await sessionCount(), before + 1);
+  const row = (await rows<{ auth_methods: string[] }>(org.tenantId, "SELECT auth_methods FROM sessions WHERE id = $1", [me.json().session.id]))[0];
+  assert.deepEqual(row.auth_methods, ["pwd", "otp"]);
+  assert.notDeepEqual((await userRow(org.tenantId, owner.userId)).last_login_at, lastLogin);
+
+  const audit = await auditOf(org.tenantId);
+  assert.ok(hasAudit(audit, "auth.mfa.challenge", "success"));
+  assert.ok(hasAudit(audit, "auth.login.success", "success", { method: "otp", scope: "full" }));
+});
+
+test("7. the same code is refused the second time, and of 16 concurrent submissions exactly one succeeds", async () => {
+  const { org, owner } = await orgWithEnrolledOwner(A, sentA, "replay-org");
+
+  // The code that confirmed the enrollment cannot then log in, and a code used to step up cannot either.
+  const enrollChallenge = await passwordStep(A, org.slug, owner.email, owner.password);
+  expectError(await verify(A, org.slug, enrollChallenge, { code: codeFor(owner.secret) }), 401, "mfa_verification_failed");
+  const stepUpCode = freshCode(owner.secret);
+  assert.equal((await stepUp(A, owner.session, stepUpCode)).statusCode, 200);
+  expectError(await verify(A, org.slug, enrollChallenge, { code: stepUpCode }), 401, "mfa_verification_failed");
+  // ... and the other way round: a code that logged in cannot step up.
+  const loginCode = freshCode(owner.secret);
+  assert.equal((await verify(A, org.slug, enrollChallenge, { code: loginCode })).statusCode, 200);
+  expectError(await stepUp(A, owner.session, loginCode), 401, "mfa_verification_failed");
+
+  const code = freshCode(owner.secret);
+  const ch1 = await passwordStep(A, org.slug, owner.email, owner.password);
+  assert.equal((await verify(A, org.slug, ch1, { code })).statusCode, 200);
+  const ch2 = await passwordStep(A, org.slug, owner.email, owner.password);
+  expectError(await verify(A, org.slug, ch2, { code }), 401, "mfa_verification_failed");
+
+  // Sixteen separate logins, each with its own live challenge, all submit one code at once.
+  const challenges: string[] = [];
+  for (let i = 0; i < 16; i++) challenges.push(await passwordStep(A, org.slug, owner.email, owner.password));
+  const before = (await rows(org.tenantId, "SELECT 1 FROM sessions WHERE tenant_id = $1", [org.tenantId])).length;
+  const burst = freshCode(owner.secret);
+  const results = await Promise.all(challenges.map((ch) => verify(A, org.slug, ch, { code: burst })));
+  assert.equal(results.filter((r) => r.statusCode === 200).length, 1, results.map((r) => r.statusCode).join(","));
+  assert.equal(results.filter((r) => r.statusCode === 401).length, 15);
+  assert.equal((await rows(org.tenantId, "SELECT 1 FROM sessions WHERE tenant_id = $1", [org.tenantId])).length, before + 1, "exactly one session");
+
+  const audit = await auditOf(org.tenantId);
+  assert.equal(countAudit(audit, "auth.mfa.verify", "failure", "replayed_code"), 18);
+  assert.equal(countAudit(audit, "auth.step_up", "failure", "replayed_code"), 1);
+  assert.equal(countAudit(audit, "auth.login.success", "success"), 4, "the first password login, then exactly three completed second-factor logins");
+});
+
+test("8. codes from the previous and the next step are accepted once each; two steps away is refused", async () => {
+  const { org, owner } = await orgWithEnrolledOwner(A, sentA, "window-org");
+  advance(150);
+  const attempt = async (code: string) => verify(A, org.slug, await passwordStep(A, org.slug, owner.email, owner.password), { code });
+  const [twoBack, prev, cur, next, twoAhead] = [-2, -1, 0, 1, 2].map((o) => codeFor(owner.secret, o));
+
+  expectError(await attempt(twoBack), 401, "mfa_verification_failed");
+  expectError(await attempt(twoAhead), 401, "mfa_verification_failed");
+  assert.equal((await attempt(prev)).statusCode, 200, "previous step");
+  expectError(await attempt(prev), 401, "mfa_verification_failed");
+  assert.equal((await attempt(next)).statusCode, 200, "next step");
+  expectError(await attempt(next), 401, "mfa_verification_failed");
+  // A step is refused once a later one has been used, even if it was never used itself.
+  expectError(await attempt(cur), 401, "mfa_verification_failed");
+
+  const audit = await auditOf(org.tenantId);
+  assert.equal(countAudit(audit, "auth.mfa.verify", "failure", "bad_code"), 2);
+  assert.equal(countAudit(audit, "auth.mfa.verify", "failure", "replayed_code"), 3);
+});
+
+test("9. five wrong attempts kill the challenge; a correct code afterwards is refused", async () => {
+  const { org, owner } = await orgWithEnrolledOwner(A, sentA, "attempts-org");
+  advance(30);
+  const good = codeFor(owner.secret);
+  const ch = await passwordStep(A, org.slug, owner.email, owner.password);
+  for (let i = 0; i < 5; i++) expectError(await verify(A, org.slug, ch, { code: wrongCode(owner.secret) }), 401, "mfa_verification_failed");
+  expectError(await verify(A, org.slug, ch, { code: good }), 401, "mfa_verification_failed");
+
+  const row = (await rows<{ attempts: number; max_attempts: number; consumed_at: Date | null }>(org.tenantId,
+    "SELECT attempts, max_attempts, consumed_at FROM mfa_challenges WHERE tenant_id = $1 ORDER BY created_at DESC LIMIT 1", [org.tenantId]))[0];
+  assert.deepEqual([row.attempts, row.max_attempts, row.consumed_at], [5, 5, null]);
+  assert.equal((await userRow(org.tenantId, owner.userId)).locked_until, null, "the account itself is not locked in this run (limit raised to 20)");
+
+  // The code was right, and it was never compared: a new challenge accepts that same code.
+  const fresh = await passwordStep(A, org.slug, owner.email, owner.password);
+  assert.equal((await verify(A, org.slug, fresh, { code: good })).statusCode, 200);
+  assert.equal(countAudit(await auditOf(org.tenantId), "auth.mfa.verify", "failure", "bad_code"), 5);
+});
+
+test("10. an expired challenge is refused, and a challenge works once only", async () => {
+  const { org, owner } = await orgWithEnrolledOwner(A, sentA, "expiry-org");
+
+  const late = await passwordStep(A, org.slug, owner.email, owner.password);
+  advance(300);
+  expectError(await verify(A, org.slug, late, { code: codeFor(owner.secret) }), 401, "mfa_verification_failed");
+  assert.ok(hasAudit(await auditOf(org.tenantId), "auth.mfa.verify", "failure", { reason: "challenge_dead" }));
+
+  const inTime = await passwordStep(A, org.slug, owner.email, owner.password);
+  advance(299);
+  assert.equal((await verify(A, org.slug, inTime, { code: codeFor(owner.secret) })).statusCode, 200, "one second before expiry");
+  expectError(await verify(A, org.slug, inTime, { code: freshCode(owner.secret) }), 401, "mfa_verification_failed");
+
+  // One challenge, three different valid codes (previous, current and next step) at once: one login.
+  advance(150);
+  const one = await passwordStep(A, org.slug, owner.email, owner.password);
+  const before = (await rows(org.tenantId, "SELECT 1 FROM sessions WHERE tenant_id = $1", [org.tenantId])).length;
+  const results = await Promise.all([-1, 0, 1].map((o) => verify(A, org.slug, one, { code: codeFor(owner.secret, o) })));
+  assert.deepEqual(results.map((r) => r.statusCode).sort(), [200, 401, 401]);
+  assert.equal((await rows(org.tenantId, "SELECT 1 FROM sessions WHERE tenant_id = $1", [org.tenantId])).length, before + 1);
+});
+
+test("11. wrong code, replayed code, expired challenge and exhausted challenge return an identical answer", async () => {
+  const { org, owner } = await orgWithEnrolledOwner(A, sentA, "same-org");
+  const step = () => passwordStep(A, org.slug, owner.email, owner.password);
+  const answers: Record<string, Res> = {};
+
+  answers.wrongCode = await verify(A, org.slug, await step(), { code: wrongCode(owner.secret) });
+
+  const used = freshCode(owner.secret);
+  const usedChallenge = await step();
+  assert.equal((await verify(A, org.slug, usedChallenge, { code: used })).statusCode, 200);
+  answers.replayedCode = await verify(A, org.slug, await step(), { code: used });
+  answers.usedChallenge = await verify(A, org.slug, usedChallenge, { code: freshCode(owner.secret) });
+
+  const expired = await step();
+  advance(301);
+  answers.expiredChallenge = await verify(A, org.slug, expired, { code: codeFor(owner.secret) });
+
+  const exhausted = await step();
+  for (let i = 0; i < 5; i++) await verify(A, org.slug, exhausted, { code: wrongCode(owner.secret) });
+  answers.exhaustedChallenge = await verify(A, org.slug, exhausted, { code: freshCode(owner.secret) });
+
+  answers.noCookie = await verify(A, org.slug, null, { code: freshCode(owner.secret) });
+  answers.unknownCookie = await verify(A, org.slug, randomBytes(32).toString("base64url"), { code: freshCode(owner.secret) });
+  answers.wrongRecoveryCode = await verify(A, org.slug, await step(), { recovery_code: "AAAA-BBBB-CCCC-DDDD" });
+  assert.equal((await verify(A, org.slug, await step(), { recovery_code: owner.recoveryCodes[0] })).statusCode, 200);
+  answers.usedRecoveryCode = await verify(A, org.slug, await step(), { recovery_code: owner.recoveryCodes[0] });
+
+  const shape = (r: Res) => ({ status: r.statusCode, body: r.body, headers: { ...r.headers, date: undefined } });
+  const reference = shape(answers.wrongCode);
+  assert.equal(reference.status, 401);
+  assert.equal(JSON.parse(reference.body).error.code, "mfa_verification_failed");
+  assert.equal(reference.headers["set-cookie"], undefined, "the challenge cookie is not touched on failure");
+  for (const [name, res] of Object.entries(answers)) assert.deepEqual(shape(res), reference, name);
+});
+
+test("12. a challenge from organisation A cannot be completed against organisation B's path", async () => {
+  const { org: orgA, owner: alice } = await orgWithEnrolledOwner(A, sentA, "cross-a");
+  const { org: orgB, owner: bob } = await orgWithEnrolledOwner(A, sentA, "cross-b");
+  const sessions = async (tenantId: string) => (await rows(tenantId, "SELECT 1 FROM sessions WHERE tenant_id = $1", [tenantId])).length;
+  const [beforeA, beforeB, auditB] = [await sessions(orgA.tenantId), await sessions(orgB.tenantId), (await auditOf(orgB.tenantId)).length];
+
+  const ch = await passwordStep(A, orgA.slug, alice.email, alice.password);
+  advance(30);
+  const code = codeFor(alice.secret);
+  const crossed = await verify(A, orgB.slug, ch, { code });
+  expectError(crossed, 401, "mfa_verification_failed");
+  assert.equal(crossed.headers["set-cookie"], undefined);
+  // Nor with a code or a recovery code that is valid in B.
+  expectError(await verify(A, orgB.slug, ch, { code: freshCode(bob.secret) }), 401, "mfa_verification_failed");
+  expectError(await verify(A, orgB.slug, ch, { recovery_code: bob.recoveryCodes[0] }), 401, "mfa_verification_failed");
+  expectError(await verify(A, "no-such-org", ch, { code }), 401, "mfa_verification_failed");
+
+  assert.equal(await sessions(orgA.tenantId), beforeA);
+  assert.equal(await sessions(orgB.tenantId), beforeB);
+  assert.equal((await auditOf(orgB.tenantId)).length, auditB, "nothing is written to the other organisation's log");
+  assert.equal(countAudit(await auditOf(orgA.tenantId), "auth.mfa.verify", "failure", "wrong_tenant"), 4);
+  assert.equal((await factorSnapshot(orgB.tenantId, bob.userId)).codes.filter((c) => c.used_at !== null).length, 0, "B's recovery code was not used up");
+
+  // The challenge itself was not harmed: at its own address it still works.
+  assert.equal((await verify(A, orgA.slug, ch, { code: freshCode(alice.secret) })).statusCode, 200);
+});
+
+test("13. second-factor failures count toward the account lockout and hit the rate limits (429 with Retry-After)", async () => {
+  // Default lockout: five failures, whatever the factor.
+  const { app: S, sent: sentS } = await makeApp(shared, { RL_LOGIN_FAILS_PER_ACCOUNT: "5" });
+  const { org, owner } = await orgWithEnrolledOwner(S, sentS, "lock-org");
+  const early = await passwordStep(S, org.slug, owner.email, owner.password);
+
+  for (let i = 0; i < 2; i++) expectError(await login(S, org.slug, owner.email, "not-the-right-passphrase"), 401, "invalid_credentials");
+  let wrong: Res | undefined;
+  for (let i = 0; i < 3; i++) {
+    const ch = await passwordStep(S, org.slug, owner.email, owner.password);
+    wrong = await verify(S, org.slug, ch, { code: wrongCode(owner.secret) });
+    expectError(wrong, 401, "mfa_verification_failed");
+  }
+  const locked = await userRow(org.tenantId, owner.userId);
+  assert.equal(locked.failed_login_count, 5);
+  assert.equal(locked.locked_until?.getTime(), nowMillis() + 900_000, "locked for 15 minutes");
+  assert.ok(hasAudit(await auditOf(org.tenantId), "auth.lockout", "failure", { lock_seconds: 900 }));
+
+  // While locked: the right password gets the generic answer and no challenge, and a challenge
+  // issued before the lock cannot be completed with the right code.
+  const pw = await login(S, org.slug, owner.email, owner.password);
+  expectError(pw, 401, "invalid_credentials");
+  assert.equal(pw.headers["set-cookie"], undefined);
+  const refused = await verify(S, org.slug, early, { code: freshCode(owner.secret) });
+  assert.deepEqual([refused.statusCode, refused.body], [wrong!.statusCode, wrong!.body], "a locked account answers like a wrong code");
+  assert.ok(hasAudit(await auditOf(org.tenantId), "auth.mfa.verify", "failure", { reason: "locked" }));
+  expectError(await stepUp(S, owner.session, freshCode(owner.secret)), 401, "mfa_verification_failed");
+
+  advance(900);
+  const back = await mfaLogin(S, org.slug, owner.email, owner.password, owner.secret);
+  assert.equal(back.scope, "full");
+  const cleared = await userRow(org.tenantId, owner.userId);
+  assert.deepEqual([cleared.failed_login_count, cleared.locked_until, cleared.auth_attempts], [0, null, 0]);
+
+  // Knowing the password does not reset the count between code guesses.
+  for (let i = 0; i < 4; i++) {
+    const ch = await passwordStep(S, org.slug, owner.email, owner.password);
+    expectError(await verify(S, org.slug, ch, { code: wrongCode(owner.secret) }), 401, "mfa_verification_failed");
+  }
+  assert.equal((await userRow(org.tenantId, owner.userId)).failed_login_count, 4);
+  const fifth = await passwordStep(S, org.slug, owner.email, owner.password);
+  expectError(await verify(S, org.slug, fifth, { code: wrongCode(owner.secret) }), 401, "mfa_verification_failed");
+  assert.notEqual((await userRow(org.tenantId, owner.userId)).locked_until, null);
+
+  // Per address.
+  const { app: R } = await makeApp(shared, { RL_MFA_PER_IP_PER_MIN: "3" });
+  for (let i = 0; i < 3; i++) expectError(await verify(R, org.slug, null, { code: "000000" }, "203.0.113.77"), 401, "mfa_verification_failed");
+  const perIp = await verify(R, org.slug, null, { code: "000000" }, "203.0.113.77");
+  expectError(perIp, 429, "rate_limited");
+  assert.equal(perIp.headers["retry-after"], "60");
+  expectError(await verify(R, org.slug, null, { code: "000000" }, "203.0.113.78"), 401, "mfa_verification_failed");
+
+  // Per account: confirm, verify and step-up share one bucket (limit 3 here).
+  const { app: P, sent: sentP } = await makeApp(shared, { RL_MFA_PER_ACCOUNT: "3" });
+  const { org: org2, owner: owner2 } = await orgWithEnrolledOwner(P, sentP, "bucket-org"); // the confirmation is hit 1
+  const ch = await passwordStep(P, org2.slug, owner2.email, owner2.password);
+  expectError(await verify(P, org2.slug, ch, { code: wrongCode(owner2.secret) }), 401, "mfa_verification_failed"); // 2
+  expectError(await verify(P, org2.slug, ch, { code: wrongCode(owner2.secret) }), 401, "mfa_verification_failed"); // 3
+  const perAccount = await verify(P, org2.slug, ch, { code: freshCode(owner2.secret) });
+  expectError(perAccount, 429, "rate_limited");
+  assert.equal(perAccount.headers["retry-after"], "900");
+  const su = await stepUp(P, owner2.session, freshCode(owner2.secret));
+  expectError(su, 429, "rate_limited");
+  assert.equal(su.headers["retry-after"], "900");
+  const attempts = (await rows<{ attempts: number }>(org2.tenantId, "SELECT attempts FROM mfa_challenges WHERE tenant_id = $1", [org2.tenantId]))[0].attempts;
+  assert.equal(attempts, 2, "a rate-limited request is not compared and does not use up the challenge");
+});
+
+// ------------------------------------------------------------------------------------------
+// Recovery codes
+// ------------------------------------------------------------------------------------------
+
+test("14. a recovery code logs in once; the second use fails, including under concurrency", async () => {
+  const { org, owner } = await orgWithEnrolledOwner(A, sentA, "recovery-org");
+  const step = () => passwordStep(A, org.slug, owner.email, owner.password);
+  const [c0, c1, c2] = owner.recoveryCodes;
+
+  const first = await verify(A, org.slug, await step(), { recovery_code: c0 });
+  const at = nowIso();
+  assert.equal(first.statusCode, 200, first.body);
+  assert.equal(first.json().recovery_codes_remaining, 9);
+  assert.equal(first.json().session.scope, "full");
+  const me = (await A.inject({ method: "GET", url: "/me", headers: { cookie: `sid=${cookieFrom(first.headers["set-cookie"], "sid")}` } })).json();
+  assert.equal(me.session.mfa_verified_at, at, "a recovery-code login is a fresh second-factor check");
+  assert.deepEqual((await rows<{ auth_methods: string[] }>(org.tenantId, "SELECT auth_methods FROM sessions WHERE id = $1", [me.session.id]))[0].auth_methods, ["pwd", "recovery"]);
+
+  expectError(await verify(A, org.slug, await step(), { recovery_code: c0 }), 401, "mfa_verification_failed");
+
+  // Typed the way people type: lower case, no dashes, stray spaces.
+  const typed = await verify(A, org.slug, await step(), { recovery_code: ` ${c1.toLowerCase().replaceAll("-", " ")} ` });
+  assert.equal(typed.statusCode, 200, typed.body);
+  assert.equal(typed.json().recovery_codes_remaining, 8);
+
+  const challenges: string[] = [];
+  for (let i = 0; i < 8; i++) challenges.push(await step());
+  const results = await Promise.all(challenges.map((ch) => verify(A, org.slug, ch, { recovery_code: c2 })));
+  assert.equal(results.filter((r) => r.statusCode === 200).length, 1, results.map((r) => r.statusCode).join(","));
+  assert.equal(results.filter((r) => r.statusCode === 401).length, 7);
+  assert.equal(results.find((r) => r.statusCode === 200)!.json().recovery_codes_remaining, 7);
+
+  const codes = (await factorSnapshot(org.tenantId, owner.userId)).codes;
+  assert.equal(codes.filter((c) => c.used_at !== null).length, 3);
+
+  // Recovery codes are for logging in. Step-up has no field for one.
+  const session = await mfaLogin(A, org.slug, owner.email, owner.password, owner.secret);
+  expectError(await A.inject({ method: "POST", url: "/auth/step-up", headers: sess(session), payload: { recovery_code: owner.recoveryCodes[3] } }), 400, "invalid_request");
+  assert.equal((await factorSnapshot(org.tenantId, owner.userId)).codes.filter((c) => c.used_at !== null).length, 3);
+
+  const audit = await auditOf(org.tenantId);
+  assert.ok(hasAudit(audit, "mfa.recovery_code.used", "success", { remaining: 9 }));
+  assert.ok(hasAudit(audit, "auth.login.success", "success", { method: "recovery" }));
+  assert.equal(countAudit(audit, "auth.mfa.verify", "failure", "bad_recovery_code"), 8);
+});
+
+test("15. regenerating invalidates every old code, and needs fresh step-up", async () => {
+  const { org, owner } = await orgWithEnrolledOwner(A, sentA, "regen-org");
+  const step = () => passwordStep(A, org.slug, owner.email, owner.password);
+  assert.equal((await verify(A, org.slug, await step(), { recovery_code: owner.recoveryCodes[0] })).statusCode, 200, "one old code is used first");
+
+  advance(301);
+  expectError(await regenerate(A, owner.session), 403, "step_up_required");
+  assert.equal((await factorSnapshot(org.tenantId, owner.userId)).codes.length, 10, "nothing changed");
+  assert.equal((await stepUp(A, owner.session, freshCode(owner.secret))).statusCode, 200);
+
+  const regen = await regenerate(A, owner.session);
+  assert.equal(regen.statusCode, 200, regen.body);
+  assert.equal(regen.headers["cache-control"], "no-store");
+  const fresh = regen.json().recovery_codes as string[];
+  assert.equal(fresh.length, 10);
+  assert.equal(new Set(fresh).size, 10);
+  for (const c of fresh) assert.match(c, RECOVERY_CODE_FORMAT);
+  assert.equal(fresh.filter((c) => owner.recoveryCodes.includes(c)).length, 0);
+
+  const stored = (await factorSnapshot(org.tenantId, owner.userId)).codes;
+  assert.equal(stored.length, 10, "used and unused old codes are all gone");
+  assert.equal(stored.filter((c) => c.used_at !== null).length, 0);
+  assert.equal((await getMfa(A, owner.session)).json().recovery_codes_remaining, 10);
+
+  for (const old of owner.recoveryCodes.slice(0, 3)) {
+    expectError(await verify(A, org.slug, await step(), { recovery_code: old }), 401, "mfa_verification_failed");
+  }
+  assert.equal((await verify(A, org.slug, await step(), { recovery_code: fresh[0] })).statusCode, 200);
+  assert.ok(hasAudit(await auditOf(org.tenantId), "mfa.recovery_codes.regenerate", "success"));
+});
+
+test("16. using a recovery code sends the notification email", async () => {
+  const { org, owner } = await orgWithEnrolledOwner(A, sentA, "notify-org");
+  assert.equal(mailsOf(sentA, "recovery_code_used", owner.email).length, 0);
+
+  // A code login sends nothing.
+  await mfaLogin(A, org.slug, owner.email, owner.password, owner.secret);
+  assert.equal(mailsOf(sentA, "recovery_code_used", owner.email).length, 0);
+  // Nor does a recovery code that is refused.
+  await verify(A, org.slug, await passwordStep(A, org.slug, owner.email, owner.password), { recovery_code: "AAAA-BBBB-CCCC-DDDD" });
+  assert.equal(mailsOf(sentA, "recovery_code_used", owner.email).length, 0);
+
+  const used = owner.recoveryCodes[4];
+  const res = await verify(A, org.slug, await passwordStep(A, org.slug, owner.email, owner.password), { recovery_code: used });
+  assert.equal(res.statusCode, 200, res.body);
+  const mails = mailsOf(sentA, "recovery_code_used", owner.email);
+  assert.equal(mails.length, 1);
+  assert.deepEqual(mails[0], { kind: "recovery_code_used", to: owner.email, slug: org.slug, args: [9] }, "it says how many are left and nothing else");
+  assert.equal(JSON.stringify(mails[0]).includes(used), false);
+});

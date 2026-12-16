@@ -7,6 +7,8 @@ import { authRoutes } from "./routes/auth.ts";
 import { healthRoutes } from "./routes/health.ts";
 import { invitationRoutes } from "./routes/invitations.ts";
 import { meRoutes } from "./routes/me.ts";
+import { mfaAuthRoutes } from "./routes/mfa-auth.ts";
+import { mfaRoutes } from "./routes/mfa.ts";
 import { signupRoutes } from "./routes/signup.ts";
 import { userRoutes } from "./routes/users.ts";
 import { systemClock, type Clock } from "./security/clock.ts";
@@ -89,7 +91,9 @@ export async function buildApp(opts: BuildAppOptions) {
   await app.register(healthRoutes);
   await app.register(signupRoutes({ config: cfg, mailer, blocklist }));
   await app.register(authRoutes({ config: cfg, dummyHash, clock }));
+  await app.register(mfaAuthRoutes({ config: cfg, mailer, clock }));
   await app.register(meRoutes(cfg));
+  await app.register(mfaRoutes({ config: cfg, mailer, clock }));
   await app.register(invitationRoutes({ config: cfg, mailer, blocklist }));
   await app.register(userRoutes(cfg));
 
