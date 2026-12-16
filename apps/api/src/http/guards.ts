@@ -42,6 +42,38 @@ export function requireAllowedOrigin(req: FastifyRequest, cfg: AppConfig): void 
   }
 }
 
+/**
+ * An audit event could not be written. The request is answered as it would have been, but the
+ * loss must not be silent (stage 1 audit, L-7): it is logged as an error. The line says which
+ * action was lost and what kind of error it was, and nothing else: no message text, no request
+ * data, nothing secret.
+ */
+export function auditWriteFailed(log: FastifyRequest["log"], action: string, err: unknown): void {
+  const e = err as { name?: unknown; code?: unknown } | null;
+  log.error({
+    event: "audit.write_failed",
+    action,
+    err: {
+      name: typeof e?.name === "string" ? e.name : "Error",
+      // The database's five-character error class, when there is one. Never the message.
+      ...(typeof e?.code === "string" && /^[0-9A-Z]{5}$/.test(e.code) ? { code: e.code } : {}),
+    },
+  }, "audit write failed");
+}
+
+/**
+ * Write a FAILURE audit event in its own committed transaction, after the request's transaction
+ * has ended. It never throws: if the write fails, that is logged (see auditWriteFailed) and the
+ * request goes on to give its answer.
+ */
+export async function recordFailure(req: FastifyRequest, tenantId: string, event: AuditEvent): Promise<void> {
+  try {
+    await recordAudit(tenantId, { ip: clientIp(req), userAgent: clientUserAgent(req), ...event });
+  } catch (err) {
+    auditWriteFailed(req.log, event.action, err);
+  }
+}
+
 export type RateLimitSpec = { key: string; windowSeconds: number; max: number };
 
 export type AuthGuardOptions = {
@@ -200,15 +232,10 @@ export type SettleDeps = { config: AppConfig; clock: Clock; mailer: Pick<Securit
 export async function announcePasswordResetRequired(
   req: FastifyRequest, deps: Pick<SettleDeps, "mailer">, tenantId: string, userId: string,
 ): Promise<void> {
-  try {
-    await recordAudit(tenantId, {
-      actorUserId: userId, action: "auth.password.reset_required", resourceType: "user", resourceId: userId,
-      outcome: "failure", ip: clientIp(req), userAgent: clientUserAgent(req),
-      metadata: { reason: "second_factor_failures", failures: SECOND_FACTOR_MAX_FAILURES },
-    });
-  } catch (err) {
-    req.log.error({ event: "audit.write_failed", action: "auth.password.reset_required", err: { name: (err as Error)?.name } }, "audit write failed");
-  }
+  await recordFailure(req, tenantId, {
+    actorUserId: userId, action: "auth.password.reset_required", resourceType: "user", resourceId: userId,
+    outcome: "failure", metadata: { reason: "second_factor_failures", failures: SECOND_FACTOR_MAX_FAILURES },
+  });
   try {
     const who = await withTenant(tenantId, async (db) => (await db.query<{ email: string; slug: string }>(
       "SELECT u.email, t.slug FROM users u JOIN tenants t ON t.id = u.tenant_id WHERE u.id = $1 AND u.tenant_id = $2",
@@ -233,13 +260,8 @@ export async function settleFailures<T>(
     return await fn();
   } catch (err) {
     if (!(err instanceof AuditedFailure)) throw err;
-    const ip = clientIp(req);
-    const userAgent = clientUserAgent(req);
-    const write = (event: AuditEvent) =>
-      recordAudit(err.tenantId, { ip, userAgent, ...event }).catch((werr: unknown) => {
-        // Never let a logging problem hide the original answer, but do not lose it silently.
-        req.log.error({ event: "audit.write_failed", action: event.action, err: { name: (werr as Error)?.name } }, "audit write failed");
-      });
+    // Never lets a logging problem hide the original answer, and does not lose it silently.
+    const write = (event: AuditEvent) => recordFailure(req, err.tenantId, event);
     const attempt = err.attempt;
     const counted: FailureResult | null = attempt
       ? attempt.counted ?? await recordAuthFailure(err.tenantId, attempt.userId, deps.config.rateLimits, deps.clock(), attempt.factor)

@@ -5,7 +5,7 @@ import { hashToken } from "../db/auth-context.ts";
 import { auditInTx, findTenantBySlug, rateLimitHit, withTenant } from "../db/tenant-db.ts";
 import type { Mailer } from "../email/mailer.ts";
 import { invalidToken, notFound, rateLimited, slugTaken, weakPassword } from "../http/errors.ts";
-import { clientIp, clientUserAgent, requireAllowedOrigin, sha256Hex } from "../http/guards.ts";
+import { auditWriteFailed, clientIp, clientUserAgent, requireAllowedOrigin, sha256Hex } from "../http/guards.ts";
 import { pathSlugParamsSchema, signupBodySchema, verifyBodySchema } from "../http/schemas.ts";
 import { hashPassword, validatePasswordPolicy } from "../security/passwords.ts";
 
@@ -208,6 +208,7 @@ export function signupRoutes(deps: SignupDeps): FastifyPluginAsyncZod {
                   }
                   return null;
                 },
+                onAuditError: (event, err) => auditWriteFailed(req.log, event.action, err),
               },
             );
           } catch (err) {

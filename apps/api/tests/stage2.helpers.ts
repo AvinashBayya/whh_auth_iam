@@ -70,6 +70,8 @@ export const capturedLogs = (): string => logChunks.join("");
 let requests = 0;
 /** How many requests went through the apps made by makeApp(), to check the log capture is complete. */
 export const requestCount = (): number => requests;
+/** Every request made through an app from makeApp(): what was asked and how it was answered. */
+export const answered: Array<{ method: string; url: string; status: number }> = [];
 
 const apps: App[] = [];
 export const allSent: SentMail[][] = [];
@@ -97,6 +99,11 @@ export async function makeApp(shared: Shared, env: Record<string, string | undef
     requests++;
     const res = await orig(o);
     noteResponse(res);
+    answered.push({ method: String(o.method ?? "GET").toUpperCase(), url: String(o.url), status: res.statusCode });
+    // Stage 1 audit, L-5: every response says it must not be stored, whatever it is. Checked on
+    // every request of every test that uses makeApp().
+    assert.equal(res.headers["cache-control"], "no-store",
+      `${String(o.method)} ${String(o.url)} was answered ${res.statusCode} without Cache-Control: no-store`);
     return res;
   };
   apps.push(app);

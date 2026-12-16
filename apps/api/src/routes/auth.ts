@@ -1,11 +1,11 @@
 import type { FastifyPluginAsyncZod } from "fastify-type-provider-zod";
 import type { PoolClient } from "pg";
 import type { AppConfig } from "../../../../packages/core/src/config.ts";
-import { auditInTx, findTenantBySlug, rateLimitHit, recordAudit, withTenant } from "../db/tenant-db.ts";
+import { auditInTx, findTenantBySlug, rateLimitHit, withTenant } from "../db/tenant-db.ts";
 import { createLoginChallenge, createSession } from "../db/sessions.ts";
 import { clearSessionCookieHeader, mfaCookieHeader, sessionCookieHeader } from "../http/cookies.ts";
 import { invalidCredentials, rateLimited } from "../http/errors.ts";
-import { clientIp, clientUserAgent, requireAllowedOrigin, runWithAuth, sha256Hex } from "../http/guards.ts";
+import { clientIp, clientUserAgent, recordFailure, requireAllowedOrigin, runWithAuth, sha256Hex } from "../http/guards.ts";
 import { loginBodySchema, pathSlugParamsSchema } from "../http/schemas.ts";
 import type { Clock } from "../security/clock.ts";
 import { clearAuthFailuresInTx, recordAuthFailure, releaseAuthAttemptInTx, reserveAuthAttempt } from "../security/lockout.ts";
@@ -61,7 +61,7 @@ export function authRoutes(deps: AuthDeps): FastifyPluginAsyncZod {
 
         if (tenant.status !== "active") {
           await verifyPassword(dummyHash, password);
-          await recordAudit(tenant.id, {
+          await recordFailure(req, tenant.id, {
             action: "auth.login.failure",
             resourceType: "tenant",
             resourceId: tenant.id,
@@ -69,7 +69,7 @@ export function authRoutes(deps: AuthDeps): FastifyPluginAsyncZod {
             ip,
             userAgent: ua,
             metadata: { reason: "not_active" satisfies LoginFailureReason },
-          }).catch(() => {});
+          });
           throw invalidCredentials();
         }
 
@@ -120,20 +120,20 @@ export function authRoutes(deps: AuthDeps): FastifyPluginAsyncZod {
 
         if (!user) {
           await verifyPassword(dummyHash, password);
-          await recordAudit(tenant.id, {
+          await recordFailure(req, tenant.id, {
             action: "auth.login.failure",
             resourceType: "user",
             outcome: "failure",
             ip,
             userAgent: ua,
             metadata: { reason: "unknown_user" satisfies LoginFailureReason },
-          }).catch(() => {});
+          });
           throw invalidCredentials();
         }
 
         if (user.status !== "active" || !user.password_hash) {
           await verifyPassword(dummyHash, password);
-          await recordAudit(tenant.id, {
+          await recordFailure(req, tenant.id, {
             actorUserId: user.id,
             action: "auth.login.failure",
             resourceType: "user",
@@ -142,7 +142,7 @@ export function authRoutes(deps: AuthDeps): FastifyPluginAsyncZod {
             ip,
             userAgent: ua,
             metadata: { reason: "not_active" satisfies LoginFailureReason },
-          }).catch(() => {});
+          });
           throw invalidCredentials();
         }
 
@@ -153,7 +153,7 @@ export function authRoutes(deps: AuthDeps): FastifyPluginAsyncZod {
         const reservation = await reserveAuthAttempt(tenant.id, user.id, cfg.rateLimits, clock());
         if (!reservation.reserved) {
           await verifyPassword(dummyHash, password);
-          await recordAudit(tenant.id, {
+          await recordFailure(req, tenant.id, {
             actorUserId: user.id,
             action: "auth.login.failure",
             resourceType: "user",
@@ -162,7 +162,7 @@ export function authRoutes(deps: AuthDeps): FastifyPluginAsyncZod {
             ip,
             userAgent: ua,
             metadata: { reason: reservation.reason satisfies LoginFailureReason },
-          }).catch(() => {});
+          });
           throw invalidCredentials();
         }
 
@@ -173,7 +173,7 @@ export function authRoutes(deps: AuthDeps): FastifyPluginAsyncZod {
         const rejectBadPassword = async (): Promise<never> => {
           const lockInfo = await recordAuthFailure(tenant.id, user.id, cfg.rateLimits, clock(), "password");
 
-          await recordAudit(tenant.id, {
+          await recordFailure(req, tenant.id, {
             actorUserId: user.id,
             action: "auth.login.failure",
             resourceType: "user",
@@ -182,10 +182,10 @@ export function authRoutes(deps: AuthDeps): FastifyPluginAsyncZod {
             ip,
             userAgent: ua,
             metadata: { reason: "bad_password" satisfies LoginFailureReason },
-          }).catch(() => {});
+          });
 
           if (lockInfo.lockedSeconds !== null) {
-            await recordAudit(tenant.id, {
+            await recordFailure(req, tenant.id, {
               actorUserId: user.id,
               action: "auth.lockout",
               resourceType: "user",
@@ -194,7 +194,7 @@ export function authRoutes(deps: AuthDeps): FastifyPluginAsyncZod {
               ip,
               userAgent: ua,
               metadata: { lock_seconds: lockInfo.lockedSeconds },
-            }).catch(() => {});
+            });
           }
 
           throw invalidCredentials();
@@ -225,7 +225,7 @@ export function authRoutes(deps: AuthDeps): FastifyPluginAsyncZod {
         const overtaken = async (err: unknown): Promise<never> => {
           if (!(err instanceof LoginOvertaken)) throw err;
           if (err.reason === "bad_password") return rejectBadPassword();
-          await recordAudit(tenant.id, {
+          await recordFailure(req, tenant.id, {
             actorUserId: user.id,
             action: "auth.login.failure",
             resourceType: "user",
@@ -234,7 +234,7 @@ export function authRoutes(deps: AuthDeps): FastifyPluginAsyncZod {
             ip,
             userAgent: ua,
             metadata: { reason: "not_active" satisfies LoginFailureReason },
-          }).catch(() => {});
+          });
           throw invalidCredentials();
         };
 

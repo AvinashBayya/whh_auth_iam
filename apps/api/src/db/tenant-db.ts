@@ -62,7 +62,9 @@ export const isDeadlock = (err: unknown): boolean => (err as { code?: unknown } 
 /**
  * Run `fn` in one transaction scoped to `tenantId`. Commits on success, rolls back on error.
  * `auditOnFailure` returns the event to record when `fn` throws; it is written in its own
- * transaction AFTER the rollback, so the record of the failure is kept.
+ * transaction AFTER the rollback, so the record of the failure is kept. If that write fails too,
+ * the original error is still the one thrown, and `onAuditError` is told (pass the request's
+ * logger through auditWriteFailed() in http/guards.ts) so that the loss is on record somewhere.
  *
  * If PostgreSQL ends the transaction as a deadlock victim, everything is rolled back and `fn` is
  * run ONCE more in a new transaction. `fn` must therefore do nothing outside the database that
@@ -72,7 +74,10 @@ export const isDeadlock = (err: unknown): boolean => (err as { code?: unknown } 
 export async function withTenant<T>(
   tenantId: string,
   fn: (db: PoolClient) => Promise<T>,
-  opts: { auditOnFailure?: (err: unknown) => AuditEvent | null } = {},
+  opts: {
+    auditOnFailure?: (err: unknown) => AuditEvent | null;
+    onAuditError?: (event: AuditEvent, err: unknown) => void;
+  } = {},
 ): Promise<T> {
   const db = await pool.connect();
   let failure: unknown;
@@ -95,8 +100,8 @@ export async function withTenant<T>(
     db.release();
     if (failure !== undefined && opts.auditOnFailure) {
       const event = opts.auditOnFailure(failure);
-      // Never let a logging problem hide the original error.
-      if (event) await recordAudit(tenantId, event).catch(() => {});
+      // Never let a logging problem hide the original error, and never lose it silently either.
+      if (event) await recordAudit(tenantId, event).catch((err: unknown) => opts.onAuditError?.(event, err));
     }
   }
 }

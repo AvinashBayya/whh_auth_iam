@@ -8,13 +8,13 @@ import type { FastifyPluginAsyncZod } from "fastify-type-provider-zod";
 import type { AppConfig } from "../../../../packages/core/src/config.ts";
 import { hashToken } from "../db/auth-context.ts";
 import { consumeUserChallenges, revokeUserSessions, rotateSession } from "../db/sessions.ts";
-import { auditInTx, findTenantBySlug, rateLimitHit, recordAudit, withTenant } from "../db/tenant-db.ts";
+import { auditInTx, findTenantBySlug, rateLimitHit, withTenant } from "../db/tenant-db.ts";
 import { notify, type FullMailer } from "../email/mailer.ts";
 import { sessionCookieHeader } from "../http/cookies.ts";
 import { invalidCredentials, invalidToken, rateLimited, unauthenticated, weakPassword } from "../http/errors.ts";
 import {
-  AuditedFailure, clientIp, clientUserAgent, lockOwnAccount, requireAllowedOrigin, requireFreshStepUp, runWithAuth,
-  settleFailures, sha256Hex,
+  AuditedFailure, auditWriteFailed, clientIp, clientUserAgent, lockOwnAccount, recordFailure, requireAllowedOrigin,
+  requireFreshStepUp, runWithAuth, settleFailures, sha256Hex,
 } from "../http/guards.ts";
 import {
   changePasswordBodySchema, forgotPasswordBodySchema, pathSlugParamsSchema, verifyBodySchema,
@@ -112,11 +112,9 @@ export function passwordRoutes(deps: PasswordDeps): FastifyPluginAsyncZod {
           notify(req.log, "password_reset", () => mailer.sendPasswordReset(outcome.to, tenant.slug, rawToken));
         } else {
           // The refusal is recorded after the transaction has ended. No email address is stored.
-          await recordAudit(tenant.id, {
+          await recordFailure(req, tenant.id, {
             actorUserId: outcome.userId, action: "auth.password.forgot", resourceType: "user", resourceId: outcome.userId,
             outcome: "failure", ip, userAgent: ua, metadata: { reason: outcome.reason },
-          }).catch(() => {
-            req.log.error({ event: "audit.write_failed", action: "auth.password.forgot" }, "audit write failed");
           });
         }
         return accepted();
@@ -216,6 +214,7 @@ export function passwordRoutes(deps: PasswordDeps): FastifyPluginAsyncZod {
                     resourceId: err.tokenId, outcome: "failure", ip, userAgent: ua, metadata: { reason: err.reason },
                   }
                 : null,
+              onAuditError: (event, err) => auditWriteFailed(req.log, event.action, err),
             },
           );
         } catch (err) {
