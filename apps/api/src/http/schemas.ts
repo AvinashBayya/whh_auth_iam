@@ -42,9 +42,13 @@ export const loginBodySchema = z.strictObject({
   password: z.string().min(1, "is required").max(1024),
 });
 
+// The account's password, sent again because the service asked for it (403 password_required).
+const currentPasswordAgain = z.string().min(1, "is required").max(1024).optional();
+
 export const createInvitationBodySchema = z.strictObject({
   email: emailSchema,
   role: z.enum(["admin", "member", "auditor"]),
+  current_password: currentPasswordAgain,
 });
 
 export const usersQuerySchema = z.object({
@@ -69,9 +73,7 @@ export const mfaVerifyBodySchema = z
 // POST /me/mfa/totp/start. No body at all is the usual case. The password is sent only when the
 // service has asked for it (403 password_required).
 // A request with no body reaches the validator as null, so null is accepted as "no body".
-export const startTotpBodySchema = z
-  .strictObject({ current_password: z.string().min(1, "is required").max(1024).optional() })
-  .nullish();
+export const startTotpBodySchema = z.strictObject({ current_password: currentPasswordAgain }).nullish();
 
 export const forgotPasswordBodySchema = z.strictObject({ email: emailSchema });
 

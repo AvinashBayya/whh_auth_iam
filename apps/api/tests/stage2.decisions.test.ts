@@ -5,6 +5,9 @@
 // The report says what each one showed then.
 import { after, before, test } from "node:test";
 import assert from "node:assert/strict";
+import { readdir, readFile } from "node:fs/promises";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
 import { pool } from "../src/db/tenant-db.ts";
 import { createDummyHash, loadBlocklist } from "../src/security/passwords.ts";
 import {
@@ -245,7 +248,7 @@ test("finding 4a: a first enrollment on a session whose password check is more t
   assert.equal("secret" in wrong.json(), false);
   assert.equal(await pendingSecrets(org.tenantId, s.userId), 0);
   assert.equal((await userRow(org.tenantId, s.userId)).failed_login_count, 1);
-  assert.ok(hasAudit(await auditOf(org.tenantId), "mfa.totp.start", "failure", { reason: "bad_password" }));
+  assert.ok(hasAudit(await auditOf(org.tenantId), "auth.password.confirm", "failure", { action: "mfa.totp.start", reason: "bad_password" }));
 
   // The right password: the enrollment starts, and the failure count is cleared as after a login.
   const ok = await startTotp(A, s, org.ownerPassword);
@@ -309,17 +312,125 @@ test("finding 4d: the password asked for at enrollment is a sign-in factor: it l
   advance(601);
   for (let i = 0; i < 3; i++) expectError(await startTotp(L, s, `wrong-password-number-${i}-xyz`), 401, "invalid_credentials");
   const audit = await auditOf(org.tenantId);
-  assert.equal(countAudit(audit, "mfa.totp.start", "failure", "bad_password"), 3);
+  assert.equal(countAudit(audit, "auth.password.confirm", "failure", "bad_password"), 3);
   assert.equal(countAudit(audit, "auth.lockout", "failure"), 1, "the third wrong password locked the account");
 
   // Locked: the right password gets the same answer, and nothing is started.
   const locked = await startTotp(L, s, org.ownerPassword);
   expectError(locked, 401, "invalid_credentials");
-  assert.equal(countAudit(await auditOf(org.tenantId), "mfa.totp.start", "failure", "locked"), 1);
+  assert.equal(countAudit(await auditOf(org.tenantId), "auth.password.confirm", "failure", "locked"), 1);
   assert.equal(await pendingSecrets(org.tenantId, s.userId), 0);
   expectError(await login(L, org.slug, org.ownerEmail, org.ownerPassword), 401, "invalid_credentials");
 
   // When the lock has passed, the right password works.
   advance(901);
   assert.equal((await startTotp(L, s, org.ownerPassword)).statusCode, 200);
+});
+
+// ---------- Finding 3: inviting an administrator is a sensitive action ----------
+
+/** POST /invitations, with the current password when one is given. */
+const invite = (app: App, s: Signed, email: string, role: string, currentPassword?: string) =>
+  app.inject({
+    method: "POST", url: "/invitations", headers: sess(s),
+    payload: { email, role, ...(currentPassword !== undefined ? { current_password: currentPassword } : {}) },
+  });
+
+const invitationsFor = (tenantId: string, email: string) =>
+  rows<{ role: string }>(tenantId, "SELECT role FROM invitations WHERE tenant_id = $1 AND email = $2 AND accepted_at IS NULL", [tenantId, email]);
+
+test("finding 3a: inviting an admin needs a fresh second-factor check; inviting a member or an auditor does not", { timeout: 120_000 }, async () => {
+  const { org, owner } = await orgWithEnrolledOwner(A, sentA, "invite-admin-org");
+  // A second administrator, created while the owner's check is still fresh.
+  const admin = await colleague(A, sentA, owner.session, org, "admin@invite-admin.test", "admin");
+
+  // Five minutes and a second later, the session is in the wrong hands.
+  advance(301);
+  const refused = await invite(A, owner.session, "newadmin@invite-admin.test", "admin");
+  expectError(refused, 403, "step_up_required");
+  assert.deepEqual(await invitationsFor(org.tenantId, "newadmin@invite-admin.test"), [], "no invitation was created");
+  assert.equal(mailsTo(sentA, "invite", "newadmin@invite-admin.test"), 0, "and no email was sent");
+  assert.ok(hasAudit(await auditOf(org.tenantId), "auth.step_up.required", "failure", { action: "user.invited" }));
+
+  // The same holds for an administrator who invites: the rule is about the invited role.
+  expectError(await invite(A, admin.session, "newadmin@invite-admin.test", "admin"), 403, "step_up_required");
+
+  // Roles that cannot reset anyone or invite anyone are not affected.
+  assert.equal((await invite(A, owner.session, "member@invite-admin.test", "member")).statusCode, 201);
+  assert.equal((await invite(A, owner.session, "auditor@invite-admin.test", "auditor")).statusCode, 201);
+
+  // Inviting the same address again as an admin is inviting an admin. The refusal leaves the
+  // member invitation as it was.
+  expectError(await invite(A, owner.session, "member@invite-admin.test", "admin"), 403, "step_up_required");
+  assert.deepEqual(await invitationsFor(org.tenantId, "member@invite-admin.test"), [{ role: "member" }]);
+
+  // After step-up it goes through, for exactly the step-up window.
+  assert.equal((await stepUp(A, owner.session, freshCode(owner.secret))).statusCode, 200);
+  const ok = await invite(A, owner.session, "newadmin@invite-admin.test", "admin");
+  assert.equal(ok.statusCode, 201, ok.body);
+  assert.deepEqual(await invitationsFor(org.tenantId, "newadmin@invite-admin.test"), [{ role: "admin" }]);
+  advance(300);
+  assert.equal((await invite(A, owner.session, "member@invite-admin.test", "admin")).statusCode, 201, "still fresh at exactly five minutes");
+  advance(1);
+  expectError(await invite(A, owner.session, "third@invite-admin.test", "admin"), 403, "step_up_required");
+
+  // An owner cannot be invited at all, fresh check or not.
+  assert.equal((await stepUp(A, owner.session, freshCode(owner.secret))).statusCode, 200);
+  expectError(await invite(A, owner.session, "boss@invite-admin.test", "owner"), 400, "invalid_request");
+  assert.deepEqual(await invitationsFor(org.tenantId, "boss@invite-admin.test"), []);
+});
+
+test("finding 3b: an inviter with no second factor needs a password check on that session within 10 minutes to invite an admin", { timeout: 120_000 }, async () => {
+  // Only possible where the organisation does not require a second factor: anywhere else a
+  // session without one cannot reach this endpoint at all.
+  const org = await createOrg(A, sentA, { slug: "invite-nomfa-org", mfaRequired: false });
+  const s = await loginSession(A, org.slug, org.ownerEmail, org.ownerPassword);
+  assert.equal((await invite(A, s, "early@invite-nomfa.test", "admin")).statusCode, 201, "just logged in: nothing more is asked");
+
+  advance(601);
+  const refused = await invite(A, s, "late@invite-nomfa.test", "admin");
+  expectError(refused, 403, "password_required");
+  assert.deepEqual(await invitationsFor(org.tenantId, "late@invite-nomfa.test"), []);
+  assert.equal(mailsTo(sentA, "invite", "late@invite-nomfa.test"), 0);
+  assert.ok(hasAudit(await auditOf(org.tenantId), "auth.password.required", "failure", { action: "user.invited" }));
+  assert.equal((await invite(A, s, "member@invite-nomfa.test", "member")).statusCode, 201, "a member can still be invited");
+
+  // A wrong password is a wrong password: refused, counted, nothing created.
+  expectError(await invite(A, s, "late@invite-nomfa.test", "admin", "not-the-password-at-all-17"), 401, "invalid_credentials");
+  assert.deepEqual(await invitationsFor(org.tenantId, "late@invite-nomfa.test"), []);
+  assert.equal((await userRow(org.tenantId, s.userId)).failed_login_count, 1);
+  assert.ok(hasAudit(await auditOf(org.tenantId), "auth.password.confirm", "failure", { action: "user.invited", reason: "bad_password" }));
+
+  // The right password: invited, and the session is fresh for ten minutes.
+  const ok = await invite(A, s, "late@invite-nomfa.test", "admin", org.ownerPassword);
+  assert.equal(ok.statusCode, 201, ok.body);
+  assert.equal("current_password" in ok.json().invitation, false);
+  assert.ok(hasAudit(await auditOf(org.tenantId), "auth.password.confirm", "success", { action: "user.invited" }));
+  advance(600);
+  assert.equal((await invite(A, s, "again@invite-nomfa.test", "admin")).statusCode, 201);
+  advance(1);
+  expectError(await invite(A, s, "oncemore@invite-nomfa.test", "admin"), 403, "password_required");
+});
+
+test("finding 3c: nothing changes a user's role after the account is created", async () => {
+  // There is no endpoint that changes a role, so "changing a role to admin or owner needs fresh
+  // step-up" has nothing to guard today. This test is the tripwire: whoever adds a statement that
+  // writes users.role must make that route require fresh step-up (contract 2.6), test it, and
+  // then list the file here.
+  const src = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "src");
+  const files = (await readdir(src, { recursive: true })).filter((f) => f.endsWith(".ts")).map((f) => f.replaceAll("\\", "/")).sort();
+  assert.ok(files.length > 20, "the source tree was read");
+  const setsRole: string[] = [];
+  const createsUsers: string[] = [];
+  for (const f of files) {
+    const text = await readFile(path.join(src, f), "utf8");
+    for (const m of text.matchAll(/UPDATE\s+users\s+SET([\s\S]*?)(?:\bWHERE\b|`|")/gi)) {
+      if (/\brole\b/i.test(m[1])) setsRole.push(f);
+    }
+    if (/INSERT\s+INTO\s+users\b/i.test(text)) createsUsers.push(f);
+  }
+  assert.deepEqual(setsRole, [], "no statement updates users.role");
+  // A role is given once, when the row is created: the first owner (signup, bootstrap) and an
+  // accepted invitation, whose role was fixed by POST /invitations (findings 3a and 3b).
+  assert.deepEqual(createsUsers, ["cli/bootstrap.ts", "routes/invitations.ts", "routes/signup.ts"]);
 });

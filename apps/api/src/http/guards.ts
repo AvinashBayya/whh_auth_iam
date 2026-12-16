@@ -3,14 +3,18 @@ import type { FastifyRequest } from "fastify";
 import type { PoolClient } from "pg";
 import type { AppConfig } from "../../../../packages/core/src/config.ts";
 import { can, UNAUTHENTICATED, withAuth, type AuthContext } from "../db/auth-context.ts";
-import { rateLimitHit, recordAudit, withTenant, type AuditEvent } from "../db/tenant-db.ts";
+import { auditInTx, rateLimitHit, recordAudit, withTenant, type AuditEvent } from "../db/tenant-db.ts";
 import { notify, type SecurityMailer } from "../email/mailer.ts";
 import type { Clock } from "../security/clock.ts";
-import { recordAuthFailure, SECOND_FACTOR_MAX_FAILURES, type Factor, type FailureResult } from "../security/lockout.ts";
+import {
+  clearAuthFailuresInTx, recordAuthFailure, releaseAuthAttemptInTx, reserveAuthAttempt, SECOND_FACTOR_MAX_FAILURES,
+  type Factor, type FailureResult, type RefusalReason,
+} from "../security/lockout.ts";
+import { verifyPassword } from "../security/passwords.ts";
 import { parseCookie, verifyCsrfToken } from "./cookies.ts";
 import {
-  csrfFailed, forbidden, HttpError, mfaEnrollmentRequired, passwordRequired, rateLimited, stepUpRequired,
-  unauthenticated,
+  csrfFailed, forbidden, HttpError, invalidCredentials, mfaEnrollmentRequired, passwordRequired, rateLimited,
+  stepUpRequired, unauthenticated,
 } from "./errors.ts";
 
 export function sha256Hex(value: string): string {
@@ -298,6 +302,95 @@ export async function requireFreshPassword(db: PoolClient, ctx: AuthContext, now
     outcome: "failure", metadata: { action },
   });
 }
+
+export type PasswordCheckDeps = SettleDeps & { dummyHash: string };
+
+/**
+ * The account's password, sent again with a request because the service asked for it
+ * (403 password_required). It is a sign-in factor and is treated like one: the attempt is
+ * reserved before anything is compared, Argon2id runs with no transaction open, and a wrong
+ * password counts toward the account lockout. A right one puts the time on THIS session.
+ *
+ * Three short transactions, one after the other. None is open while another runs, and all are
+ * over before the route's own transaction begins. Call it inside settleFailures(), before the
+ * route's runWithAuth().
+ *
+ * `guard` is who may call the route at all (the route's own guard options). `action` is the
+ * audit action the password is being given for.
+ */
+export async function confirmCurrentPassword(
+  req: FastifyRequest, deps: PasswordCheckDeps,
+  guard: Pick<AuthGuardOptions, "allowEnrollOnly" | "permission">, password: string, action: string,
+): Promise<void> {
+  const { config: cfg, clock, dummyHash } = deps;
+  const opts: AuthGuardOptions = { csrf: true, ...guard };
+
+  // 1. Who is asking, and which hash is the account's.
+  const pre = await runWithAuth(req, cfg, opts, async (ctx, db) => {
+    const u = (await db.query<{ password_hash: string | null }>(
+      "SELECT password_hash FROM users WHERE id = $1 AND tenant_id = $2",
+      [ctx.userId, ctx.tenantId],
+    )).rows[0];
+    return { tenantId: ctx.tenantId, userId: ctx.userId, sessionId: ctx.sessionId, hash: u?.password_hash ?? null };
+  });
+  const refused = (reason: "bad_password" | RefusalReason, count: boolean) =>
+    new AuditedFailure(invalidCredentials(), pre.tenantId, {
+      actorUserId: pre.userId, action: "auth.password.confirm", resourceType: "session", resourceId: pre.sessionId,
+      outcome: "failure", metadata: { action, reason },
+    }, count ? { userId: pre.userId, factor: "password" } : null);
+
+  // 2. Reserve, then compare. No transaction is open.
+  const reservation = pre.hash ? await reserveAuthAttempt(pre.tenantId, pre.userId, cfg.rateLimits, clock()) : null;
+  if (!pre.hash || !reservation?.reserved) {
+    await verifyPassword(dummyHash, password); // the same work whatever the reason
+    throw refused(reservation && !reservation.reserved ? reservation.reason : "locked", false);
+  }
+  if (!(await verifyPassword(pre.hash, password))) throw refused("bad_password", true);
+
+  // 3. Record it, under the account's row lock (tenant-db.ts rule 6).
+  await runWithAuth(req, cfg, opts, async (ctx, db) => {
+    await lockOwnAccount(db, ctx);
+    // The password was compared with a hash read a moment ago, with no lock held. Is that
+    // still the account's password?
+    const cur = (await db.query<{ password_hash: string | null; has_factor: boolean }>(
+      `SELECT u.password_hash,
+              EXISTS (SELECT 1 FROM mfa_enrollments e
+                       WHERE e.tenant_id = u.tenant_id AND e.user_id = u.id AND e.confirmed_at IS NOT NULL) AS has_factor
+         FROM users u WHERE u.id = $1 AND u.tenant_id = $2`,
+      [ctx.userId, ctx.tenantId],
+    )).rows[0];
+    if (ctx.userId !== pre.userId || ctx.sessionId !== pre.sessionId || cur?.password_hash !== pre.hash) {
+      throw refused("bad_password", true);
+    }
+    await db.query(
+      "UPDATE sessions SET password_verified_at = $3 WHERE id = $1 AND tenant_id = $2",
+      [ctx.sessionId, ctx.tenantId, clock()],
+    );
+    // For an account with no second factor, a correct password on a live session is as much as
+    // a completed login: the failure counts are cleared, as login does. An account that has a
+    // second factor only gets its own reservation back; a correct password never clears its
+    // counts (security/lockout.ts).
+    if (cur.has_factor) await releaseAuthAttemptInTx(db, ctx.tenantId, ctx.userId);
+    else await clearAuthFailuresInTx(db, ctx.tenantId, ctx.userId);
+    await auditInTx(db, ctx.tenantId, {
+      actorUserId: ctx.userId, action: "auth.password.confirm", resourceType: "session", resourceId: ctx.sessionId,
+      outcome: "success", ip: clientIp(req), userAgent: clientUserAgent(req), metadata: { action },
+    });
+  });
+}
+
+/**
+ * The check before a sensitive action that an account WITHOUT a second factor may also perform
+ * (contract 2.6): fresh step-up if the account has a second factor, otherwise a fresh password
+ * check on this session. An account with a second factor can never choose the password instead.
+ */
+export async function requireFreshCheck(db: PoolClient, ctx: AuthContext, cfg: AppConfig, now: Date, action: string): Promise<void> {
+  if (ctx.hasConfirmedMfa) requireFreshStepUp(ctx, cfg, now, action);
+  else await requireFreshPassword(db, ctx, now, action);
+}
+
+/** The roles whose holders can invite people and reset other people's second factors. */
+export const PRIVILEGED_ROLES: ReadonlySet<string> = new Set(["owner", "admin"]);
 
 /** The per-account bucket shared by every second-factor attempt (verify, step-up, confirm). */
 export const mfaAccountRateLimit = (cfg: AppConfig, tenantId: string, userId: string): RateLimitSpec => ({

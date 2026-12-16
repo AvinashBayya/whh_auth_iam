@@ -7,16 +7,14 @@ import { auditInTx } from "../db/tenant-db.ts";
 import { notify, type FullMailer } from "../email/mailer.ts";
 import { sessionCookieHeader } from "../http/cookies.ts";
 import {
-  enrollmentNotPending, invalidCredentials, mfaNotEnrolled, mfaRequiredByPolicy, mfaVerificationFailed, unauthenticated,
+  enrollmentNotPending, mfaNotEnrolled, mfaRequiredByPolicy, mfaVerificationFailed, unauthenticated,
 } from "../http/errors.ts";
 import {
-  AuditedFailure, clientIp, clientUserAgent, lockOwnAccount, mfaAccountRateLimit, requireFreshPassword,
-  requireFreshStepUp, runWithAuth, settleFailures,
+  AuditedFailure, clientIp, clientUserAgent, confirmCurrentPassword, lockOwnAccount, mfaAccountRateLimit,
+  requireFreshPassword, requireFreshStepUp, runWithAuth, settleFailures,
 } from "../http/guards.ts";
 import { codeBodySchema, startTotpBodySchema } from "../http/schemas.ts";
 import type { Clock } from "../security/clock.ts";
-import { clearAuthFailuresInTx, releaseAuthAttemptInTx, reserveAuthAttempt } from "../security/lockout.ts";
-import { verifyPassword } from "../security/passwords.ts";
 import {
   deleteSecondFactor, generateTotpSecret, loadConfirmedEnrollment, matchTotpStep, openTotpSecret, otpauthUri,
   PENDING_ENROLLMENT_TTL_SECONDS, PURPOSE_CONFIRMED, PURPOSE_PENDING, replaceRecoveryCodes, sealTotpSecret,
@@ -26,7 +24,7 @@ import {
 export type MfaDeps = { config: AppConfig; mailer: FullMailer; dummyHash: string; clock: Clock };
 
 export function mfaRoutes(deps: MfaDeps): FastifyPluginAsyncZod {
-  const { config: cfg, mailer, dummyHash, clock } = deps;
+  const { config: cfg, mailer, clock } = deps;
 
   return async (app) => {
     // Status only. The secret is never returned by any GET.
@@ -69,34 +67,12 @@ export function mfaRoutes(deps: MfaDeps): FastifyPluginAsyncZod {
       const currentPassword = req.body?.current_password;
 
       const payload = await settleFailures(req, deps, async () => {
-        // 1. A password sent with the request is a sign-in factor: reserve, then verify with no
-        //    transaction open, like a login. This comes before anything else is decided.
-        let verified: { hash: string } | null = null;
+        // A password sent with the request is verified first, like a login password, in its own
+        // transactions. When it is right, this session's password check is fresh.
         if (currentPassword !== undefined) {
-          const pre = await runWithAuth(req, cfg, { csrf: true, allowEnrollOnly: true }, async (ctx, db) => {
-            const u = (await db.query<{ password_hash: string | null }>(
-              "SELECT password_hash FROM users WHERE id = $1 AND tenant_id = $2",
-              [ctx.userId, ctx.tenantId],
-            )).rows[0];
-            return { ctx, hash: u?.password_hash ?? null };
-          });
-          const refused = (reason: "bad_password" | "locked" | "password_reset_required", count: boolean) =>
-            new AuditedFailure(invalidCredentials(), pre.ctx.tenantId, {
-              actorUserId: pre.ctx.userId, action: "mfa.totp.start", resourceType: "user", resourceId: pre.ctx.userId,
-              outcome: "failure", metadata: { reason },
-            }, count ? { userId: pre.ctx.userId, factor: "password" } : null);
-          const reservation = pre.hash
-            ? await reserveAuthAttempt(pre.ctx.tenantId, pre.ctx.userId, cfg.rateLimits, clock())
-            : null;
-          if (!pre.hash || !reservation?.reserved) {
-            await verifyPassword(dummyHash, currentPassword);
-            throw refused(reservation && !reservation.reserved ? reservation.reason : "locked", false);
-          }
-          if (!(await verifyPassword(pre.hash, currentPassword))) throw refused("bad_password", true);
-          verified = { hash: pre.hash };
+          await confirmCurrentPassword(req, deps, { allowEnrollOnly: true }, currentPassword, "mfa.totp.start");
         }
 
-        // 2. The enrollment itself.
         return runWithAuth(req, cfg, { csrf: true, allowEnrollOnly: true }, async (ctx, db) => {
           const now = clock();
           // The account's row lock first. A start and a confirmation for the same account now
@@ -104,31 +80,6 @@ export function mfaRoutes(deps: MfaDeps): FastifyPluginAsyncZod {
           // and stays true until this transaction ends.
           await lockOwnAccount(db, ctx);
           const replacement = (await loadConfirmedEnrollment(db, ctx)) !== null;
-
-          if (verified) {
-            // The password was checked against a hash read a moment ago, with no lock held.
-            // Under the lock: is that still the account's password?
-            const cur = (await db.query<{ password_hash: string | null }>(
-              "SELECT password_hash FROM users WHERE id = $1 AND tenant_id = $2",
-              [ctx.userId, ctx.tenantId],
-            )).rows[0];
-            if (cur?.password_hash !== verified.hash) {
-              throw new AuditedFailure(invalidCredentials(), ctx.tenantId, {
-                actorUserId: ctx.userId, action: "mfa.totp.start", resourceType: "user", resourceId: ctx.userId,
-                outcome: "failure", metadata: { reason: "bad_password" },
-              }, { userId: ctx.userId, factor: "password" });
-            }
-            await db.query(
-              "UPDATE sessions SET password_verified_at = $3 WHERE id = $1 AND tenant_id = $2",
-              [ctx.sessionId, ctx.tenantId, now],
-            );
-            // For an account with no second factor a correct password on a live session is as
-            // much as a completed login: the failure counts are cleared, as login does. An
-            // account that has a second factor only gets its own reservation back; a correct
-            // password never clears its counts.
-            if (replacement) await releaseAuthAttemptInTx(db, ctx.tenantId, ctx.userId);
-            else await clearAuthFailuresInTx(db, ctx.tenantId, ctx.userId);
-          }
 
           // Replacing an existing second factor is a sensitive action: fresh step-up. A first
           // enrollment has no second factor to check: a fresh password check on this session.
