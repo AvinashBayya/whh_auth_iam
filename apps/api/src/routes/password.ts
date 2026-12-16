@@ -80,8 +80,11 @@ export function passwordRoutes(deps: PasswordDeps): FastifyPluginAsyncZod {
         const rawToken = randomBytes(32).toString("base64url");
         const now = clock();
         const outcome = await withTenant(tenant.id, async (db) => {
+          // The row lock makes requests for the same account take turns. Without it, requests
+          // at the same moment each delete "the previous link" before any of them has stored
+          // its own, and several links stay valid.
           const user = (await db.query<{ id: string; email: string; status: string }>(
-            "SELECT id, email, status FROM users WHERE tenant_id = $1 AND email = $2",
+            "SELECT id, email, status FROM users WHERE tenant_id = $1 AND email = $2 FOR NO KEY UPDATE",
             [tenant.id, email],
           )).rows[0];
           if (!user) return { sent: false as const, reason: "unknown_user", userId: null };
@@ -143,17 +146,29 @@ export function passwordRoutes(deps: PasswordDeps): FastifyPluginAsyncZod {
           notifyTo = await withTenant(
             tenant.id,
             async (db) => {
-              const row = (await db.query<{
-                id: string; user_id: string; expires_at: Date; used_at: Date | null; email: string; status: string;
-              }>(
-                `SELECT prt.id, prt.user_id, prt.expires_at, prt.used_at, u.email, u.status
-                   FROM password_reset_tokens prt
-                   JOIN users u ON u.tenant_id = prt.tenant_id AND u.id = prt.user_id
-                  WHERE prt.tenant_id = $1 AND prt.token_hash = $2
-                  FOR UPDATE OF prt`,
-                [tenant.id, hashToken(token)],
+              // Whose token is it? Then the user's row lock BEFORE the token's, the same order as
+              // every other change to a user's sign-in state, so that two redemptions, or a
+              // redemption and a new request for a link, take turns instead of blocking each other.
+              const tokenHash = hashToken(token);
+              const found = (await db.query<{ user_id: string }>(
+                "SELECT user_id FROM password_reset_tokens WHERE tenant_id = $1 AND token_hash = $2",
+                [tenant.id, tokenHash],
               )).rows[0];
-              if (!row) throw invalidToken();
+              if (!found) throw invalidToken();
+              const user = (await db.query<{ email: string; status: string }>(
+                "SELECT email, status FROM users WHERE id = $1 AND tenant_id = $2 FOR NO KEY UPDATE",
+                [found.user_id, tenant.id],
+              )).rows[0];
+              // Read again under the lock: the token may have been used or deleted while this
+              // request waited its turn.
+              const tok = (await db.query<{ id: string; expires_at: Date; used_at: Date | null }>(
+                `SELECT id, expires_at, used_at FROM password_reset_tokens
+                  WHERE tenant_id = $1 AND token_hash = $2 AND user_id = $3
+                  FOR UPDATE`,
+                [tenant.id, tokenHash, found.user_id],
+              )).rows[0];
+              if (!user || !tok) throw invalidToken();
+              const row = { ...tok, user_id: found.user_id, email: user.email, status: user.status };
               if (row.used_at !== null) throw new ResetTokenFailure(row.user_id, row.id, "used");
               if (row.expires_at.getTime() <= now.getTime()) throw new ResetTokenFailure(row.user_id, row.id, "expired");
               if (row.status !== "active") throw new ResetTokenFailure(row.user_id, row.id, "not_active");
@@ -170,6 +185,11 @@ export function passwordRoutes(deps: PasswordDeps): FastifyPluginAsyncZod {
                 [row.id, tenant.id, now],
               );
               if (used.rowCount !== 1) throw new ResetTokenFailure(row.user_id, row.id, "used");
+              // Using one link ends every other link of this user.
+              await db.query(
+                "DELETE FROM password_reset_tokens WHERE tenant_id = $1 AND user_id = $2 AND used_at IS NULL",
+                [tenant.id, row.user_id],
+              );
 
               await db.query(
                 "UPDATE users SET password_hash = $1, updated_at = now() WHERE id = $2 AND tenant_id = $3",

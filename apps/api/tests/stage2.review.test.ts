@@ -321,3 +321,35 @@ test("review 6: a start that overlaps the first confirmation leaves no pending s
   expectError(await startTotp(A, now), 403, "step_up_required");
   expectError(await confirmTotp(A, now, codeFor(secret)), 409, "enrollment_not_pending");
 });
+
+// Finding 7. Concurrent forgot-password requests each deleted "the previous link" before any of
+// them had stored its own, so several links stayed valid, and using one left the others usable.
+test("review 7: one reset link per user, and using a link ends every other link of that user", { timeout: 60_000 }, async () => {
+  const org = await createOrg(A, sentA, { slug: "links-org", mfaRequired: false });
+  const userId = await userIdByEmail(org.tenantId, org.ownerEmail);
+
+  // Requests at the same moment still leave exactly one live link.
+  const answers = await Promise.all(Array.from({ length: 6 }, () => forgot(A, org.slug, org.ownerEmail)));
+  assert.deepEqual([...new Set(answers.map((r) => r.statusCode))], [202]);
+  assert.equal(await liveResetTokens(org.tenantId, userId), 1);
+
+  // Even if a second link exists, redeeming one ends the other. (It is put there directly: the
+  // API can no longer create one.)
+  const sibling = randomBytes(32).toString("base64url");
+  await rows(org.tenantId,
+    "INSERT INTO password_reset_tokens (tenant_id, user_id, token_hash, expires_at) VALUES ($1, $2, $3, $4)",
+    [org.tenantId, userId, createHash("sha256").update(sibling).digest(), new Date(clock().getTime() + 1_800_000)]);
+  assert.equal(await liveResetTokens(org.tenantId, userId), 2);
+
+  const live = await rows<{ token_hash: Buffer }>(org.tenantId,
+    "SELECT token_hash FROM password_reset_tokens WHERE tenant_id = $1 AND user_id = $2 AND used_at IS NULL", [org.tenantId, userId]);
+  const emailed = sentA.filter((m) => m.kind === "password_reset" && m.to === org.ownerEmail).map((m) => m.token as string)
+    .find((t) => live.some((r) => r.token_hash.equals(createHash("sha256").update(t).digest())));
+  assert.ok(emailed, "the surviving link is one that was emailed");
+
+  assert.equal((await resetPassword(A, org.slug, emailed, NEW_PW)).statusCode, 200);
+  assert.equal(await liveResetTokens(org.tenantId, userId), 0);
+  expectError(await resetPassword(A, org.slug, sibling, NEW_PW_2), 400, "invalid_token");
+  expectError(await login(A, org.slug, org.ownerEmail, NEW_PW_2), 401, "invalid_credentials");
+  assert.equal((await login(A, org.slug, org.ownerEmail, NEW_PW)).statusCode, 200);
+});
