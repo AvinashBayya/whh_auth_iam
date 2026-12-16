@@ -12,8 +12,8 @@ import { runRecoverOwner } from "../src/cli/recover-owner.ts";
 import { pool } from "../src/db/tenant-db.ts";
 import { createDummyHash, loadBlocklist } from "../src/security/passwords.ts";
 import {
-  addUser, ALT_PW, cookieFrom, createOrg, json, login, loginSession, testConfig, whoAmI, type App, type SentMail,
-  type Signed,
+  addUser, ALT_PW, cookieFrom, createOrg, json, login, loginSession, setMfaRequired, testConfig, whoAmI, type App,
+  type SentMail, type Signed,
 } from "./helpers.ts";
 import {
   advance, auditOf, clock, closeApps, colleague, countAudit, enroll, expectError, factorSnapshot, freshCode, hasAudit,
@@ -501,4 +501,123 @@ test("finding 8b: the link forces enrollment even where the organisation does no
     await rows(org.tenantId, "SELECT mfa_enrollment_required_at FROM users WHERE tenant_id = $1 AND id = $2", [org.tenantId, owner.userId]),
     [{ mfa_enrollment_required_at: null }],
   );
+});
+
+// ---------- DELETE /me/mfa: kept only while all five of these hold ----------
+//
+// The endpoint is an addition to the brief (decision 24). The owner's condition for keeping it:
+// it needs fresh step-up, is refused while the organisation requires MFA, ends the user's other
+// sessions, emails the user, and is audited. One test per condition. All five already held, so
+// none of these failed first; each was checked instead by taking its one line out of the handler
+// and seeing the test fail (docs/STAGE-2-REPORT.md).
+
+const liveSessions = async (tenantId: string, userId: string): Promise<number> =>
+  (await factorSnapshot(tenantId, userId)).sessions.filter((x) => x.revoked_at === null).length;
+const hasFactor = async (tenantId: string, userId: string): Promise<boolean> => {
+  const f = await factorSnapshot(tenantId, userId);
+  return f.enr.length === 1 && f.codes.length === 10;
+};
+
+test("remove mfa 1: removing your own second factor needs a fresh second-factor check", { timeout: 120_000 }, async () => {
+  const { org, owner } = await orgWithEnrolledOwner(A, sentA, "remove-stepup-org", { mfaRequired: false });
+  advance(300);
+  // A request from another site (no CSRF token) is refused before anything else.
+  const forged = await A.inject({ method: "DELETE", url: "/me/mfa", headers: { cookie: `sid=${owner.session.cookie}` } });
+  assert.equal(forged.statusCode, 403, forged.body);
+  advance(1);
+
+  // Five minutes and one second after the last check: refused, and nothing is removed.
+  expectError(await removeMfa(A, owner.session), 403, "step_up_required");
+  assert.equal(await hasFactor(org.tenantId, owner.userId), true, "the second factor is untouched");
+  assert.ok(hasAudit(await auditOf(org.tenantId), "auth.step_up.required", "failure", { action: "mfa.totp.remove" }));
+  // The factor still guards the account.
+  await mfaLogin(A, org.slug, owner.email, owner.password, owner.secret);
+
+  // With a fresh check it goes through.
+  assert.equal((await stepUp(A, owner.session, freshCode(owner.secret))).statusCode, 200);
+  assert.equal((await removeMfa(A, owner.session)).statusCode, 204);
+  const gone = await factorSnapshot(org.tenantId, owner.userId);
+  assert.deepEqual([gone.enr.length, gone.pend.length, gone.codes.length], [0, 0, 0]);
+});
+
+test("remove mfa 2: it is refused while the organisation requires a second factor", { timeout: 120_000 }, async () => {
+  const { org, owner } = await orgWithEnrolledOwner(A, sentA, "remove-policy-org"); // the default: required
+  // The second-factor check is fresh (the owner has just enrolled), so only the policy decides.
+  expectError(await removeMfa(A, owner.session), 403, "mfa_required_by_policy");
+  assert.equal(await hasFactor(org.tenantId, owner.userId), true);
+  assert.ok(hasAudit(await auditOf(org.tenantId), "mfa.totp.remove", "failure", { reason: "policy" }));
+  assert.equal(mailsTo(sentA, "mfa_removed", owner.email), 0);
+
+  // The same request once the organisation no longer requires one, and refused again when it does.
+  await setMfaRequired(org.tenantId, false);
+  await setMfaRequired(org.tenantId, true);
+  expectError(await removeMfa(A, owner.session), 403, "mfa_required_by_policy");
+  await setMfaRequired(org.tenantId, false);
+  assert.equal((await removeMfa(A, owner.session)).statusCode, 204);
+  assert.equal((await factorSnapshot(org.tenantId, owner.userId)).enr.length, 0);
+});
+
+test("remove mfa 3: it ends the user's other sessions", { timeout: 120_000 }, async () => {
+  const { org, owner } = await orgWithEnrolledOwner(A, sentA, "remove-sessions-org", { mfaRequired: false });
+  const mate = await colleague(A, sentA, owner.session, org, "mate@remove-sessions.test", "member");
+  const second = await mfaLogin(A, org.slug, owner.email, owner.password, owner.secret);
+  const third = await mfaLogin(A, org.slug, owner.email, owner.password, owner.secret);
+  const halfway = await passwordStep(A, org.slug, owner.email, owner.password); // password given, code not yet
+  assert.equal(await liveSessions(org.tenantId, owner.userId), 3);
+
+  assert.equal((await stepUp(A, second, freshCode(owner.secret))).statusCode, 200);
+  assert.equal((await removeMfa(A, second)).statusCode, 204);
+
+  // The session that asked stays. Every other session of this user is over.
+  assert.equal(await isAlive(A, second.cookie), true);
+  assert.equal(await isAlive(A, owner.session.cookie), false);
+  assert.equal(await isAlive(A, third.cookie), false);
+  const after = await factorSnapshot(org.tenantId, owner.userId);
+  // (The owner's very first session is also in this list: it was replaced when they enrolled.)
+  assert.equal(after.sessions.filter((x) => x.revoked_reason === "mfa_removed").length, 2, "the two other sessions were ended by the removal");
+  assert.equal(await liveSessions(org.tenantId, owner.userId), 1);
+  // The one that stays no longer counts as checked by a second factor.
+  assert.deepEqual(
+    await rows(org.tenantId, "SELECT mfa_verified_at, auth_methods FROM sessions WHERE id = $1 AND tenant_id = $2", [second.sessionId, org.tenantId]),
+    [{ mfa_verified_at: null, auth_methods: ["pwd"] }],
+  );
+  // A login that was waiting for its code cannot be finished with the removed secret.
+  expectError(await verify(A, org.slug, halfway, { code: freshCode(owner.secret) }), 401, "mfa_verification_failed");
+  // Nobody else is signed out.
+  assert.equal(await isAlive(A, mate.session.cookie), true);
+});
+
+test("remove mfa 4: it emails the user", { timeout: 120_000 }, async () => {
+  const { org, owner } = await orgWithEnrolledOwner(A, sentA, "remove-mail-org", { mfaRequired: false });
+  assert.equal(mailsTo(sentA, "mfa_removed", owner.email), 0);
+  // A refused attempt sends nothing.
+  advance(301);
+  expectError(await removeMfa(A, owner.session), 403, "step_up_required");
+  assert.equal(mailsTo(sentA, "mfa_removed", owner.email), 0);
+
+  assert.equal((await stepUp(A, owner.session, freshCode(owner.secret))).statusCode, 200);
+  assert.equal((await removeMfa(A, owner.session)).statusCode, 204);
+  const mails = sentA.filter((m) => m.kind === "mfa_removed" && m.to === owner.email);
+  assert.equal(mails.length, 1, "one email, to the account's own address");
+  assert.equal(mails[0].slug, org.slug);
+  assert.equal(JSON.stringify(mails[0]).includes(owner.secret), false);
+  // Nothing more is sent when there is nothing left to remove.
+  expectError(await removeMfa(A, owner.session), 409, "mfa_not_enrolled");
+  assert.equal(mailsTo(sentA, "mfa_removed", owner.email), 1);
+});
+
+test("remove mfa 5: it is audited", { timeout: 120_000 }, async () => {
+  const { org, owner } = await orgWithEnrolledOwner(A, sentA, "remove-audit-org", { mfaRequired: false });
+  assert.equal(countAudit(await auditOf(org.tenantId), "mfa.totp.remove", "success"), 0);
+  assert.equal((await removeMfa(A, owner.session)).statusCode, 204);
+
+  const events = (await auditOf(org.tenantId)).filter((r) => r.action === "mfa.totp.remove");
+  assert.equal(events.length, 1);
+  assert.deepEqual(
+    [events[0].outcome, events[0].actor_user_id, events[0].resource_type, events[0].resource_id],
+    ["success", owner.userId, "user", owner.userId],
+  );
+  const written = JSON.stringify(events[0]);
+  for (const secret of [owner.secret, ...owner.recoveryCodes]) assert.equal(written.includes(secret), false);
+  assert.deepEqual(await rows(org.tenantId, "SELECT audit_verify_chain() AS broken"), [{ broken: null }]);
 });
