@@ -11,6 +11,7 @@ import pg from "pg";
 import { base32Decode, base32Encode } from "../../../packages/core/src/base32.ts";
 import type { AppConfig } from "../../../packages/core/src/config.ts";
 import { buildApp } from "../src/app.ts";
+import { runRecoverOwner } from "../src/cli/recover-owner.ts";
 import { pool } from "../src/db/tenant-db.ts";
 import { openTotpSecret, PURPOSE_CONFIRMED, PURPOSE_PENDING } from "../src/security/mfa.ts";
 import { createDummyHash, loadBlocklist } from "../src/security/passwords.ts";
@@ -1115,4 +1116,138 @@ test("23. after a reset the target's sessions are dead and their next login is e
   const again = await enroll(A, limited);
   assert.equal(again.session.scope, "full");
   assert.notEqual(again.secret, target.secret);
+});
+
+test("24. iam recover-owner works in local mode and refuses to run in hosted mode", async () => {
+  const hosted = cfgA;
+  const local = testConfig({ DEPLOYMENT_MODE: "local" });
+  assert.deepEqual([hosted.deploymentMode, local.deploymentMode], ["hosted", "local"]);
+
+  const { org, owner } = await orgWithEnrolledOwner(A, sentA, "lost-org");
+  const before = await factorSnapshot(org.tenantId, owner.userId);
+
+  // Hosted: refuses, and touches nothing.
+  await assert.rejects(runRecoverOwner({ slug: org.slug }, hosted, clock), /DEPLOYMENT_MODE is local/);
+  assert.deepEqual(await factorSnapshot(org.tenantId, owner.userId), before);
+  assert.equal(await isAlive(A, owner.session.cookie), true);
+  assert.equal(countAudit(await auditOf(org.tenantId), "owner.recover", "success"), 0);
+
+  // Local: one transaction, one link.
+  await assert.rejects(runRecoverOwner({ slug: "no-such-org" }, local, clock), /No organisation/);
+  const openChallenge = await passwordStep(A, org.slug, owner.email, owner.password);
+  const out = await runRecoverOwner({ slug: org.slug }, local, clock);
+  assert.equal(out.ownerEmail, owner.email);
+  assert.equal(out.expiresAt.getTime(), nowMillis() + 1_800_000);
+  const [linkBase, token] = out.resetLink.split("#token=");
+  assert.equal(linkBase, `${local.origins.web}/t/${org.slug}/reset`);
+  assert.match(token, /^[A-Za-z0-9_-]{43}$/);
+  seen.tokens.add(token);
+
+  const after = await factorSnapshot(org.tenantId, owner.userId);
+  assert.deepEqual([after.enr.length, after.pend.length, after.codes.length], [0, 0, 0]);
+  assert.equal(after.sessions.filter((s) => s.revoked_at === null).length, 0);
+  assert.equal(await isAlive(A, owner.session.cookie), false);
+  assert.deepEqual(after.user, before.user, "the password itself is not changed by the command");
+  expectError(await verify(A, org.slug, openChallenge, { code: freshCode(owner.secret) }), 401, "mfa_verification_failed");
+  const event = (await auditOf(org.tenantId)).find((r) => r.action === "owner.recover")!;
+  assert.deepEqual([event.outcome, event.actor_user_id, event.resource_id, event.metadata.via], ["success", null, owner.userId, "cli"]);
+  assert.equal(JSON.stringify(event).includes(token), false);
+
+  // The owner uses the link, logs in, and is made to set up a second factor again.
+  assert.equal((await resetPassword(A, org.slug, token, NEW_PW)).statusCode, 200);
+  expectError(await resetPassword(A, org.slug, token, NEW_PW_2), 400, "invalid_token");
+  const back = await loginSession(A, org.slug, owner.email, NEW_PW);
+  assert.equal(back.scope, "enroll_only");
+  assert.equal((await enroll(A, back)).session.scope, "full");
+
+  // The link expires like any reset link.
+  const again = await runRecoverOwner({ slug: org.slug }, local, clock);
+  seen.tokens.add(again.resetLink.split("#token=")[1]);
+  advance(1800);
+  expectError(await resetPassword(A, org.slug, again.resetLink.split("#token=")[1], NEW_PW_2), 400, "invalid_token");
+
+  // Two owners: the command will not guess.
+  const { org: duo, owner: first } = await orgWithEnrolledOwner(A, sentA, "duo-org");
+  const secondOwner = await colleague(A, sentA, first.session, duo, "second@duo.test", "admin");
+  await rows(duo.tenantId, "UPDATE users SET role = 'owner' WHERE id = $1", [secondOwner.userId]);
+  await assert.rejects(runRecoverOwner({ slug: duo.slug }, local, clock), /2 active owners.*--email/);
+  await assert.rejects(runRecoverOwner({ slug: duo.slug, email: "nobody@duo.test" }, local, clock), /No active owner/);
+  const picked = await runRecoverOwner({ slug: duo.slug, email: secondOwner.email }, local, clock);
+  seen.tokens.add(picked.resetLink.split("#token=")[1]);
+  assert.equal(picked.ownerEmail, secondOwner.email);
+  assert.equal((await factorSnapshot(duo.tenantId, secondOwner.userId)).enr.length, 0);
+  assert.equal((await factorSnapshot(duo.tenantId, first.userId)).enr.length, 1, "the other owner is not touched");
+  assert.equal(await isAlive(A, first.session.cookie), true);
+
+  // The real command, as an operator would run it.
+  const { org: cli, owner: cliOwner } = await orgWithEnrolledOwner(A, sentA, "cli-org");
+  const run = (mode: string) => {
+    const env: Record<string, string> = {};
+    for (const [k, v] of Object.entries({ ...process.env, ...makeTestEnv({ DEPLOYMENT_MODE: mode }) })) if (v !== undefined) env[k] = v;
+    return spawnSync(process.execPath, [path.join(ROOT, "apps", "api", "src", "cli", "iam.ts"), "recover-owner", "--slug", cli.slug], { cwd: ROOT, env, encoding: "utf8", timeout: 60_000 });
+  };
+  const refused = run("hosted");
+  assert.equal(refused.status, 1, refused.stderr);
+  assert.match(refused.stderr, /Refusing to run/);
+  assert.equal(refused.stdout.includes("#token="), false);
+  assert.equal((await factorSnapshot(cli.tenantId, cliOwner.userId)).enr.length, 1);
+
+  const worked = run("local");
+  assert.equal(worked.status, 0, worked.stderr);
+  const cliToken = /\/t\/cli-org\/reset#token=([A-Za-z0-9_-]{43})/.exec(worked.stdout)?.[1];
+  assert.ok(cliToken, "the command prints the one-time link");
+  seen.tokens.add(cliToken);
+  assert.equal(worked.stderr, "");
+  assert.equal((await factorSnapshot(cli.tenantId, cliOwner.userId)).enr.length, 0);
+  assert.equal(await isAlive(A, cliOwner.session.cookie), false);
+  assert.ok(hasAudit(await auditOf(cli.tenantId), "owner.recover", "success", { via: "cli" }));
+  // That process ran on the system clock, so its link is redeemed on an app that does too.
+  const real = await buildApp({ config: cfgA, blocklist: shared.blocklist, dummyHash: shared.dummyHash });
+  try {
+    const redeemed = await real.inject({ method: "POST", url: `/t/${cli.slug}/auth/password/reset`, headers: json, payload: { token: cliToken, password: NEW_PW } });
+    assert.equal(redeemed.statusCode, 200, redeemed.body);
+  } finally {
+    await real.close();
+  }
+  assert.equal((await loginSession(A, cli.slug, cliOwner.email, NEW_PW)).scope, "enroll_only");
+
+  // Hosted mode has no command, only a written procedure. Its SQL is run here exactly as the
+  // runbook prints it, as the runtime role, so the document cannot drift from the schema.
+  const runbook = (await readFile(path.join(ROOT, "docs", "runbooks", "owner-recovery.md"), "utf8")).replaceAll("\r\n", "\n");
+  const block = /```sql\n(BEGIN;[\s\S]*?COMMIT;)\n```/.exec(runbook)?.[1];
+  assert.ok(block, "the runbook must contain its SQL block");
+  const { org: manual, owner: manualOwner } = await orgWithEnrolledOwner(A, sentA, "runbook-org");
+  const bystander = await colleague(A, sentA, manualOwner.session, manual, "bystander@runbook.test", "admin");
+  const pending = await passwordStep(A, manual.slug, manualOwner.email, manualOwner.password);
+  const runBlock = async (vars: Record<string, string>) => {
+    const sql = block.replace(/:'(\w+)'/g, (_m, name: string) => `'${vars[name].replaceAll("'", "''")}'`);
+    const db = await pool.connect();
+    try {
+      await db.query(sql);
+    } catch (err) {
+      await db.query("ROLLBACK").catch(() => {});
+      throw err;
+    } finally {
+      db.release();
+    }
+  };
+  // Wrong values stop the block and change nothing.
+  const untouched = await factorSnapshot(manual.tenantId, manualOwner.userId);
+  await assert.rejects(runBlock({ slug: manual.slug, email: "nobody@runbook.test", ticket: "TEST-1" }), /invalid input syntax for type uuid/);
+  await assert.rejects(runBlock({ slug: "no-such-org", email: manualOwner.email, ticket: "TEST-1" }));
+  await assert.rejects(runBlock({ slug: manual.slug, email: bystander.email, ticket: "TEST-1" }), /invalid input syntax for type uuid/, "an admin is not an owner");
+  assert.deepEqual(await factorSnapshot(manual.tenantId, manualOwner.userId), untouched);
+
+  await runBlock({ slug: manual.slug, email: manualOwner.email, ticket: "TEST-1" });
+  const cleared = await factorSnapshot(manual.tenantId, manualOwner.userId);
+  assert.deepEqual([cleared.enr.length, cleared.pend.length, cleared.codes.length], [0, 0, 0]);
+  assert.equal(cleared.sessions.filter((x) => x.revoked_at === null).length, 0);
+  assert.deepEqual(cleared.user, untouched.user, "the password is not touched");
+  assert.equal(await isAlive(A, manualOwner.session.cookie), false);
+  expectError(await verify(A, manual.slug, pending, { code: freshCode(manualOwner.secret) }), 401, "mfa_verification_failed");
+  assert.equal((await factorSnapshot(manual.tenantId, bystander.userId)).enr.length, 1, "nobody else is touched");
+  assert.equal(await isAlive(A, bystander.session.cookie), true);
+  assert.ok(hasAudit(await auditOf(manual.tenantId), "owner.recover", "success", { via: "runbook", ticket: "TEST-1" }));
+  assert.equal((await rows<{ broken: string | null }>(manual.tenantId, "SELECT audit_verify_chain() AS broken"))[0].broken, null);
+  assert.equal((await loginSession(A, manual.slug, manualOwner.email, manualOwner.password)).scope, "enroll_only");
 });
