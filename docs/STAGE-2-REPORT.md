@@ -22,7 +22,7 @@ request from `stage-2` to `main` is open for the owner to review.
 | `npm run test:db`: `stage2.acceptance.test.ts` | 28 of 28 pass |
 | `npm run test:db`: `stage2.review.test.ts` (fixes after the security review) | 6 of 6 pass |
 | `npm audit --audit-level=high` | 0 vulnerabilities |
-| CI on GitHub | See "What was run" |
+| CI on GitHub (run 49735381880, commit `d88ff65`) | Pass, every step |
 
 Every number above is from a run made in the session that wrote this report, on the code as
 committed. Nothing is reported as passing that was not run.
@@ -357,7 +357,21 @@ Earlier in the session, before the review fixes: the same two suites passed at e
 Phase 2 commits (the tests that existed at that commit), and at each of the four fix commits the
 type check and the review tests that existed at that commit passed.
 
-CI on GitHub (`.github/workflows/ci.yml`): run 49728706568 on commit `e37f330`, before the
-review fixes, succeeded. Its log was read as far as test 12 of the Stage 2 standalone step; the
-job as a whole reported success. The CI result for the final commit is recorded in the pull
-request.
+CI on GitHub (`.github/workflows/ci.yml`), run 49735381880 on commit `d88ff65`: success. That
+commit has all the code and tests; the only change after it is this paragraph and the CI row in
+the table above. The whole log was read:
+
+| CI step | Output |
+|---|---|
+| Unit tests, no-outside-calls check, type check | "ALL TESTS PASS", "CONFIG TESTS PASS", "NO-OUTSIDE-CALLS CHECK PASSED (31 source files, 6 runtime dependency)" |
+| `npm run test:db`, non-superuser owner | Migrations `001` to `003` applied; both SQL test files passed; 13 of 13, 23 of 23, 4 of 4, 28 of 28, 6 of 6 |
+| Stage 1 acceptance tests, standalone | 23 of 23 |
+| Stage 2 acceptance tests, standalone | 28 of 28 |
+| `npm run test:db`, superuser owner | Both SQL test files passed; 13 of 13, 23 of 23, 4 of 4, 28 of 28, 6 of 6 |
+| Migration by an owner that did not create the runtime role | Warned, and applied `001` to `003` |
+| Dependency audit | "found 0 vulnerabilities" |
+
+One annotation: GitHub warns that `actions/setup-node@v4` targets Node 20, which it has
+deprecated. Nothing fails because of it today.
+
+An earlier run, 49728706568 on commit `e37f330` (before the review fixes), also succeeded.
