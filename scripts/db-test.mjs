@@ -16,6 +16,8 @@ import { runSqlTests } from "./sql-tests.mjs";
 
 const root = path.join(path.dirname(fileURLToPath(import.meta.url)), "..");
 const onlyArg = process.argv.find((a) => a.startsWith("--only="))?.slice("--only=".length);
+// --name=<pattern>: with --only, run just the tests of that file whose name matches (node --test-name-pattern).
+const nameArg = process.argv.find((a) => a.startsWith("--name="))?.slice("--name=".length);
 const port = process.env.IAM_DB_PORT ?? "5433";
 const ownerUrl = new URL(process.env.OWNER_DATABASE_URL ?? `postgres://iam_owner:iam_owner_dev@127.0.0.1:${port}/postgres`);
 const testDb = process.env.TEST_DB ?? "iam_test";
@@ -71,7 +73,8 @@ if (onlyArg) {
 for (const [idx, f] of testFiles.entries()) {
   if (idx > 0) await resetAndMigrate(true);
   console.log(`  running ${f}`);
-  const r = spawnSync(process.execPath, ["--test", "--test-reporter=spec", path.join(testDir, f)], {
+  const pattern = onlyArg && nameArg ? [`--test-name-pattern=${nameArg}`] : [];
+  const r = spawnSync(process.execPath, ["--test", "--test-reporter=spec", ...pattern, path.join(testDir, f)], {
     cwd: root, stdio: "inherit",
     // IAM_TEST_OWNER_URL lets a test create its own throwaway database (stage 2 acceptance test 28).
     env: {

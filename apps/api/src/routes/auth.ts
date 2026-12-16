@@ -298,6 +298,7 @@ export function authRoutes(deps: AuthDeps): FastifyPluginAsyncZod {
             scope,
             authMethods: ["pwd"],
             mfaVerifiedAt: null,
+            passwordVerifiedAt: clock(),
             ip,
             userAgent: ua,
             policy,

@@ -137,7 +137,10 @@ export function mfaAuthRoutes(deps: MfaAuthDeps): FastifyPluginAsyncZod {
             const policy = await loadPolicy(db, ch.tenantId, cfg);
             const session = await createSession(db, {
               tenantId: ch.tenantId, userId: ch.userId, scope: "full", authMethods: ["pwd", method],
-              mfaVerifiedAt: now, ip, userAgent: ua, policy,
+              // The password was checked when the challenge was issued, not now, and that moment
+              // is not kept. Not known is never fresh: if this account ever has no second factor
+              // again, a new enrollment on this session asks for the password.
+              mfaVerifiedAt: now, passwordVerifiedAt: null, ip, userAgent: ua, policy,
             });
             await clearAuthFailuresInTx(db, ch.tenantId, ch.userId);
             await db.query("UPDATE users SET last_login_at = now() WHERE id = $1 AND tenant_id = $2", [ch.userId, ch.tenantId]);

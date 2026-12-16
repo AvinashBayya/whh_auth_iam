@@ -300,7 +300,8 @@ export function passwordRoutes(deps: PasswordDeps): FastifyPluginAsyncZod {
           // Same person, same second-factor state, new token.
           const session = await rotateSession(db, ctx2, cfg, {
             scope: ctx2.scope, authMethods: cur?.auth_methods ?? ["pwd"], mfaVerifiedAt: ctx2.mfaVerifiedAt,
-            ip, userAgent: ua,
+            // The current password was verified by this request.
+            passwordVerifiedAt: now, ip, userAgent: ua,
           });
           // This session was ended while the request was running: the password stays as it was.
           if (!session) throw unauthenticated();

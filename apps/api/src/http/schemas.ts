@@ -66,6 +66,13 @@ export const mfaVerifyBodySchema = z
   })
   .refine((b) => (b.code === undefined) !== (b.recovery_code === undefined), "send exactly one of code or recovery_code");
 
+// POST /me/mfa/totp/start. No body at all is the usual case. The password is sent only when the
+// service has asked for it (403 password_required).
+// A request with no body reaches the validator as null, so null is accepted as "no body".
+export const startTotpBodySchema = z
+  .strictObject({ current_password: z.string().min(1, "is required").max(1024).optional() })
+  .nullish();
+
 export const forgotPasswordBodySchema = z.strictObject({ email: emailSchema });
 
 export const changePasswordBodySchema = z.strictObject({

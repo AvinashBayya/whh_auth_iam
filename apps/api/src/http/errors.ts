@@ -50,6 +50,11 @@ export const mfaVerificationFailed = () =>
 export const stepUpRequired = () =>
   new HttpError(403, "step_up_required", "Confirm your one-time code to continue.");
 
+// A first enrollment needs the password to have been verified on this session in the last 10
+// minutes. Send the request again with the current password.
+export const passwordRequired = () =>
+  new HttpError(403, "password_required", "Enter your password to continue.");
+
 export const mfaRequiredByPolicy = () =>
   new HttpError(403, "mfa_required_by_policy", "Your organisation requires a second factor, so it cannot be removed.");
 

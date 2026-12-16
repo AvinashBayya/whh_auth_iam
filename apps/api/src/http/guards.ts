@@ -9,7 +9,8 @@ import type { Clock } from "../security/clock.ts";
 import { recordAuthFailure, SECOND_FACTOR_MAX_FAILURES, type Factor, type FailureResult } from "../security/lockout.ts";
 import { parseCookie, verifyCsrfToken } from "./cookies.ts";
 import {
-  csrfFailed, forbidden, HttpError, mfaEnrollmentRequired, rateLimited, stepUpRequired, unauthenticated,
+  csrfFailed, forbidden, HttpError, mfaEnrollmentRequired, passwordRequired, rateLimited, stepUpRequired,
+  unauthenticated,
 } from "./errors.ts";
 
 export function sha256Hex(value: string): string {
@@ -266,6 +267,34 @@ export function requireFreshStepUp(ctx: AuthContext, cfg: AppConfig, now: Date, 
   if (isStepUpFresh(ctx.mfaVerifiedAt, now, cfg.session.stepUpSeconds)) return;
   throw new AuditedFailure(stepUpRequired(), ctx.tenantId, {
     actorUserId: ctx.userId, action: "auth.step_up.required", resourceType: "session", resourceId: ctx.sessionId,
+    outcome: "failure", metadata: { action },
+  });
+}
+
+// ---------- a recent password check, for an account that has no second factor to step up with ----------
+
+/** How long a password check on a session counts as fresh (stage 2 review, finding 4). */
+export const PASSWORD_FRESH_SECONDS = 600;
+
+export function isPasswordFresh(passwordVerifiedAt: Date | null, now: Date): boolean {
+  if (!passwordVerifiedAt) return false;
+  const ageMs = now.getTime() - passwordVerifiedAt.getTime();
+  // As for step-up: a timestamp from the future is not "fresh"; a minute of clock difference is tolerated.
+  return ageMs >= -60_000 && ageMs <= PASSWORD_FRESH_SECONDS * 1000;
+}
+
+/**
+ * Refuse unless the account's password was verified ON THIS SESSION within the last 10 minutes.
+ * Read from the session row inside the caller's transaction, after lockOwnAccount().
+ */
+export async function requireFreshPassword(db: PoolClient, ctx: AuthContext, now: Date, action: string): Promise<void> {
+  const s = (await db.query<{ password_verified_at: Date | null }>(
+    "SELECT password_verified_at FROM sessions WHERE id = $1 AND tenant_id = $2",
+    [ctx.sessionId, ctx.tenantId],
+  )).rows[0];
+  if (isPasswordFresh(s?.password_verified_at ?? null, now)) return;
+  throw new AuditedFailure(passwordRequired(), ctx.tenantId, {
+    actorUserId: ctx.userId, action: "auth.password.required", resourceType: "session", resourceId: ctx.sessionId,
     outcome: "failure", metadata: { action },
   });
 }

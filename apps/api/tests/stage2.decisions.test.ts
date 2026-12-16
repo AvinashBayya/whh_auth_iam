@@ -7,10 +7,13 @@ import { after, before, test } from "node:test";
 import assert from "node:assert/strict";
 import { pool } from "../src/db/tenant-db.ts";
 import { createDummyHash, loadBlocklist } from "../src/security/passwords.ts";
-import { cookieFrom, json, login, testConfig, type App, type SentMail, type Signed } from "./helpers.ts";
 import {
-  advance, auditOf, closeApps, colleague, countAudit, expectError, freshCode, isAlive, makeApp, mfaLogin,
-  orgWithEnrolledOwner, passwordStep, rows, sess, stepUp, verify, wrongCode, type Person, type Res, type Shared,
+  cookieFrom, createOrg, json, login, loginSession, testConfig, whoAmI, type App, type SentMail, type Signed,
+} from "./helpers.ts";
+import {
+  advance, auditOf, closeApps, colleague, countAudit, expectError, factorSnapshot, freshCode, hasAudit, isAlive,
+  makeApp, mfaLogin, orgWithEnrolledOwner, passwordStep, rows, sess, stepUp, userRow, verify, wrongCode,
+  type Person, type Res, type Shared,
 } from "./stage2.helpers.ts";
 
 const NEW_PW = "fresh-lantern-velvet-harbour-31";
@@ -203,4 +206,120 @@ test("finding 2d: thirty guesses sent at the same moment across six challenges: 
   assert.equal(await guessesChecked(org.tenantId), 10, "the attempt is counted before the code is looked at, so a burst cannot exceed ten");
   assert.equal(mailsTo(sentA, "password_reset_required", owner.email), 1);
   assert.equal(countAudit(await auditOf(org.tenantId), "auth.password.reset_required", "failure"), 1);
+});
+
+// ---------- Finding 4: a first enrollment needs a recent password check on that session ----------
+
+/** POST /me/mfa/totp/start, with the current password when one is given. */
+const startTotp = (app: App, s: Signed, currentPassword?: string) =>
+  app.inject({
+    method: "POST", url: "/me/mfa/totp/start", headers: sess(s, currentPassword !== undefined),
+    ...(currentPassword !== undefined ? { payload: { current_password: currentPassword } } : {}),
+  });
+const confirmTotp = (app: App, s: Signed, code: string) =>
+  app.inject({ method: "POST", url: "/me/mfa/totp/confirm", headers: sess(s), payload: { code } });
+const removeMfa = (app: App, s: Signed) => app.inject({ method: "DELETE", url: "/me/mfa", headers: sess(s, false) });
+const changePassword = (app: App, s: Signed, current: string, next: string) =>
+  app.inject({ method: "POST", url: "/me/password", headers: sess(s), payload: { current_password: current, new_password: next } });
+const pendingSecrets = async (tenantId: string, userId: string): Promise<number> => (await factorSnapshot(tenantId, userId)).pend.length;
+
+test("finding 4a: a first enrollment on a session whose password check is more than 10 minutes old asks for the password again", { timeout: 120_000 }, async () => {
+  // The reviewer's case: the organisation does not require a second factor, the account has
+  // none, and its session cookie is in the wrong hands.
+  const org = await createOrg(A, sentA, { slug: "old-session-org", mfaRequired: false });
+  const s = await loginSession(A, org.slug, org.ownerEmail, org.ownerPassword);
+  assert.equal(s.scope, "full");
+  advance(601);
+
+  const refused = await startTotp(A, s);
+  expectError(refused, 403, "password_required");
+  assert.equal("secret" in refused.json(), false);
+  assert.equal(await pendingSecrets(org.tenantId, s.userId), 0, "no pending secret was created");
+  assert.ok(hasAudit(await auditOf(org.tenantId), "auth.password.required", "failure", { action: "mfa.totp.start" }));
+  // So the cookie alone cannot give the account a second factor of the thief's own.
+  expectError(await stepUp(A, s, "123456"), 409, "mfa_not_enrolled");
+
+  // A wrong password is refused like any wrong password, and counts like one.
+  const wrong = await startTotp(A, s, "not-the-password-at-all-17");
+  expectError(wrong, 401, "invalid_credentials");
+  assert.equal("secret" in wrong.json(), false);
+  assert.equal(await pendingSecrets(org.tenantId, s.userId), 0);
+  assert.equal((await userRow(org.tenantId, s.userId)).failed_login_count, 1);
+  assert.ok(hasAudit(await auditOf(org.tenantId), "mfa.totp.start", "failure", { reason: "bad_password" }));
+
+  // The right password: the enrollment starts, and the failure count is cleared as after a login.
+  const ok = await startTotp(A, s, org.ownerPassword);
+  assert.equal(ok.statusCode, 200, ok.body);
+  assert.equal((await userRow(org.tenantId, s.userId)).failed_login_count, 0);
+  const confirmed = await confirmTotp(A, s, freshCode(ok.json().secret as string));
+  assert.equal(confirmed.statusCode, 200, confirmed.body);
+  assert.equal((await factorSnapshot(org.tenantId, s.userId)).enr.length, 1);
+});
+
+test("finding 4b: within 10 minutes of the password check nothing more is asked; the check belongs to one session", { timeout: 120_000 }, async () => {
+  const org = await createOrg(A, sentA, { slug: "fresh-session-org" }); // the default: MFA required, so the session is enroll_only
+  const older = await loginSession(A, org.slug, org.ownerEmail, org.ownerPassword);
+  assert.equal(older.scope, "enroll_only");
+  advance(600);
+  assert.equal((await startTotp(A, older)).statusCode, 200, "still fresh at exactly ten minutes");
+  advance(1);
+  const newer = await loginSession(A, org.slug, org.ownerEmail, org.ownerPassword);
+
+  // Same user, two sessions: the older one is asked, the one that has just logged in is not.
+  expectError(await startTotp(A, older), 403, "password_required");
+  assert.equal((await startTotp(A, newer)).statusCode, 200);
+
+  // Giving the password on the older session makes THAT session fresh for ten minutes.
+  assert.equal((await startTotp(A, older, org.ownerPassword)).statusCode, 200);
+  advance(600);
+  assert.equal((await startTotp(A, older)).statusCode, 200, "no password needed again within ten minutes");
+  advance(1);
+  expectError(await startTotp(A, older), 403, "password_required");
+});
+
+test("finding 4c: changing the password is a fresh check and survives the rotation; a session completed with a second factor is asked", { timeout: 120_000 }, async () => {
+  const org = await createOrg(A, sentA, { slug: "rotated-check-org", mfaRequired: false });
+  const s = await loginSession(A, org.slug, org.ownerEmail, org.ownerPassword);
+  advance(601);
+  expectError(await startTotp(A, s), 403, "password_required");
+
+  // The password change verifies the current password, then rotates the session.
+  const changed = await changePassword(A, s, org.ownerPassword, NEW_PW);
+  assert.equal(changed.statusCode, 200, changed.body);
+  const rotated = await whoAmI(A, cookieFrom(changed.headers["set-cookie"], "sid")!);
+  const start = await startTotp(A, rotated);
+  assert.equal(start.statusCode, 200, start.body);
+  const secret = start.json().secret as string;
+  const confirmed = await confirmTotp(A, rotated, freshCode(secret));
+  assert.equal(confirmed.statusCode, 200, confirmed.body);
+
+  // A login completed with a second factor, then the second factor removed (allowed here: the
+  // organisation does not require one). Starting again is a first enrollment, and this session
+  // has no password check on record that the service can vouch for: it asks.
+  const viaMfa = await mfaLogin(A, org.slug, org.ownerEmail, NEW_PW, secret);
+  assert.equal((await removeMfa(A, viaMfa)).statusCode, 204);
+  expectError(await startTotp(A, viaMfa), 403, "password_required");
+  assert.equal((await startTotp(A, viaMfa, NEW_PW)).statusCode, 200);
+});
+
+test("finding 4d: the password asked for at enrollment is a sign-in factor: it locks the account like one", { timeout: 120_000 }, async () => {
+  const { app: L, sent } = await makeApp(shared, { RL_LOGIN_FAILS_PER_ACCOUNT: "3" });
+  const org = await createOrg(L, sent, { slug: "enroll-lock-org", mfaRequired: false });
+  const s = await loginSession(L, org.slug, org.ownerEmail, org.ownerPassword);
+  advance(601);
+  for (let i = 0; i < 3; i++) expectError(await startTotp(L, s, `wrong-password-number-${i}-xyz`), 401, "invalid_credentials");
+  const audit = await auditOf(org.tenantId);
+  assert.equal(countAudit(audit, "mfa.totp.start", "failure", "bad_password"), 3);
+  assert.equal(countAudit(audit, "auth.lockout", "failure"), 1, "the third wrong password locked the account");
+
+  // Locked: the right password gets the same answer, and nothing is started.
+  const locked = await startTotp(L, s, org.ownerPassword);
+  expectError(locked, 401, "invalid_credentials");
+  assert.equal(countAudit(await auditOf(org.tenantId), "mfa.totp.start", "failure", "locked"), 1);
+  assert.equal(await pendingSecrets(org.tenantId, s.userId), 0);
+  expectError(await login(L, org.slug, org.ownerEmail, org.ownerPassword), 401, "invalid_credentials");
+
+  // When the lock has passed, the right password works.
+  advance(901);
+  assert.equal((await startTotp(L, s, org.ownerPassword)).statusCode, 200);
 });
