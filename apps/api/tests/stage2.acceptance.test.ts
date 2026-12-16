@@ -729,3 +729,208 @@ test("16. using a recovery code sends the notification email", async () => {
   assert.deepEqual(mails[0], { kind: "recovery_code_used", to: owner.email, slug: org.slug, args: [9] }, "it says how many are left and nothing else");
   assert.equal(JSON.stringify(mails[0]).includes(used), false);
 });
+
+// ------------------------------------------------------------------------------------------
+// Passwords
+// ------------------------------------------------------------------------------------------
+
+test("18. forgot-password gives the same answer for existing and unknown emails", async () => {
+  const org = await createOrg(A, sentA, { slug: "forgot-org", mfaRequired: false });
+  const owner = await loginSession(A, org.slug, org.ownerEmail, org.ownerPassword);
+  const invite = await A.inject({ method: "POST", url: "/invitations", headers: sess(owner), payload: { email: "invited@forgot.test", role: "member" } });
+  assert.equal(invite.statusCode, 201, invite.body);
+  await addUser(A, sentA, owner, org.slug, "disabled@forgot.test", "member");
+  await rows(org.tenantId, "UPDATE users SET status = 'disabled' WHERE tenant_id = $1 AND email = $2", [org.tenantId, "disabled@forgot.test"]);
+
+  const mailsBefore = sentA.length;
+  const answers: Record<string, Res> = {
+    existing: await forgot(A, org.slug, org.ownerEmail),
+    unknownEmail: await forgot(A, org.slug, "nobody@forgot.test"),
+    invitedOnly: await forgot(A, org.slug, "invited@forgot.test"),
+    disabledAccount: await forgot(A, org.slug, "disabled@forgot.test"),
+    unknownOrganisation: await forgot(A, "no-such-org", org.ownerEmail),
+    upperCase: await forgot(A, org.slug, org.ownerEmail.toUpperCase()),
+  };
+  const shape = (r: Res) => ({ status: r.statusCode, body: r.body, headers: { ...r.headers, date: undefined } });
+  const reference = shape(answers.existing);
+  assert.equal(reference.status, 202);
+  assert.deepEqual(JSON.parse(reference.body), { status: "reset_requested" });
+  for (const [name, res] of Object.entries(answers)) assert.deepEqual(shape(res), reference, name);
+
+  const mails = sentA.slice(mailsBefore);
+  assert.deepEqual(mails.map((m) => [m.kind, m.to]), [["password_reset", org.ownerEmail], ["password_reset", org.ownerEmail]], "only the real account gets mail");
+  assert.match(mails[0].token!, /^[A-Za-z0-9_-]{43}$/);
+
+  const audit = await auditOf(org.tenantId);
+  assert.equal(countAudit(audit, "auth.password.forgot", "success"), 2);
+  assert.equal(countAudit(audit, "auth.password.forgot", "failure", "unknown_user"), 2, "no account, and invited but never joined");
+  assert.equal(countAudit(audit, "auth.password.forgot", "failure", "not_active"), 1);
+  assert.equal(JSON.stringify(audit).includes("nobody@forgot.test"), false, "an address that was only guessed is not stored");
+
+  // Over the per-account limit (3 an hour by default) the answer stays the same and no mail goes out.
+  const { app: L, sent: sentL } = await makeApp(shared, { RL_RESET_PER_EMAIL_PER_HOUR: "3" });
+  const quiet = await createOrg(L, sentL, { slug: "forgot-limit" });
+  const sentBefore = sentL.length;
+  for (let i = 0; i < 5; i++) assert.deepEqual(shape(await forgot(L, quiet.slug, quiet.ownerEmail)), reference, `request ${i + 1}`);
+  assert.equal(sentL.length - sentBefore, 3);
+  assert.equal(countAudit(await auditOf(quiet.tenantId), "auth.password.forgot", "failure", "rate_limited"), 2);
+  // The same number of requests for an address with no account is counted the same way.
+  for (let i = 0; i < 5; i++) assert.deepEqual(shape(await forgot(L, quiet.slug, "ghost@forgot.test")), reference);
+
+  // Per address: this one is a plain 429.
+  const { app: I } = await makeApp(shared, { RL_RESET_PER_IP_PER_HOUR: "2" });
+  for (let i = 0; i < 2; i++) assert.equal((await forgot(I, org.slug, "nobody@forgot.test", "203.0.113.90")).statusCode, 202);
+  const limited = await forgot(I, org.slug, "nobody@forgot.test", "203.0.113.90");
+  expectError(limited, 429, "rate_limited");
+  assert.equal(limited.headers["retry-after"], "3600");
+
+  expectError(await A.inject({ method: "POST", url: `/t/${org.slug}/auth/password/forgot`, headers: { "content-type": "application/json" }, payload: { email: org.ownerEmail } }), 403, "csrf_failed");
+});
+
+test("19. a reset token works once, expires after 30 minutes, and revokes every session of the user", async () => {
+  const org = await createOrg(A, sentA, { slug: "reset-org", mfaRequired: false });
+  const s1 = await loginSession(A, org.slug, org.ownerEmail, org.ownerPassword);
+  const s2 = await loginSession(A, org.slug, org.ownerEmail, org.ownerPassword);
+
+  // Asking again replaces the earlier link.
+  await forgot(A, org.slug, org.ownerEmail);
+  const replaced = lastResetToken(sentA, org.ownerEmail);
+  await forgot(A, org.slug, org.ownerEmail);
+  const token = lastResetToken(sentA, org.ownerEmail);
+  assert.notEqual(token, replaced);
+  expectError(await resetPassword(A, org.slug, replaced, NEW_PW), 400, "invalid_token");
+  const storedTokens = await rows<{ token_hash: Buffer }>(org.tenantId, "SELECT token_hash FROM password_reset_tokens WHERE tenant_id = $1", [org.tenantId]);
+  assert.equal(storedTokens.length, 1);
+  assert.equal(storedTokens[0].token_hash.includes(Buffer.from(token)), false, "only a hash of the token is stored");
+
+  // A weak password is refused and does not use the token up. Nor does another organisation's address.
+  expectError(await resetPassword(A, org.slug, token, "too-short"), 400, "weak_password");
+  const other = await createOrg(A, sentA, { slug: "reset-other", mfaRequired: false });
+  expectError(await resetPassword(A, other.slug, token, NEW_PW), 400, "invalid_token");
+  assert.equal(await isAlive(A, s1.cookie), true);
+
+  const done = await resetPassword(A, org.slug, token, NEW_PW);
+  assert.equal(done.statusCode, 200, done.body);
+  assert.deepEqual(done.json(), { status: "password_reset" });
+  assert.equal(done.headers["set-cookie"], undefined, "a reset does not sign anyone in");
+  assert.equal(await isAlive(A, s1.cookie), false);
+  assert.equal(await isAlive(A, s2.cookie), false);
+  const sessions = await rows<{ revoked_reason: string | null }>(org.tenantId, "SELECT revoked_reason FROM sessions WHERE tenant_id = $1", [org.tenantId]);
+  assert.deepEqual([...new Set(sessions.map((s) => s.revoked_reason))], ["password_reset"]);
+  assert.equal(mailsOf(sentA, "password_reset_done", org.ownerEmail).length, 1);
+  assert.ok(hasAudit(await auditOf(org.tenantId), "auth.password.reset", "success", { sessions_revoked: 2 }));
+
+  expectError(await resetPassword(A, org.slug, token, THIRD_PW), 400, "invalid_token"); // once
+  assert.ok(hasAudit(await auditOf(org.tenantId), "auth.password.reset", "failure", { reason: "used" }));
+  expectError(await login(A, org.slug, org.ownerEmail, org.ownerPassword), 401, "invalid_credentials");
+  await loginSession(A, org.slug, org.ownerEmail, NEW_PW);
+
+  // Thirty minutes.
+  await forgot(A, org.slug, org.ownerEmail);
+  const late = lastResetToken(sentA, org.ownerEmail);
+  advance(1800);
+  expectError(await resetPassword(A, org.slug, late, THIRD_PW), 400, "invalid_token");
+  assert.ok(hasAudit(await auditOf(org.tenantId), "auth.password.reset", "failure", { reason: "expired" }));
+  await loginSession(A, org.slug, org.ownerEmail, NEW_PW);
+
+  await forgot(A, org.slug, org.ownerEmail);
+  const inTime = lastResetToken(sentA, org.ownerEmail);
+  advance(1799);
+  assert.equal((await resetPassword(A, org.slug, inTime, THIRD_PW)).statusCode, 200, "one second before expiry");
+  await loginSession(A, org.slug, org.ownerEmail, THIRD_PW);
+
+  // A reset ends an account lock: the person has proved they own the mailbox.
+  const { app: S, sent: sentS } = await makeApp(shared, { RL_LOGIN_FAILS_PER_ACCOUNT: "3" });
+  for (let i = 0; i < 3; i++) await login(S, org.slug, org.ownerEmail, "not-the-right-passphrase");
+  assert.notEqual((await userRow(org.tenantId, s1.userId)).locked_until, null);
+  expectError(await login(S, org.slug, org.ownerEmail, THIRD_PW), 401, "invalid_credentials");
+  await forgot(S, org.slug, org.ownerEmail);
+  assert.equal((await resetPassword(S, org.slug, lastResetToken(sentS, org.ownerEmail), NEW_PW_2)).statusCode, 200);
+  await loginSession(S, org.slug, org.ownerEmail, NEW_PW_2);
+});
+
+test("20. after a password reset, login still requires the second factor", async () => {
+  const { org, owner } = await orgWithEnrolledOwner(A, sentA, "reset-mfa-org");
+  const before = await factorSnapshot(org.tenantId, owner.userId);
+  const openChallenge = await passwordStep(A, org.slug, owner.email, owner.password);
+
+  await forgot(A, org.slug, owner.email);
+  assert.equal((await resetPassword(A, org.slug, lastResetToken(sentA, owner.email), NEW_PW)).statusCode, 200);
+
+  const after = await factorSnapshot(org.tenantId, owner.userId);
+  assert.deepEqual(after.enr, before.enr, "the enrollment is untouched");
+  assert.deepEqual(after.codes, before.codes, "the recovery codes are untouched");
+  assert.equal((await rows<{ mfa_required: boolean }>(org.tenantId, "SELECT mfa_required FROM tenant_policies WHERE tenant_id = $1", [org.tenantId]))[0].mfa_required, true);
+  assert.equal(await isAlive(A, owner.session.cookie), false);
+
+  // A challenge opened with the old password cannot be finished.
+  expectError(await verify(A, org.slug, openChallenge, { code: freshCode(owner.secret) }), 401, "mfa_verification_failed");
+
+  // The new password alone is not a login.
+  const pw = await login(A, org.slug, owner.email, NEW_PW);
+  assert.deepEqual(pw.json(), { status: "mfa_required" });
+  assert.equal(cookieFrom(pw.headers["set-cookie"], "sid"), undefined);
+  const ch = cookieFrom(pw.headers["set-cookie"], "mfa")!;
+  expectError(await verify(A, org.slug, ch, { code: wrongCode(owner.secret) }), 401, "mfa_verification_failed");
+  const ok = await verify(A, org.slug, ch, { code: freshCode(owner.secret) });
+  assert.equal(ok.statusCode, 200, ok.body);
+  assert.equal(ok.json().session.scope, "full");
+});
+
+test("21. changing the password revokes the user's other sessions and rotates the current one", async () => {
+  // Without a second factor.
+  const org = await createOrg(A, sentA, { slug: "change-org", mfaRequired: false });
+  const here = await loginSession(A, org.slug, org.ownerEmail, org.ownerPassword);
+  const there = await loginSession(A, org.slug, org.ownerEmail, org.ownerPassword);
+
+  expectError(await changePassword(A, here, "not-the-right-passphrase", NEW_PW), 401, "invalid_credentials");
+  assert.equal((await userRow(org.tenantId, here.userId)).failed_login_count, 1, "a wrong current password counts toward the lockout");
+  expectError(await changePassword(A, here, org.ownerPassword, "too-short"), 400, "weak_password");
+  expectError(await A.inject({ method: "POST", url: "/me/password", headers: { ...sess(here), "x-csrf-token": "wrong" }, payload: { current_password: org.ownerPassword, new_password: NEW_PW } }), 403, "csrf_failed");
+  assert.equal(await isAlive(A, there.cookie), true);
+
+  const res = await changePassword(A, here, org.ownerPassword, NEW_PW);
+  assert.equal(res.statusCode, 200, res.body);
+  assert.equal(res.json().status, "password_changed");
+  assert.equal(res.json().session.scope, "full");
+  const rotated = cookieFrom(res.headers["set-cookie"], "sid")!;
+  assert.notEqual(rotated, here.cookie);
+  assert.equal(await isAlive(A, here.cookie), false, "the old token of the current session stops working");
+  assert.equal(await isAlive(A, there.cookie), false, "other sessions are revoked");
+  const now = await whoAmI(A, rotated);
+  const all = await rows<{ id: string; revoked_reason: string | null; parent_session_id: string | null; auth_time: Date; absolute_expires_at: Date }>(
+    org.tenantId, "SELECT id, revoked_reason, parent_session_id, auth_time, absolute_expires_at FROM sessions WHERE tenant_id = $1", [org.tenantId]);
+  const byId = new Map(all.map((r) => [r.id, r]));
+  assert.equal(byId.get(here.sessionId)!.revoked_reason, "rotated");
+  assert.equal(byId.get(there.sessionId)!.revoked_reason, "password_changed");
+  assert.equal(byId.get(now.sessionId)!.parent_session_id, here.sessionId);
+  assert.equal(byId.get(now.sessionId)!.absolute_expires_at.getTime(), byId.get(here.sessionId)!.absolute_expires_at.getTime());
+  assert.equal((await userRow(org.tenantId, here.userId)).failed_login_count, 0);
+
+  expectError(await login(A, org.slug, org.ownerEmail, org.ownerPassword), 401, "invalid_credentials");
+  await loginSession(A, org.slug, org.ownerEmail, NEW_PW);
+  assert.equal(mailsOf(sentA, "password_changed", org.ownerEmail).length, 1);
+  const audit = await auditOf(org.tenantId);
+  assert.ok(hasAudit(audit, "auth.password.change", "failure", { reason: "bad_password" }));
+  assert.ok(hasAudit(audit, "auth.password.change", "success", { sessions_revoked: 1 }));
+
+  // With a second factor: fresh step-up first, and the rotated session keeps its second-factor state.
+  const { org: org2, owner } = await orgWithEnrolledOwner(A, sentA, "change-mfa-org");
+  const other = await mfaLogin(A, org2.slug, owner.email, owner.password, owner.secret);
+  const verifiedAt = (await A.inject({ method: "GET", url: "/me", headers: { cookie: `sid=${other.cookie}` } })).json().session.mfa_verified_at;
+  advance(301);
+  expectError(await changePassword(A, other, owner.password, NEW_PW), 403, "step_up_required");
+  await mfaLogin(A, org2.slug, owner.email, owner.password, owner.secret); // the password still works: nothing changed
+  assert.equal((await stepUp(A, other, freshCode(owner.secret))).statusCode, 200);
+  const steppedAt = nowIso();
+  assert.notEqual(steppedAt, verifiedAt);
+  const res2 = await changePassword(A, other, owner.password, NEW_PW);
+  assert.equal(res2.statusCode, 200, res2.body);
+  const me = (await A.inject({ method: "GET", url: "/me", headers: { cookie: `sid=${cookieFrom(res2.headers["set-cookie"], "sid")}` } })).json();
+  assert.equal(me.session.scope, "full");
+  assert.equal(me.session.mfa_verified_at, steppedAt);
+  assert.deepEqual((await rows<{ auth_methods: string[] }>(org2.tenantId, "SELECT auth_methods FROM sessions WHERE id = $1", [me.session.id]))[0].auth_methods, ["pwd", "otp"]);
+  assert.equal(await isAlive(A, owner.session.cookie), false);
+  // The second factor is still required with the new password.
+  await mfaLogin(A, org2.slug, owner.email, NEW_PW, owner.secret);
+});
