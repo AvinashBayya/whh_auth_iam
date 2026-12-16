@@ -64,7 +64,14 @@ changes nothing.
 The token is made here, on the operator's machine, and is never stored: the database keeps only
 its hash. Do not type one by hand and do not reuse one.
 
+**A token is for one run only.** psql puts the token into the text of the statements it sends, so
+a run that fails can leave it in the database server's log. After any run that stopped with an
+error, make a new token with the `\set token` line before running the block again. (A server
+that logs every statement records the token on a successful run too; see the open item in
+`docs/DECISIONS.md`.)
+
 ```
+\set ON_ERROR_STOP on
 \set slug 'acme'
 \set email 'owner@acme.example'
 \set ticket 'OPS-1234'
@@ -142,8 +149,8 @@ change it, run the tests.
 - The block stops with `division by zero`: the token is missing or too short. Nothing was
   changed. Make a new one with the `\set token` line above.
 - The block stops with `invalid input syntax for type uuid: ""`: the slug or the email did not
-  match one active organisation and one active owner. Nothing was changed. Check the values; do
-  not edit the block to force it through.
+  match one active organisation and one active owner. Nothing was changed. Check the values, make
+  a new token, and run it again; do not edit the block to force it through.
 - `must_be_null` shows a number: the audit chain of that organisation does not verify from that
   sequence number on. Roll back if the transaction is still open, and escalate; this is an
   incident in its own right.

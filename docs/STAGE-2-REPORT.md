@@ -15,7 +15,7 @@ request from `stage-2` to `main` is open for the owner to review.
 | `npm test`: unit tests (`packages/core/tests`) | Pass |
 | `npm test`: no-outside-calls check | Pass (31 source files, 6 runtime dependencies) |
 | `npm test`: type check | Pass |
-| `npm run test:db`: migrations `001` to `006` | Applied |
+| `npm run test:db`: migrations `001` to `007` | Applied |
 | `npm run test:db`: `db/tests/audit_tamper.sql`, `db/tests/rls_isolation.sql` | Pass |
 | `db.integration.test.ts` (Stage 0) | 13 of 13 pass |
 | `stage1.acceptance.test.ts` | 23 of 23 pass |
@@ -26,23 +26,23 @@ request from `stage-2` to `main` is open for the owner to review.
 | `stage2.decisions.test.ts` (the owner's decisions) | 18 of 18 pass |
 | `stage2.overlap.test.ts` (lock order, deadlock) | 5 of 5 pass |
 | `stage2.review.test.ts` (fixes after the first review) | 6 of 6 pass |
+| `stage2.review2.test.ts` (decisions on the second review) | 10 of 10 pass |
 | `stage2.smtp.test.ts` | 5 of 5 pass |
 | `npm audit --audit-level=high` | 0 vulnerabilities |
 | CI on GitHub | See "What was run" |
 
-Every number above is from a run made in the session that wrote this report, on commit `67aa42b`,
+Every number above is from a run made in the session that wrote this report, on commit `0cc32f4`,
 which has all the code and tests. Nothing is reported as passing that was not run.
 
 Four things the owner should read first:
 
-1. Every decision in "Decisions on the Stage 2 review" is carried out. See "After the owner's
-   decisions" below.
-2. A second independent review, on the final code, found no Critical or High issue: no way to a
-   full session without the second factor, no code reuse, no path across an organisation
-   boundary. It found four new Medium and Low issues. They are recorded, not fixed, as the
-   decision said. The first is the one to decide: after `iam recover-owner`, "forgot password"
-   still works for that owner, so the printed link is not the only way back in.
-3. Three existing tests and one shared test helper were changed. Each is listed with its reason
+1. Every decision on the first review and on the second review is carried out. See "After the
+   owner's decisions" and "After the decisions on the second review".
+2. A third independent review, limited to the commits after `67aa42b`, found no Critical or High
+   issue. It found five smaller ones, recorded and not fixed. The first is in the hosted
+   runbook written in this round: the recovery token travels to the database inside the
+   statement text and can reach the server's log.
+3. Existing tests were changed where a decision reversed what they asserted. Every one is listed
    under "Existing tests that were changed".
 4. The work was not committed item by item during the first build (see "Departures").
 
@@ -336,6 +336,10 @@ decision made the old assertion wrong, or to make a test stricter. None was weak
 | Stage 2 acceptance test 24 | "the password is not changed by the command" became "the password hash is NULL" | The owner's decision on finding 8 reverses decision 29 |
 | `finding 4a`, `4d` (new in this pull request) | Asserted audit action `mfa.totp.start` became `auth.password.confirm` | Finding 3 moved the password check into one shared function |
 | `stage2.helpers.ts`, `makeApp()` | Every response of every test using it must carry `Cache-Control: no-store`; each answer is recorded | Audit L-5. Stricter for every Stage 2 test |
+| Stage 2 acceptance test 24, runbook part | The block takes a token; "the password is not touched" became "the password hash is NULL"; the old password is refused, and the runbook's link is redeemed | Decision on R2-1 and the hosted runbook |
+| Stage 2 acceptance test 25 | The events B's own request writes now include `auth.password.exposed` | Decision on R2-2: a wrong code after a correct password is reported |
+| `finding 2a` | After a reset the count is 7, not 0 | Decision on R2-2: a reset leaves 3 attempts |
+| `finding 2c` | A wrong step-up code used to be the tenth failure; now it is not, and the tenth wrong login code is | Decision on R2-3 |
 
 ## Second independent security review (commit `67aa42b`)
 
@@ -346,8 +350,9 @@ and changed nothing in the repository (`git status` was clean afterwards).
 
 **Its verdict.** No Critical or High finding. No way to a full session without the second factor,
 no reuse of a one-time or recovery code, no path across an organisation boundary, step-up
-required where the contract says. Four new findings, the first three reproduced. None is fixed:
-the decision was to fix Critical and High and record the rest.
+required where the contract says. Four new findings, the first three reproduced. None was fixed at
+the time: the decision was to fix Critical and High and record the rest. The owner then decided
+all four; see the next section.
 
 | # | Severity | Finding | Proposal |
 |---|---|---|---|
@@ -359,10 +364,69 @@ the decision was to fix Critical and High and record the rest.
 It also noted, correctly, that decision 41 describes a second check in `start` that the row lock
 of decision 52 has since replaced. Decision 56 records that.
 
+## After the decisions on the second review
+
+Commit `0cc32f4`. The tests are in `apps/api/tests/stage2.review2.test.ts`. They were written
+first and all ten failed on the code as it was.
+
+| Decision | Tests | Failed first with |
+|---|---|---|
+| R2-1: in owner recovery, forgot-password sends nothing and leaves the link alone | `r2-1a`, `r2-1b` | "no reset email is sent while the account is in recovery": one was sent |
+| Hosted runbook makes the old password unusable | `r2-1c`, acceptance test 24 | The old password logged in (`200`, scope `enroll_only`) |
+| R2-2 (a): email at the first wrong code, at most one in 24 hours | `r2-2a` | `0 !== 1` emails |
+| R2-2 (b): a reset leaves 3 attempts; only a second-factor sign-in clears the count | `r2-2b` | `0 !== 4`: a step-up cleared the count |
+| R2-3: step-up failures do not count toward the ten; the fifth revokes the session | `r2-3a`, `r2-3b` | `4 !== 0` counted; the session was still alive after five |
+| R2-4: the error handler logs class and kind only | `r2-4` | The log line carried the message |
+| `iam unlock-user` | `unlock 1`, `unlock 2` | The command did not exist |
+
+How each was read, where the wording left a choice:
+
+- **"In owner recovery"** lasts from the recovery until the owner has confirmed a second factor,
+  not only until the link is used. A reset link emailed between those two moments would still
+  let a mailbox thief log in and enroll first. `iam unlock-user` refuses such an account too.
+- **The hosted runbook** now has to issue the link itself, because "forgot password" no longer
+  works for that account. The operator makes a token, the block stores its hash, and the
+  operator hands the link to the owner through the verified channel. The runbook used to say
+  "never handle a reset link on their behalf"; that sentence is gone.
+- **R2-2 (a).** Any wrong second factor at login counts as "after a correct password", because a
+  challenge exists only after one. The 24 hours run on the service's clock.
+- **R2-2 (b).** An account that was blocked is set to 7 failures. An account that was not
+  blocked keeps its count through a reset. A password change no longer clears the count either.
+- **R2-3.** The session's count is never set back, so a right code in between gives no new
+  allowance. Step-up failures still count toward the 15-minute lock (see R3-4 below). A step-up
+  on an account whose password is treated as compromised is still refused.
+- **R2-4.** No message means no stack trace either. An unexpected `500` is harder to diagnose
+  from the log alone.
+- **`iam unlock-user`** works for any active user, blocked or not. It changes nothing until the
+  link is used.
+
+## Third independent security review (commits after `67aa42b`)
+
+**How it was run.** A new reviewer agent with a fresh context was given the repository path, the
+same instruction word for word, and "limit the review to the commits after `67aa42b`". It read
+the code, the migration and the runbook. It did not run the tests or the service, and it changed
+nothing in the repository.
+
+**Its verdict.** No Critical or High finding. No way in that range to log in without the second
+factor, reuse a code, cross an organisation boundary or bypass step-up. Five findings, recorded
+and not fixed:
+
+| # | Severity | Finding | Proposal |
+|---|---|---|---|
+| R3-1 | Medium | The hosted runbook passes the raw recovery token to PostgreSQL inside the statement text. On a run that fails, the server logs the failing statement with the token in it; where every statement is logged, it is logged on a successful run too. Whoever reads the database log then has 30 minutes to take the owner's account. | Hash the token on the operator's machine and pass only the hash |
+| R3-2 | Medium/Low | Someone with the mailbox and the password still gets 3 guesses per reset, about 9 an hour at the default limit, without end, and the warnings go to the mailbox they hold. Someone with the password alone gets up to 10 guesses between two of the user's own sign-ins. | Restore no attempts on a reset, or fewer each time; alert an administrator |
+| R3-3 | Low | The 24-hour slot of the "someone has your password" email is used up before the email is sent. A failed send, or the user's own mistyped code, silences it for a day. | Mark the slot only after a successful send |
+| R3-4 | Low | Wrong step-up codes still count toward the per-window lock, so a stolen session can lock its owner out for 15 minutes or more. | Follows from decision 60; decide whether they should |
+| R3-5 | Outside the range | A wrong code at `POST /me/mfa/totp/confirm` counts on neither the session nor the account, only against the per-account rate limit. | Count it on the session, as step-up now does |
+
+One thing was done for R3-1, in the runbook's wording only: psql now stops at the first error,
+and the operator is told to make a new token after any failed run. The token still travels in
+the statement text.
+
 ## Decisions made
 
-All are recorded in `docs/DECISIONS.md` with their reasons (numbers 19 to 56). 44 to 56 were
-added after the owner's decisions; 43 is replaced by 44.
+All are recorded in `docs/DECISIONS.md` with their reasons (numbers 19 to 63). 44 to 56 were
+added after the owner's first decisions and 57 to 63 after the second; 43 is replaced by 44.
 
 | # | Decision |
 |---|---|
@@ -413,7 +477,9 @@ added after the owner's decisions; 43 is replaced by 44.
 
 **Not verified**
 
-- **The four findings of the second review** are not fixed.
+- **The five findings of the third review** are not fixed.
+- **The hosted runbook was not run in psql.** The tests execute its SQL block with the values
+  filled in by the test; the `\set` lines, the `openssl` command and `\echo` were not run.
 - **Sending through a real mail provider.** `smtp 1` to `5` use a local SMTP stub with a
   certificate made for the test. Port 465 was not exercised against a live server.
 - **Timing.** Forgot-password and login answer identically for known and unknown addresses. The
@@ -423,10 +489,8 @@ added after the owner's decisions; 43 is replaced by 44.
 **Limits of what was built**
 
 - **The enrollment after an administrator's MFA reset is protected by the password alone.**
-  Whoever logs in first sets the second factor. Finding 8 fixed this for `iam recover-owner`
-  only. The hosted runbook has the same gap.
-- **An account whose password is treated as compromised needs email to be released.** Where
-  email does not work, only an owner can be released, with `iam recover-owner`.
+  Whoever logs in first sets the second factor. Owner recovery no longer has this gap, in the
+  command or in the hosted runbook.
 - **Attempts on a dead challenge are in the application log, not the audit log.**
   `auth_challenge_lookup()` returns live rows only, so an attempt on an exhausted or expired
   challenge has no tenant to audit under.
@@ -439,44 +503,25 @@ added after the owner's decisions; 43 is replaced by 44.
 
 **Open decisions for the owner** (all in `docs/DECISIONS.md`, "Still open")
 
-- Second review findings R2-1 to R2-4.
-- Whether the hosted runbook should also make the old password unusable.
-- How to release a compromised-password account where there is no email.
+- Third review findings R3-1 to R3-5.
 - Stage 1 audit M-5, L-6, L-8, L-10, L-11.
 - Hosted-mode owner recovery: the second channel and the waiting period.
 
 ## What was run
 
-On commit `67aa42b`, in this session:
+On commit `0cc32f4`, in this session:
 
 | Command | Output |
 |---|---|
-| `npm test` | Exit 0. "ALL TESTS PASS", "CONFIG TESTS PASS", "NO-OUTSIDE-CALLS CHECK PASSED (31 source files, 6 runtime dependency)", type check clean |
-| `node scripts/db-test.mjs` (what `npm run test:db` runs) | Exit 0. Migrations `001` to `006` applied. "ALL AUDIT TAMPER TESTS PASSED", "ALL RLS ISOLATION TESTS PASSED". 13, 23, 2, 4, 10, 28, 18, 5, 6 and 5 pass; 0 fail, 0 cancelled |
-| `npm audit --audit-level=high` | "found 0 vulnerabilities" |
+| `npm test` | Exit 0. "ALL TESTS PASS", "CONFIG TESTS PASS", "NO-OUTSIDE-CALLS CHECK PASSED", type check clean |
+| `node scripts/db-test.mjs` (what `npm run test:db` runs) | Exit 0. Migrations `001` to `007` applied. "ALL AUDIT TAMPER TESTS PASSED", "ALL RLS ISOLATION TESTS PASSED". 13, 23, 2, 4, 10, 28, 18, 5, 6, 10 and 5 pass; 0 fail, 0 cancelled |
+| `node scripts/db-test.mjs --only=stage2.review2.test.ts`, before the changes | 0 of 10 pass |
 
-Earlier in the session the same two suites were run in full after the overlap fix, after
-findings 2, 4 and 9, and on `d893785`; all passed except the interrupted run described under
-"Departures". The commits after `67aa42b` change documents only.
+Before the four existing tests were updated, the same suite showed exactly those four failing
+(acceptance 24 and 25, `finding 2a`, `finding 2c`) and nothing else. The commits after `0cc32f4`
+change documents only; after the runbook's wording was changed, `r2-1c` was run again and passed.
 
-CI on GitHub (`.github/workflows/ci.yml`), run 49774224041 on commit `f27a5b9`: success, every
-step. That commit has all the code and tests; the only change after it is this section. The
-whole log (1,210 lines) was read:
+Earlier in the session, on `67aa42b` (before the second review's decisions), both suites passed
+and CI run 49774564520 on `2da9512` succeeded.
 
-| CI step | Output |
-|---|---|
-| Unit tests, no-outside-calls check, type check | "ALL TESTS PASS", "CONFIG TESTS PASS", "NO-OUTSIDE-CALLS CHECK PASSED (31 source files, 6 runtime dependency)" |
-| `npm run test:db`, non-superuser owner | Migrations `001` to `006` applied; both SQL test files passed; 13, 23, 2, 4, 10, 28, 18, 5, 6 and 5 pass, 0 fail, 0 cancelled, 0 skipped |
-| Stage 1 acceptance tests, standalone | 23 of 23 |
-| Stage 2 acceptance tests, standalone | 28 of 28 |
-| `npm run test:db`, superuser owner | The same counts |
-| Migration by an owner that did not create the runtime role | Warned, and applied `001` to `006` |
-| Dependency audit | "found 0 vulnerabilities" |
-
-Warnings in the log, none of them a failure:
-
-- GitHub: `actions/setup-node@v4` targets Node 20, which is deprecated, and is run on Node 24.
-- Node, in `stage2.smtp.test.ts`: "Setting the NODE_TLS_REJECT_UNAUTHORIZED environment variable
-  to '0' makes TLS connections … insecure". The test sets it on purpose, to show that the mail
-  transport still verifies the certificate.
-- Node deprecation notices from the runner's own tooling (`punycode`, `url.parse()`).
+CI on GitHub (`.github/workflows/ci.yml`): CI_PENDING
