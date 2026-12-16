@@ -79,8 +79,10 @@ export function mfaAuthRoutes(deps: MfaAuthDeps): FastifyPluginAsyncZod {
           if (!(await reserveAuthAttempt(ch.tenantId, ch.userId, cfg.rateLimits, now))) throw failure("locked", false);
 
           return withTenant(ch.tenantId, async (db) => {
+            // The user's row lock first, as in every transaction that changes a user's sign-in
+            // state: this one takes turns with a password reset or an administrator's reset.
             const user = (await db.query<{ email: string; status: string }>(
-              "SELECT email, status FROM users WHERE id = $1 AND tenant_id = $2",
+              "SELECT email, status FROM users WHERE id = $1 AND tenant_id = $2 FOR NO KEY UPDATE",
               [ch.userId, ch.tenantId],
             )).rows[0];
             if (!user || user.status !== "active") throw failure("not_active", false);
@@ -99,7 +101,7 @@ export function mfaAuthRoutes(deps: MfaAuthDeps): FastifyPluginAsyncZod {
               // A challenge works once. If a concurrent request already used it, stop here.
               if (!(await consumeChallenge(db, ch.tenantId, ch.id, now))) throw failure("challenge_dead", false);
               // Replay guard. If it refuses, nothing further is compared.
-              if (!(await consumeTotpStep(db, owner, enrollment.id, step))) throw failure("replayed_code", true);
+              if (!(await consumeTotpStep(db, owner, enrollment, step))) throw failure("replayed_code", true);
               method = "otp";
             } else {
               if (!(await consumeChallenge(db, ch.tenantId, ch.id, now))) throw failure("challenge_dead", false);
@@ -175,12 +177,14 @@ export function mfaAuthRoutes(deps: MfaAuthDeps): FastifyPluginAsyncZod {
           },
           async (ctx, db) => {
             const owner = { tenantId: ctx.tenantId, userId: ctx.userId };
+            // The user's row lock first (see verify above).
+            await db.query("SELECT 1 FROM users WHERE id = $1 AND tenant_id = $2 FOR NO KEY UPDATE", [ctx.userId, ctx.tenantId]);
             const enrollment = await loadConfirmedEnrollment(db, owner);
             if (!enrollment) throw mfaNotEnrolled();
             const now = clock();
             const step = matchTotpStep(openTotpSecret(cfg.keys, owner, PURPOSE_CONFIRMED, enrollment), req.body.code, now);
             if (step === null) throw stepUpFailure(ctx, "bad_code", true);
-            if (!(await consumeTotpStep(db, owner, enrollment.id, step))) throw stepUpFailure(ctx, "replayed_code", true);
+            if (!(await consumeTotpStep(db, owner, enrollment, step))) throw stepUpFailure(ctx, "replayed_code", true);
 
             await db.query(
               `UPDATE sessions

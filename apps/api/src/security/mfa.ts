@@ -73,16 +73,23 @@ export async function loadConfirmedEnrollment(db: PoolClient, owner: Owner): Pro
 
 /**
  * Replay guard (packages/core/src/totp.ts): a time step is accepted at most once per enrollment.
- * FALSE means this step, or a later one, was already used. The caller rejects and compares
- * nothing further.
+ * FALSE means this step, or a later one, was already used, or that the enrollment is no longer
+ * the one the code was matched against. The caller rejects and compares nothing further.
+ *
+ * `enrollment` is the row the caller read and matched the code against. A replacement keeps the
+ * row (and its id) and changes the secret, so the statement also requires the secret's nonce to
+ * be unchanged: a code matched against a secret that has since been replaced consumes nothing.
  */
-export async function consumeTotpStep(db: PoolClient, owner: Owner, enrollmentId: string, step: number): Promise<boolean> {
+export async function consumeTotpStep(
+  db: PoolClient, owner: Owner, enrollment: Pick<ConfirmedEnrollment, "id" | "secret_nonce">, step: number,
+): Promise<boolean> {
   const r = await db.query(
     `UPDATE mfa_enrollments SET last_used_step = $4
       WHERE id = $3 AND tenant_id = $1 AND user_id = $2 AND confirmed_at IS NOT NULL
+        AND secret_nonce = $5
         AND (last_used_step IS NULL OR last_used_step < $4)
      RETURNING id`,
-    [owner.tenantId, owner.userId, enrollmentId, step],
+    [owner.tenantId, owner.userId, enrollment.id, step, enrollment.secret_nonce],
   );
   return r.rowCount === 1;
 }

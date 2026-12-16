@@ -249,3 +249,38 @@ test("review 1c: a session that is ended while its own request is in flight is n
   expectError(await login(A, org2.slug, org2.ownerEmail, NEW_PW), 401, "invalid_credentials");
   assert.equal((await login(A, org2.slug, org2.ownerEmail, org2.ownerPassword)).statusCode, 200, "the password was not changed");
 });
+
+// Finding 5. Login verification read the enrollment, matched the code in memory, and then ran
+// the replay statement by row id. A replacement keeps the row id, so a code from the OLD secret
+// that was matched just before the replacement committed still passed the replay statement.
+test("review 5: a code from a replaced secret cannot finish a login that was in flight when the replacement was confirmed", { timeout: 60_000 }, async () => {
+  const { org, owner } = await orgWithEnrolledOwner(A, sentA, "swap-org");
+  const signedIn = await mfaLogin(A, org.slug, owner.email, owner.password, owner.secret);
+  const challenge = await passwordStep(A, org.slug, owner.email, owner.password);
+
+  // The old secret's code for the NEXT time step: accepted by the window, and later than the
+  // step the replacement is about to record as used.
+  const oldCode = codeFor(owner.secret, 1);
+  const hold = holdQuery(/UPDATE mfa_challenges SET consumed_at[\s\S]*expires_at/);
+  let newSecret: string;
+  try {
+    const verifying = verify(A, org.slug, challenge, { code: oldCode });
+    await hold.reachedBy(verifying); // the code has been matched against the old secret
+    const start = await startTotp(A, signedIn);
+    assert.equal(start.statusCode, 200, start.body);
+    newSecret = start.json().secret as string;
+    assert.equal((await confirmTotp(A, signedIn, codeFor(newSecret))).statusCode, 200);
+    hold.release();
+    const res = await verifying;
+    expectError(res, 401, "mfa_verification_failed");
+    assert.equal(cookieFrom(res.headers["set-cookie"], "sid"), undefined);
+  } finally {
+    hold.release();
+  }
+  assert.equal(await liveSessions(org.tenantId, owner.userId), 1, "only the session that made the replacement");
+  // The old secret is finished; the new one works.
+  const again = await passwordStep(A, org.slug, owner.email, owner.password);
+  advance(60);
+  expectError(await verify(A, org.slug, again, { code: codeFor(owner.secret) }), 401, "mfa_verification_failed");
+  assert.equal((await mfaLogin(A, org.slug, owner.email, owner.password, newSecret)).scope, "full");
+});
