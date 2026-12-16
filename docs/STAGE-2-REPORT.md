@@ -13,7 +13,7 @@ request from `stage-2` to `main` is open for the owner to review.
 | Check | Result |
 |---|---|
 | `npm test`: unit tests (`packages/core/tests`) | Pass |
-| `npm test`: no-outside-calls check | Pass (31 source files, 6 runtime dependencies) |
+| `npm test`: no-outside-calls check | Pass (32 source files, 6 runtime dependencies) |
 | `npm test`: type check | Pass |
 | `npm run test:db`: migrations `001` to `007` | Applied |
 | `npm run test:db`: `db/tests/audit_tamper.sql`, `db/tests/rls_isolation.sql` | Pass |
@@ -524,4 +524,24 @@ change documents only; after the runbook's wording was changed, `r2-1c` was run 
 Earlier in the session, on `67aa42b` (before the second review's decisions), both suites passed
 and CI run 49774564520 on `2da9512` succeeded.
 
-CI on GitHub (`.github/workflows/ci.yml`): CI_PENDING
+CI on GitHub (`.github/workflows/ci.yml`), run 49779673541 on commit `3ba8a48`: success, every
+step. That commit has all the code and tests; the only change after it is this section. The
+whole log (1,448 lines) was read:
+
+| CI step | Output |
+|---|---|
+| Unit tests, no-outside-calls check, type check | "ALL TESTS PASS", "CONFIG TESTS PASS", "NO-OUTSIDE-CALLS CHECK PASSED (32 source files, 6 runtime dependency)" |
+| `npm run test:db`, non-superuser owner | Migrations `001` to `007` applied; both SQL test files passed; 13, 23, 2, 4, 10, 28, 18, 5, 6, 10 and 5 pass, 0 fail, 0 cancelled, 0 skipped |
+| Stage 1 acceptance tests, standalone | 23 of 23 |
+| Stage 2 acceptance tests, standalone | 28 of 28 |
+| `npm run test:db`, superuser owner | The same counts |
+| Migration by an owner that did not create the runtime role | Warned, and applied `001` to `007` |
+| Dependency audit | "found 0 vulnerabilities" |
+
+Warnings in the log, none of them a failure:
+
+- GitHub: `actions/setup-node@v4` targets Node 20, which is deprecated, and is run on Node 24.
+- Node, in `stage2.smtp.test.ts`: "Setting the NODE_TLS_REJECT_UNAUTHORIZED environment variable
+  to '0' makes TLS connections … insecure". The test sets it on purpose, to show that the mail
+  transport still verifies the certificate.
+- Node deprecation notices from the runner's own tooling (`punycode`, `url.parse()`).
