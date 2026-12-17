@@ -37,9 +37,11 @@ the OpenID conformance suite run.
 
 - **Issuer:** `APP_ORIGIN`, the existing public address of the service. It is an origin, so it
   has no path and no trailing slash. One issuer for all organisations.
-- `APP_ORIGIN` must be `https` in `hosted` mode. The existing rule (`https` in staging and
-  production, in both modes) stays. **The exception for `NODE_ENV` `development` and `test`
-  needs the owner's decision (section 15, D-1).**
+- `APP_ORIGIN` must be `https` in `hosted` mode, except with `NODE_ENV` `development` or `test`
+  when its host is `localhost` or `127.0.0.1` (decision D-1, section 15). The existing rule
+  (`https` in staging and production, in both modes) stays.
+- **Start-up guard (D-1):** with `NODE_ENV=test` the service refuses to start unless the issuer's
+  host is `localhost` or `127.0.0.1`. Tested.
 - The library's addresses:
 
 | What | Method and path |
@@ -110,15 +112,19 @@ client credentials or token exchange.
 
 - `allowOmittingSingleRegisteredRedirectUri` is `false`: `redirect_uri` is always required.
 - Every application is registered with `response_modes` `["query"]`, so `form_post` and
-  `fragment` are refused for every client. **The library always lists `form_post` and `fragment`
-  in `response_modes_supported`; there is no switch. Owner's decision needed (section 15, D-2).**
+  `fragment` are refused for every client (`invalid_request`; tested with both). The library
+  always lists `form_post` and `fragment` in `response_modes_supported` and has no switch, so on
+  the discovery route only our layer sets that one field to `["query"]` before the answer leaves
+  (decision D-2, section 15; test 1 checks it).
 - The library's `fetch` is set to a function that refuses every call. Nothing it could fetch is
   ever configured: no client has `jwks_uri`, `sector_identifier_uri`, `logo_uri`, `policy_uri`,
   `tos_uri`, `request_uris` or `backchannel_logout_uri`, and `request_uri` is refused (rule 15).
 - **`offline_access`.** The library follows OpenID Connect Core 11: `offline_access` is dropped
   unless the request also has `prompt=consent`. A product that wants a refresh token sends
-  `scope=openid offline_access …` with `prompt=consent`. No consent page is shown; with a live
-  session the request passes straight through.
+  `scope=openid offline_access …` with `prompt=consent`. Every application is first-party, so
+  that consent is granted automatically and no consent page is ever shown; with a live session
+  the request passes straight through. The demo-product test proves it: a refresh token is issued
+  and no consent page appears (the owner's decision).
 - **The library's cookies:** `_interaction`, `_interaction_resume`, `_session` (the library's
   names), `HttpOnly`, `SameSite=Lax`, `Secure` when the scheme is `https`, signed with
   `OIDC_COOKIE_SECRET` (section 2.13). They identify library records only; who is signed in is
@@ -412,10 +418,12 @@ Sign-in pages and the new JSON routes use the stage 1 conventions. JSON codes ad
 
 - Compared by exact string, by the library. Stored exactly as given.
 - An absolute URL, `https`. Exceptions: `http://localhost:{port}` and `http://127.0.0.1:{port}`
-  with any path, allowed when `DEPLOYMENT_MODE` is `local` or `NODE_ENV` is `development`.
-  **Whether `NODE_ENV=test` is allowed too needs the owner's decision (section 15, D-1).**
-- Refused: a fragment, a `*` anywhere, a user name or password in the address, anything that is
-  not a URL. Checked by the operator command before anything is stored.
+  with any path and an explicit port, allowed when `DEPLOYMENT_MODE` is `local` or `NODE_ENV` is
+  `development` or `test` (decision D-1). Nothing else over `http`, and no other scheme.
+- Refused: a fragment, a `*` anywhere, a user name or password in the address, white space, a
+  control character or a backslash, an address with an empty host (judged on the string as
+  given), anything that is not an absolute URL. Checked by the operator command before anything
+  is stored (`packages/core/src/redirect-uri.ts`, with its own unit tests).
 - At most 20 of each per application.
 
 ### 3.3 Secrets
@@ -464,8 +472,8 @@ The library's discovery document. `issuer` equals `APP_ORIGIN`. Advertised:
 four scopes; `acr_values_supported` the two values; `id_token_signing_alg_values_supported`
 `["RS256"]`; `subject_types_supported` `["public"]`; `claims_supported`;
 `claims_parameter_supported` `false`; `request_uri_parameter_supported` `false`;
-`authorization_response_iss_parameter_supported` `true`. `response_modes_supported`: section
-15, D-2. Nothing that is off is advertised (test 1).
+`authorization_response_iss_parameter_supported` `true`; `response_modes_supported` `["query"]`
+(decision D-2). Nothing that is off is advertised (test 1).
 
 No audit event.
 
@@ -791,6 +799,27 @@ that already exists, `keys init` with keys present, `rotate-secret` on a `public
 write the same action with outcome `failure` and `metadata.reason`, when the database can be
 reached. Secrets and private keys never appear in an event, a log or an error message.
 
+As built (decision 90):
+
+- `metadata.reason` values: `bad_arguments`, `address_refused`, `exists`, `unknown_application`,
+  `unknown_organisation`, `public_application`, `role_exists`, `unknown_role`, `keys_present`,
+  `no_active_key`, and `error` for anything unexpected.
+- A failure of `iam app enable` or `iam app revoke` goes to the organisation's chain when the
+  organisation exists, and to the operator chain when it does not (there is no chain to write to).
+- An unknown sub-command names no action: it prints the usage and writes no event.
+- Without `MIGRATION_DATABASE_URL` the commands refuse before touching the database, so nothing is
+  audited. Pointed at the runtime role, the database refuses the change (`permission denied`) and
+  the runtime role cannot write the failure event either.
+- `iam app enable` on an organisation that already has the application, and `iam app revoke` on
+  one that does not, succeed and change nothing (`metadata.already_enabled`,
+  `metadata.was_enabled`).
+- `iam app disable` also deletes every library record (grant, code, token) whose client is the
+  application (`metadata.records_removed`), so its sign-ins stop at once in the database, not only
+  at the next client lookup.
+- Success metadata: `create` has `application`, `type`, `require_mfa`, `redirect_uris` and
+  `post_logout_uris` (counts); `list` and `keys list` have `count`; the others name the
+  `application` (and `role`).
+
 ### 8.1 iam prune (decision A-4)
 
 Deletes, in every organisation:
@@ -801,9 +830,9 @@ Deletes, in every organisation:
 | `sessions` | revoked, or past their absolute or idle expiry, more than 1 hour ago |
 | `mfa_challenges` | expired or consumed more than 1 hour ago |
 | `password_reset_tokens`, `email_verification_tokens` | used or expired more than 1 hour ago |
-| `invitations` | accepted, revoked or expired more than 1 hour ago **(verified at build against the table's columns)** |
+| `invitations` | accepted or expired more than 1 hour ago (verified at build: there is no revoked state; revoking an invitation deletes its row) |
 | `mfa_pending_enrollments` | expired more than 1 hour ago |
-| `rate_limits` | whose window ended more than 1 hour ago (the longest window is 24 hours) |
+| `rate_limits` | whose window ended more than 1 hour ago: the window start is more than 25 hours ago (the longest window is 24 hours, and the table does not store each bucket's window) |
 
 Never `audit_events`, `platform_audit_events` or their chain heads. The hour of grace covers
 clock differences between servers. One `platform.prune` event with the count per table, nothing
@@ -965,7 +994,7 @@ Each is also recorded in `docs/DECISIONS.md`.
 | A-10 | No change: an admin without a second factor is still emailed about blocks | stage 2 section 2.11 |
 | Reset link for an account with no password | No change now. Recorded for the passkey stage: anyone who controls the mailbox can give a password-less account a password | 16 |
 
-## 15. Needs the owner's decision before the build
+## 15. The owner's decisions before the build (D-1 and D-2, both approved)
 
 **D-1. Plain `http` for the issuer and redirect addresses in tests.** The brief: the issuer must
 be `https` in `hosted` mode, and `http://localhost` redirect addresses are allowed only in
@@ -975,6 +1004,9 @@ driven over plain HTTP. As written, the end-to-end tests cannot run. **Proposal:
 `NODE_ENV=test` like `development` for both rules, and in `hosted` mode accept an `http` issuer
 only when `NODE_ENV` is `development` or `test` and the host is `localhost` or `127.0.0.1`.
 Staging and production keep requiring `https`, in both modes, as today.
+**Decided:** approved, for the hosts `localhost` and `127.0.0.1` only, with a start-up guard:
+with `NODE_ENV=test` the service refuses to start unless the issuer's host is `localhost` or
+`127.0.0.1`; the guard is tested. Decision 88.
 
 **D-2. `form_post` and `fragment` in the discovery document.** Rule 14: nothing that is off may be
 advertised. The library always writes `response_modes_supported: ["form_post","fragment","query"]`
@@ -983,7 +1015,9 @@ and has no setting to change it. Every application is registered with `response_
 advertisement is wrong. `form_post` would also render a page with a script. **Proposal:** on the
 discovery route only, our layer replaces that one field with `["query"]` before the answer
 leaves; test 1 checks it. The alternative is to leave the field as the library writes it and
-record the departure from rule 14.
+record the departure from rule 14. **Decided:** approved, on the discovery route only; test 1
+checks the field, and a test proves that `response_mode=form_post` and `response_mode=fragment`
+are refused. Decision 89.
 
 ## 16. Open, not built
 

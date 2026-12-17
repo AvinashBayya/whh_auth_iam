@@ -85,7 +85,9 @@ docs/              decisions, API contracts, stage reports, runbooks, original r
    `findTenantBySlug()`, `hasAnyTenant()`, `isDbReady()`, `rateLimitHit()`, the
    `auth_session_lookup()` call and the organisation status check inside `withAuth()`, and the
    `auth_challenge_lookup()` call in `findChallenge()`. `recordAudit()` opens its own transaction
-   and sets the organisation the same way `withTenant()` does.
+   and sets the organisation the same way `withTenant()` does. The operator commands for
+   applications, signing keys and prune (stage 3) connect as the database owner role with
+   `connectAsOwner()`, never with the pool, and never in the server.
 2. Tenant isolation tests pass before any feature is merged.
 3. Secrets never appear in code, logs, audit metadata or chat.
 4. No outbound network calls without an approved line. See `scripts/check-no-egress.mjs`.

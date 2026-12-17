@@ -4,16 +4,23 @@
 //   iam bootstrap --org-name <name> --slug <slug> --email <owner email>
 //   iam recover-owner --slug <slug> [--email <owner email>]
 //   iam unlock-user --slug <slug> --email <email>
+//   iam app …, iam keys …, iam prune     stage 3 operator commands (owner role; see their files)
 import { loadConfig } from "../../../../packages/core/src/config.ts";
 import { pool } from "../db/tenant-db.ts";
 import { parseBootstrapArgs, runBootstrap } from "./bootstrap.ts";
 import { parseRecoverOwnerArgs, runRecoverOwner } from "./recover-owner.ts";
 import { parseUnlockUserArgs, runUnlockUser } from "./unlock-user.ts";
+import { APP_USAGE, runAppCommand } from "./applications.ts";
+import { KEYS_USAGE, runKeysCommand } from "./keys.ts";
+import { runPruneCommand } from "./prune.ts";
 
 const USAGE = `Usage:
   iam bootstrap --org-name <name> --slug <slug> --email <owner email>
   iam recover-owner --slug <slug> [--email <owner email>]
-  iam unlock-user --slug <slug> --email <email>`;
+  iam unlock-user --slug <slug> --email <email>
+${APP_USAGE.replace("Usage:\n", "")}
+${KEYS_USAGE.replace("Usage:\n", "")}
+  iam prune`;
 
 async function main(argv: string[]): Promise<void> {
   const [command, ...rest] = argv;
@@ -43,6 +50,14 @@ async function main(argv: string[]): Promise<void> {
       `One-time password reset link for ${res.email} (valid until ${res.expiresAt.toISOString()}, usable once):\n${res.resetLink}\n` +
       "Nothing else was changed. The user sets a new password with it and still needs their second sign-in step.",
     );
+    return;
+  }
+  // Stage 3 operator commands: one line of result (or a short list), or one line of error.
+  const operator: Record<string, (args: string[], cfg: ReturnType<typeof loadConfig>) => Promise<string[]>> = {
+    app: runAppCommand, keys: runKeysCommand, prune: runPruneCommand,
+  };
+  if (command !== undefined && Object.hasOwn(operator, command)) {
+    for (const line of await operator[command]!(rest, loadConfig(process.env))) console.log(line);
     return;
   }
   throw new Error(USAGE);

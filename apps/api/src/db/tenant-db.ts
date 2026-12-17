@@ -155,6 +155,18 @@ export async function hasAnyTenant(): Promise<boolean> {
   return r.rows[0]?.exists === true;
 }
 
+/**
+ * A connection as the database OWNER role, for the stage 3 operator commands only (cli/operator.ts):
+ * applications, signing keys and prune change tables the runtime role may only read
+ * (docs/api/stage-3-contract.md section 3.4). Not pooled; the caller ends it. Never used by the
+ * server.
+ */
+export async function connectAsOwner(connectionString: string): Promise<pg.Client> {
+  const client = new pg.Client({ connectionString });
+  await client.connect();
+  return client;
+}
+
 /** Database readiness probe for GET /readyz. */
 export async function isDbReady(): Promise<boolean> {
   try {
