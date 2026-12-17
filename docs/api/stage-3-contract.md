@@ -273,11 +273,18 @@ Whether `email` and `email_verified` also appear in the ID token follows the lib
   usable for products (section 2.4, conditions 1 to 4). Records that have been consumed are
   returned, marked consumed: the library needs them to detect a second use and revoke what the
   first use produced.
-- **Row level security mode:** enabled, not forced, like `sessions` and `mfa_challenges`, with the
-  standard tenant policy. Why: almost every lookup happens before an organisation is known (by
-  code, by token, by cookie), and records made before sign-in (an interaction, a library session)
-  have no organisation yet. The functions, owned by the migration owner, do those lookups; the
-  runtime role cannot read or write the table directly at all.
+- **Row level security mode (decision 87):** enabled and forced, with the standard tenant policy,
+  like every other tenant table, plus a second policy for the migration owner only that sees
+  every row. Why the second policy: almost every lookup happens before an organisation is known
+  (by code, by token, by cookie), and records made before sign-in (an interaction, a library
+  session) have no organisation yet. The functions, owned by the migration owner, do those
+  lookups; the runtime role cannot read or write the table directly at all.
+- **Live** (the functions' rule): not expired, and: an interaction always; a library session when
+  it has no user yet or its service session is usable for products; a grant when its service
+  session is usable for products; a code or token when its grant is live. A code or token takes
+  its organisation, user and service session from its grant when it is stored; a library session
+  or grant is linked to the service session the request was made with, and only if that session
+  belongs to the user the record names.
 - **Consuming** an authorization code or a refresh token is one guarded statement:
   `UPDATE … SET consumed_at = now() WHERE kind = $1 AND id_hash = $2 AND consumed_at IS NULL`.
   When it changes no row, the adapter answers the library with `invalid_grant`. Of 16 concurrent
@@ -835,17 +842,21 @@ New migrations only. No applied migration is edited.
 | `applications`, `application_redirect_uris`, `application_secrets`, `application_roles`, `signing_keys` | no | none (platform-wide) | `SELECT` only |
 | `application_entitlements` | yes (`tenant_id`) | enabled, forced, standard policy | `SELECT` only |
 | `user_application_roles` | yes: `tenant_id`, composite foreign keys to `users` and to `application_entitlements` (cascade), and to `application_roles` (cascade) | enabled, forced, standard policy | `SELECT`, `INSERT`, `DELETE` |
-| `oidc_records` | rows tied to a user carry `tenant_id` | enabled, not forced (section 2.8) | none; `EXECUTE` on its functions |
+| `oidc_records` | rows tied to a user carry `tenant_id` | enabled, forced, standard policy, plus a policy for the migration owner (section 2.8, decision 87) | none; `EXECUTE` on its functions |
 | `platform_audit_events`, `platform_audit_chain_head` | no | none | none |
 
-- `user_application_roles` and `application_entitlements` are in the coverage check of
-  `db/tests/rls_isolation.sql`. `oidc_records` is checked there as "enabled, not forced", like
-  `sessions`.
-- `db/tests/audit_tamper.sql` covers the operator chain: an edited, deleted or reordered row is
-  found by `platform_audit_verify_chain()`, and `UPDATE`, `DELETE` and `TRUNCATE` are refused.
-- New `db/tests/operator_only.sql`: as `iam_app`, every `INSERT`, `UPDATE` and `DELETE` on the
-  application tables and `signing_keys` fails, and so does any direct access to `oidc_records`
-  and the operator chain.
+- `user_application_roles`, `application_entitlements` and `oidc_records` are in the structural
+  check of `db/tests/rls_isolation.sql` (every table with a `tenant_id` column enabled and
+  forced), which covers them unchanged. Their behaviour (no context: nothing; one organisation
+  never sees, writes or deletes another's rows; an assignment cannot outlive its entitlement or
+  its role key; the token functions' liveness, single-use consume and revocation) is tested in
+  the new `db/tests/stage3_tables.sql`.
+- The operator chain is tested in the new `db/tests/platform_audit_tamper.sql`: an edited, removed
+  or reordered row is found by `platform_audit_verify_chain()`, and `UPDATE`, `DELETE` and
+  `TRUNCATE` are refused. `db/tests/audit_tamper.sql` is unchanged.
+- New `db/tests/operator_only.sql`: as `iam_app`, every `INSERT`, `UPDATE`, `DELETE` and `TRUNCATE`
+  on the application tables and `signing_keys` fails, and so does any direct access to
+  `oidc_records` and the operator chain.
 
 ## 11. Demo product and integration guide
 
