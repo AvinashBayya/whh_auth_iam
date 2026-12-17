@@ -56,6 +56,8 @@ recovery codes. It refuses to run unless `DEPLOYMENT_MODE=local`. For a hosted d
 `unlock-user` prints a one-time password reset link for a user who cannot receive one by email,
 for example one whose password stopped working after ten wrong codes. It changes nothing else
 and never touches the second factor. It also refuses to run unless `DEPLOYMENT_MODE=local`.
+After a third block in a row, a link the user asks for by email no longer helps: this command,
+or an owner or admin of the organisation (`POST /users/{id}/unlock`), issues the link.
 
 ## Layout
 

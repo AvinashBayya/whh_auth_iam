@@ -175,15 +175,16 @@ Two limits are kept, on the user's row and by the same statements:
 
 Rules:
 
-- Password failures, one-time code failures, recovery code failures, step-up failures and
-  wrong-current-password failures all count toward the per-window lockout.
+- Password failures, one-time code failures at login, recovery code failures and
+  wrong-current-password failures all count toward the per-window lockout. Step-up codes do
+  not, wrong or replayed (section 5).
 - Only a **wrong** second factor **at login** (`POST /t/{slug}/auth/mfa/verify`) counts toward
   the second limit, because only there did a correct password come first. A code that was right
   when it was compared but could not be used (replayed, or overtaken by another request) is
   refused and counts toward the per-window lockout only: it is not a guess, and one right code
   sent many times must not block the account. Wrong passwords do not, so nobody can force a stranger to reset their password. Wrong
   step-up codes do not either: a session cookie is enough to try one, so they say nothing about
-  the password. They count on the session instead (section 5).
+  the password. They count on the session and nowhere else (section 5).
 - **Only a completed second-factor sign-in sets the second count back to zero.** Not a correct
   password, not a successful step-up, not a password change. However many challenges someone who
   knows the password opens, they get at most 10 guesses at the code between two sign-ins of the
@@ -194,25 +195,42 @@ Rules:
 - **The first wrong code tells the user.** A wrong second factor at login means someone entered
   the correct password. The user is sent the "someone has your password" email and
   `auth.password.exposed` is written (failure, `metadata.reason` `wrong_code_after_password`),
-  at most once per account per 24 hours (`users.password_known_notice_at`).
+  at most once per account per 24 hours. **The email is sent after the response has gone out**,
+  with a 10-second timeout, so the answer never waits for the mail server. The 24 hours
+  (`users.password_known_notice_at`) start only when a send has succeeded. If it fails or times
+  out, the next wrong code tries again. While one send is under way no other is started
+  (`users.password_known_notice_claimed_at`, for at most 5 minutes).
 - **The tenth failure in a row means the password is compromised.** It sets
   `users.password_reset_required_at`. From then on, for that account: the password is refused at
   login (`401 invalid_credentials`, no challenge), no second factor is compared at verify or
   step-up (`401 mfa_verification_failed`), and the current password is refused wherever it is
   asked for. The audit reason is `password_reset_required` each time. The request that made the
   tenth failure writes `auth.password.reset_required` (failure, `metadata.reason`
-  `second_factor_failures`, `metadata.failures` 10) and the user is sent the "password reset
-  required" email.
+  `second_factor_failures`, `metadata.failures` 10, `metadata.block` the number of the block,
+  `metadata.unlock_required`) and the user is sent the "password reset required" email. **The
+  organisation's other active owners and admins are emailed too, at every block.**
 - Only a completed password reset by link (`POST /t/{slug}/auth/password/reset`) lifts the
-  block. **It leaves 3 attempts, not 10**: the count is set to 7. A reset of an account that is
-  not blocked leaves its count as it is. An administrator's MFA reset does not lift the block.
-  Sessions that are already open are not ended by it, but they cannot step up.
+  block, and it does not hand back ten attempts. Blocks are counted from one completed
+  second-factor sign-in to the next (`users.second_factor_blocks`):
+  - the reset after the **first** block leaves **3** attempts (the count is set to 7);
+  - the reset after the **second** block leaves **1** (the count is set to 9);
+  - **from the third block on, a link the user asked for by email does not lift the block.**
+    Forgot-password answers `202` as always, sends nothing and leaves any existing link alone.
+    A link that was emailed before the block is refused as `400 invalid_token`; the password
+    is not changed and the link is not used up. Only a link issued by an owner or admin of the
+    organisation (`POST /users/{id}/unlock`, section 7) or by the operator (`iam unlock-user`,
+    `iam recover-owner`, the hosted runbook) lifts it. That reset leaves 1 attempt.
+  `password_reset_tokens.issued_by` records which kind a link is: `email`, `admin` or `operator`.
+- **Only a completed second-factor sign-in sets the count of blocks back to zero.**
+- A reset of an account that is not blocked leaves its count as it is. An administrator's MFA
+  reset does not lift the block. Sessions that are already open are not ended by a block, but
+  they cannot step up.
 - Where email does not work, an operator issues the link: `iam unlock-user` (section 7).
 
 | Bucket | Limit | Config | Over the limit |
 |---|---|---|---|
 | MFA verify, per IP | 20 per minute | `RL_MFA_PER_IP_PER_MIN` | `429` |
-| MFA attempts, per account (verify, step-up, confirm) | 10 per login window | `RL_MFA_PER_ACCOUNT`, `RL_LOGIN_WINDOW_SECONDS` | `429` |
+| MFA attempts, per account (verify and confirm; not step-up) | 10 per login window | `RL_MFA_PER_ACCOUNT`, `RL_LOGIN_WINDOW_SECONDS` | `429` |
 | Forgot password, per IP | 10 per hour | `RL_RESET_PER_IP_PER_HOUR` | `429` |
 | Forgot password, per account | 3 per hour | `RL_RESET_PER_EMAIL_PER_HOUR` | `202` as usual, no email sent |
 | Password reset redemption, per IP | 20 per minute | same as login per IP | `429` |
@@ -230,6 +248,7 @@ connection while its transaction is open.
 | 409 | `mfa_not_enrolled` | The action needs a confirmed enrollment and there is none |
 | 403 | `password_required` | The action needs the password to have been verified on this session in the last 10 minutes; send it again as `current_password` (section 2.6) |
 | 409 | `enrollment_not_pending` | There is no pending enrollment to confirm, or it expired |
+| 409 | `cannot_unlock` | The account is not blocked, is not active, or is in owner recovery (section 7) |
 | 503 | `service_unavailable` | The request lost a deadlock twice. Nothing was changed; `Retry-After: 1` (section 2.12) |
 
 ### 2.10 Responses that carry a secret
@@ -252,8 +271,10 @@ logged and does not fail the request.
 | Recovery code used | A login used a recovery code; says how many remain |
 | Password changed | `POST /me/password` |
 | Password reset | `POST /t/{slug}/auth/password/reset` |
-| Password reset required | The tenth wrong second factor at login in a row (section 2.8). It carries the address of the login page and no token |
-| Someone has your password | The first wrong second factor at login after a correct password; at most once per account per 24 hours (section 2.8). The address of the login page, no token |
+| Password reset required | The tenth wrong second factor at login in a row (section 2.8). It carries the address of the login page and no token. From the third block on it says instead that an owner or admin has to unlock the account |
+| Account blocked | To every other active owner and admin of the organisation, at every block (section 2.8). It names the blocked account's email address and says whether one of them now has to unlock it. No token |
+| Someone has your password | The first wrong second factor at login after a correct password; at most once per account per 24 hours (section 2.8). The address of the login page, no token. Sent after the response; the 24 hours start when it has been sent |
+| Password reset link (unlock) | `POST /users/{id}/unlock`: the same email as for forgot-password, with a one-time link |
 
 The password reset link is `{WEB_ORIGIN}/t/{slug}/reset#token=…`.
 
@@ -543,17 +564,21 @@ Effects: the current session's `mfa_verified_at` is set to now. The code passes 
 statement. Recovery codes are not accepted: the body has no such field. The per-window lock is
 cleared; the count of wrong second factors at login is not (section 2.8).
 
-A wrong code counts toward the per-window lockout and on the session
-(`sessions.step_up_failures`), not toward the ten. **The fifth wrong code on a session revokes
+**A step-up code counts nowhere on the account.** A wrong one counts on the session
+(`sessions.step_up_failures`) and that is its only limit: it does not count toward the
+per-window lockout or toward the ten, and step-up is not in the per-account rate-limit bucket,
+so a session cannot lock its owner out or use up the attempts their sign-in needs. A replayed
+code is refused and counted nowhere. While the account is locked or its password is blocked, no
+step-up code is compared. **The fifth wrong code on a session revokes
 that session** (reason `step_up_failures`); the answer is still `401 mfa_verification_failed`
 and the next request is `401 unauthenticated`. The count is never set back, so a right code in
 between gives a stolen session no new allowance. The user's other sessions are not touched.
 
 Errors: `400 invalid_request`, `401 unauthenticated`, `401 mfa_verification_failed`,
-`403 csrf_failed`, `409 mfa_not_enrolled`, `429 rate_limited`.
+`403 csrf_failed`, `409 mfa_not_enrolled`.
 
 Audit: `auth.step_up` (success); `auth.step_up` (failure, `metadata.reason` `bad_code`,
-`replayed_code`, `locked` or `password_reset_required`); `auth.lockout`; `session.revoked`
+`replayed_code`, `locked` or `password_reset_required`); `session.revoked`
 (success, `metadata.reason` `step_up_failures`, `metadata.failures` 5).
 
 ### POST /me/mfa/recovery-codes/regenerate
@@ -601,10 +626,11 @@ work.
 Errors: `400 invalid_request`, `403 csrf_failed`, `429 rate_limited` (per IP only).
 
 An account in owner recovery (section 7) gets the usual `202` and nothing else: no email, and
-its existing link is neither deleted nor replaced.
+its existing link is neither deleted nor replaced. The same holds for an account whose password
+has been blocked for the third time or more (section 2.8).
 
 Audit: `auth.password.forgot` (success); `auth.password.forgot` (failure, `metadata.reason`
-`unknown_user`, `not_active`, `rate_limited` or `owner_recovery`). An unknown organisation is written to the
+`unknown_user`, `not_active`, `rate_limited`, `owner_recovery` or `unlock_required`). An unknown organisation is written to the
 application log only.
 
 ### POST /t/{slug}/auth/password/reset
@@ -625,7 +651,11 @@ Effects, in one transaction: the user's row is locked, then the token's; the tok
 used and every other unused reset token of the user is deleted; the password hash is replaced;
 **every** session of the user is revoked (reason `password_reset`); the user's open MFA
 challenges are consumed; the per-window lock and `password_reset_required_at` are cleared, and an
-account that was blocked is left 3 second-factor attempts (section 2.8). No session is created. Then the user is emailed.
+account that was blocked is left 3 second-factor attempts after its first block and 1 after any
+later one (section 2.8). No session is created. Then the user is emailed.
+
+After a third block, a link the user asked for by email is refused (`400 invalid_token`) before
+anything is changed; it is not used up.
 
 It never removes, weakens or bypasses MFA: no enrollment, recovery code or policy is touched, and
 the next login still needs the second factor.
@@ -636,8 +666,8 @@ Errors: `400 invalid_request`, `400 invalid_token`, `400 weak_password`, `403 cs
 `429 rate_limited`.
 
 Audit: `auth.password.reset` (success, `metadata.sessions_revoked`); `auth.password.reset`
-(failure, `metadata.reason` `used`, `expired` or `not_active`) when the token belonged to this
-organisation.
+(failure, `metadata.reason` `used`, `expired`, `not_active` or `unlock_required`) when the token
+belonged to this organisation.
 
 ### POST /me/password
 
@@ -716,6 +746,36 @@ Audit: `mfa.reset` (success; actor is the administrator, resource is the target 
 `metadata.target_role`, `metadata.sessions_revoked`); `mfa.reset` (failure, `metadata.reason`
 `self` or `role`, `metadata.target_role`); `auth.step_up.required` (failure).
 
+### POST /users/{id}/unlock
+
+Authenticated. Scope `full`. Permission `user:unlock` (owner, admin). Fresh step-up. No body.
+
+For a colleague whose password is blocked (section 2.8). After a third block this, or the
+operator, is the only way back in.
+
+Order of checks: permission, step-up, then the target. A target that does not exist or belongs
+to another organisation is `404 not_found`. Unlocking yourself is `403 forbidden`. The role
+rules are those of the MFA reset: an admin may unlock a member or an auditor; only an owner may
+unlock an admin or another owner; anything else is `403 forbidden`. A target that is not
+blocked, is not active or is in owner recovery is `409 cannot_unlock`.
+
+A blocked sole owner therefore cannot be unlocked from inside the organisation: that is
+`iam recover-owner` or the hosted runbook.
+
+Response `204`. Effects, in one transaction: the target's unused reset links are deleted and a
+new one is stored (30 minutes, single use, `issued_by` `admin`). Nothing else changes: not the
+password, not the second factor, not the sessions, not the block. Then the link is emailed to
+the target. Using it is a password reset (section 6), which lifts the block and never touches
+the second factor.
+
+Errors: `401 unauthenticated`, `403 csrf_failed`, `403 forbidden`, `403 step_up_required`,
+`404 not_found`, `409 cannot_unlock`.
+
+Audit: `user.unlock` (success; actor is the administrator, resource is the target user,
+`metadata.via` `admin`, `metadata.target_role`, `metadata.block`); `user.unlock` (failure,
+`metadata.reason` `self` or `role`, `metadata.target_role`); `auth.step_up.required` (failure).
+The token is in neither.
+
 ### A user's own MFA
 
 A user cannot remove their own MFA while the organisation's policy requires it
@@ -754,9 +814,11 @@ iam recover-owner --slug acme [--email owner@acme.example]
 No command is built. The manual procedure is `docs/runbooks/owner-recovery.md`. It does by hand,
 as the runtime role, what the command does: it removes the second factor, ends the sessions,
 makes the old password unusable, marks the account as having to enroll, and stores the hash of a
-one-time token (30 minutes) that the operator made. The account is then in owner recovery, with
-the same rules as above. It writes `owner.recover` with `metadata.via` `runbook`. Its SQL is
-executed by acceptance test 24 and by test `r2-1c`.
+one-time token (30 minutes) that the operator made. **The token and its hash are made in a shell
+on the operator's machine; the database is given only the hash.** The token is not a psql
+variable and is in no statement. The account is then in owner recovery, with the same rules as
+above. It writes `owner.recover` with `metadata.via` `runbook`. Its SQL is executed by acceptance
+test 24 and by tests `r2-1c` and `r3-1`.
 
 ### A user who cannot receive a reset link, local mode
 
@@ -769,8 +831,9 @@ iam unlock-user --slug acme --email user@acme.example
 - Stores and prints a one-time password reset link, valid 30 minutes, single use, replacing any
   other unused link of that user. It changes nothing else: not the password, not the second
   factor, not the sessions, not the block.
-- Using the link is an ordinary password reset (section 6): it never touches the second factor,
-  and it lifts a block with 3 attempts left.
+- Using the link is a password reset (section 6): it never touches the second factor. It lifts
+  a block, a third block included, with 3 attempts left after a first block and 1 after any
+  later one.
 - Writes `user.unlock` to the audit log (`metadata.via` `cli`; no actor, the resource is the
   user). The token is not in it.
 
@@ -792,6 +855,9 @@ Migration `005_session_password_time.sql`: `sessions.password_verified_at` (sect
 Migration `006_owner_recovery_enrollment.sql`: `users.mfa_enrollment_required_at` (section 7).
 
 Migration `007_second_review.sql`: `users.password_known_notice_at`, `sessions.step_up_failures`.
+
+Migration `008_third_review.sql`: `users.second_factor_blocks`,
+`users.password_known_notice_claimed_at`, `password_reset_tokens.issued_by` (section 2.8).
 
 No applied migration was edited.
 
@@ -871,6 +937,7 @@ Added after the owner's decisions on the review (section 12). The names are test
 - `apps/api/tests/stage2.smtp.test.ts`: `smtp 1` to `5` (TLS, certificate, refusal to start).
 - `apps/api/tests/stage2.review2.test.ts` (section 13): `r2-1a` to `r2-1c`, `r2-2a`, `r2-2b`,
   `r2-3a`, `r2-3b`, `r2-4`, `unlock 1`, `unlock 2`, `replay`.
+- `apps/api/tests/stage2.review3.test.ts` (section 14): `r3-1`, `r3-2a` to `r3-2e`, `r3-3`, `r3-4`.
 
 ## 10. Choices made while writing this contract
 
@@ -925,3 +992,13 @@ The owner decided each open review finding. What changed in this document:
 | R2-3: step-up failures count on the session, which is revoked at the fifth | 2.8, 5 |
 | R2-4: the unexpected-error handler logs the class of the error only | stage 1 contract, 2.2 |
 | `iam unlock-user` | 7 |
+
+## 14. Changed after the owner's decisions on the third review
+
+| Decision | Where |
+|---|---|
+| R3-1: the hosted runbook gives the database only the hash of the token | 7 |
+| R3-2: 3 attempts after the first block, 1 after the second; from the third, email no longer lifts it; owners and admins are emailed at every block; `POST /users/{id}/unlock` | 2.8, 2.9, 2.11, 6, 7, 8 |
+| R3-3: the warning email is sent after the response; the 24 hours start when it has been sent | 2.8, 2.11 |
+| R3-4: a step-up code counts nowhere on the account and is not in the per-account bucket | 2.8, 5 |
+| R3-5: no action (`docs/DECISIONS.md`, decision 70) | - |
