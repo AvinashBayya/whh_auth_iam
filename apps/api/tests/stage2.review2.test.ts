@@ -5,7 +5,7 @@
 import { after, before, test } from "node:test";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { randomBytes } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -118,7 +118,9 @@ test("r2-1c: the hosted runbook makes the old password unusable, issues the only
   const { org, owner } = await orgWithEnrolledOwner(A, sentA, "runbook-recovery-org");
   const token = randomBytes(32).toString("base64url");
   seen.tokens.add(token);
-  const vars: Record<string, string> = { slug: org.slug, email: owner.email, ticket: "TEST-2", token };
+  // Changed by the owner's decision on the third review (R3-1): the block is given the SHA-256
+  // hash of the token, not the token. This line used to pass `token`.
+  const vars: Record<string, string> = { slug: org.slug, email: owner.email, ticket: "TEST-2", token_hash: createHash("sha256").update(token).digest("hex") };
   const db = await pool.connect();
   try {
     await db.query(block.replace(/:'(\w+)'/g, (_m, name: string) => `'${vars[name].replaceAll("'", "''")}'`));
@@ -196,6 +198,18 @@ test("r2-2b: a password reset lifts the block but leaves 3 attempts; only a comp
   await mfaLogin(A, org.slug, owner.email, owner.password, owner.secret);
   assert.equal((await lockoutState(org.tenantId, owner.userId)).second_factor_failures, 0, "a completed second-factor sign-in clears it");
 
+  // A reset of an account that is not blocked leaves its count as it is.
+  // (Changed by the owner's decision on the third review, R3-2. This check used to come at the
+  // end of the test, after a second block; it is the same check, moved to before the blocks,
+  // because a second reset after a block now leaves 1 attempt and a third block is no longer
+  // lifted by email. Both of those are tested in stage2.review3.test.ts.)
+  await wrongCodes(A, org.slug, owner, 1);
+  await resetByEmail(A, sentA, org.slug, owner.email, NEW_PW_2);
+  assert.deepEqual(await lockoutState(org.tenantId, owner.userId), { second_factor_failures: 1, required: false });
+  await mfaLogin(A, org.slug, owner.email, NEW_PW_2, owner.secret);
+  await resetByEmail(A, sentA, org.slug, owner.email, owner.password);
+  advance(901);
+
   // Ten wrong codes: blocked.
   for (const n of [4, 4, 2]) { await wrongCodes(A, org.slug, owner, n); advance(901); }
   assert.deepEqual(await lockoutState(org.tenantId, owner.userId), { second_factor_failures: 10, required: true });
@@ -208,15 +222,14 @@ test("r2-2b: a password reset lifts the block but leaves 3 attempts; only a comp
   expectError(await login(A, org.slug, owner.email, NEW_PW), 401, "invalid_credentials");
   assert.equal(mailsTo(sentA, "password_reset_required", owner.email), 2);
 
-  // A reset of an account that is not blocked leaves its count as it is.
+  // The second reset after a block lifts it again, and leaves 1 attempt. (This used to expect
+  // the count to be left as it was, 3 attempts, on the grounds that the account "was not
+  // blocked": it was.)
   advance(901);
   await resetByEmail(A, sentA, org.slug, owner.email, NEW_PW_2);
-  await wrongCodes(A, org.slug, owner, 1, NEW_PW_2);
-  advance(901);
-  await resetByEmail(A, sentA, org.slug, owner.email, NEW_PW);
-  assert.deepEqual(await lockoutState(org.tenantId, owner.userId), { second_factor_failures: 8, required: false });
+  assert.deepEqual(await lockoutState(org.tenantId, owner.userId), { second_factor_failures: 9, required: false });
   // The account holder, with the right code, signs in and the count is gone.
-  await mfaLogin(A, org.slug, owner.email, NEW_PW, owner.secret);
+  await mfaLogin(A, org.slug, owner.email, NEW_PW_2, owner.secret);
   assert.deepEqual(await lockoutState(org.tenantId, owner.userId), { second_factor_failures: 0, required: false });
 });
 

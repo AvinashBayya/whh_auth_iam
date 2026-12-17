@@ -39,6 +39,7 @@ import {
 
 const NEW_PW = "fresh-lantern-velvet-harbour-31";
 const WRONG_PW = "wrong-password-never-right-83521";
+const UNLOCK_PW = "unlocked-lantern-copper-harbour-58";
 /** The mail relay's password in the local-mode app. No email is sent with it; it must never be logged. */
 const RELAY_PW = randomBytes(18).toString("base64url");
 
@@ -93,6 +94,8 @@ const FULL_ONLY: Record<string, { payload?: Record<string, unknown> }> = {
   "DELETE /invitations/:id": {},
   "GET /users": {},
   "POST /users/:id/mfa/reset": {},
+  // Added with the endpoint (third review of stage 2, R3-2).
+  "POST /users/:id/unlock": {},
 };
 
 const urlOf = (route: string, slug = "no-such-org"): { method: string; url: string } => {
@@ -470,6 +473,15 @@ test("M-3: with the logger on, every endpoint succeeds at least once, and no sec
   const admin = await loginSession(A, org.slug, "admin@tour-org.test", ALT_PW);
   const adminFactor = await enroll(A, admin);
   assert.equal((await A.inject({ method: "POST", url: `/users/${adminFactor.session.userId}/mfa/reset`, headers: sess(owner, false) })).statusCode, 204);
+
+  // An administrator unlocks a colleague whose password is blocked. (Added with the endpoint,
+  // third review of stage 2, R3-2. The block is written directly; how an account gets there is
+  // tested in stage2.review3.test.ts.) The link that is emailed is used, so its token is scanned for.
+  await rows(org.tenantId, "UPDATE users SET password_reset_required_at = $3, second_factor_failures = 10, second_factor_blocks = 3 WHERE tenant_id = $1 AND id = $2",
+    [org.tenantId, adminFactor.session.userId, clock()]);
+  assert.equal((await A.inject({ method: "POST", url: `/users/${adminFactor.session.userId}/unlock`, headers: sess(owner, false) })).statusCode, 204);
+  const unlockToken = sentA.findLast((m) => m.kind === "password_reset" && m.to === "admin@tour-org.test")!.token!;
+  assert.equal((await A.inject({ method: "POST", url: `/t/${org.slug}/auth/password/reset`, headers: json, payload: { token: unlockToken, password: UNLOCK_PW } })).statusCode, 200);
 
   // Password: change it, forget it, reset it. Then the two-step login.
   const changed = await A.inject({ method: "POST", url: "/me/password", headers: sess(owner), payload: { current_password: org.ownerPassword, new_password: NEW_PW } });

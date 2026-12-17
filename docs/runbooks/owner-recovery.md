@@ -53,30 +53,41 @@ needs the service owner's approval in the ticket.
 
 ## Steps
 
-Connect to the production database **as the runtime role** (`iam_app`), not as the owner role or
-a superuser. Row level security then confines the session to the one organisation named below,
-whatever is typed.
+The link's token is made on the operator's machine and **never leaves it except inside the
+link**. The database is given only its SHA-256 hash, which is all it ever stores. The token is
+not typed into psql, is not a psql variable and is in no statement, so it cannot reach the
+database server's log or psql's history. (Earlier versions of this runbook passed the token
+itself; that was finding R3-1 of the third review.)
 
-Set the four values, then run the block as one piece. It is one transaction: if anything is
-wrong (unknown slug, no such active owner, a token that is too short) it stops with an error and
-changes nothing.
+**1. In a shell on the operator's machine**, make the token and its hash. Do not type a token by
+hand and do not reuse one.
 
-The token is made here, on the operator's machine, and is never stored: the database keeps only
-its hash. Do not type one by hand and do not reuse one.
+```sh
+token=$(openssl rand -base64 32 | tr '+/' '-_' | tr -d '=\n')
+token_hash=$(printf '%s' "$token" | openssl dgst -sha256 -r | cut -d' ' -f1)
+echo "$token_hash"
+```
 
-**A token is for one run only.** psql puts the token into the text of the statements it sends, so
-a run that fails can leave it in the database server's log. After any run that stopped with an
-error, make a new token with the `\set token` line before running the block again. (A server
-that logs every statement records the token on a successful run too; see the open item in
-`docs/DECISIONS.md`.)
+The last line prints 64 characters, `0-9` and `a-f`. That is the hash; it is not secret. Keep
+this shell open: the token exists only in it.
+
+**2. In psql**, connected to the production database **as the runtime role** (`iam_app`), not as
+the owner role or a superuser. Row level security then confines the session to the one
+organisation named below, whatever is typed.
+
+Set the four values. `token_hash` is the 64 characters printed in step 1. (Left as it is below,
+the block stops and changes nothing.)
 
 ```
 \set ON_ERROR_STOP on
 \set slug 'acme'
 \set email 'owner@acme.example'
 \set ticket 'OPS-1234'
-\set token `openssl rand -base64 32 | tr '+/' '-_' | tr -d '=\n'`
+\set token_hash 'paste-the-64-characters-from-step-1-here'
 ```
+
+Then run the block as one piece. It is one transaction: if anything is wrong (unknown slug, no
+such active owner, something that is not a hash) it stops with an error and changes nothing.
 
 ```sql
 BEGIN;
@@ -86,7 +97,7 @@ SELECT set_config('recovery.user_id',
          (SELECT id::text FROM users
            WHERE tenant_id = current_setting('app.tenant_id')::uuid
              AND role = 'owner' AND status = 'active' AND email = :'email'), true);
-SELECT 1 / (length(:'token') >= 43)::int AS token_is_long_enough;
+SELECT 1 / (:'token_hash' ~ '^[0-9a-f]{64}$')::int AS token_hash_is_a_sha256_hash;
 
 UPDATE users SET password_hash = NULL, mfa_enrollment_required_at = now(), updated_at = now()
  WHERE tenant_id = current_setting('app.tenant_id')::uuid AND id = current_setting('recovery.user_id')::uuid;
@@ -99,9 +110,9 @@ DELETE FROM recovery_codes
 DELETE FROM password_reset_tokens
  WHERE tenant_id = current_setting('app.tenant_id')::uuid AND user_id = current_setting('recovery.user_id')::uuid
    AND used_at IS NULL;
-INSERT INTO password_reset_tokens (tenant_id, user_id, token_hash, expires_at)
+INSERT INTO password_reset_tokens (tenant_id, user_id, token_hash, expires_at, issued_by)
 VALUES (current_setting('app.tenant_id')::uuid, current_setting('recovery.user_id')::uuid,
-        sha256(convert_to(:'token', 'UTF8')), now() + interval '30 minutes');
+        decode(:'token_hash', 'hex'), now() + interval '30 minutes', 'operator');
 UPDATE sessions SET revoked_at = now(), revoked_reason = 'owner_recovery'
  WHERE tenant_id = current_setting('app.tenant_id')::uuid AND user_id = current_setting('recovery.user_id')::uuid
    AND revoked_at IS NULL;
@@ -117,21 +128,25 @@ SELECT audit_verify_chain() AS must_be_null;
 COMMIT;
 ```
 
-Then print the link, once, and close the session so the token does not stay in its history:
-
-```
-\echo https://<the web address of the service>/t/:slug/reset#token=:token
-```
-
-The second person checks, before the session is closed:
+The second person checks, before psql is closed:
 
 - no statement reported an error, and the transaction committed;
 - `must_be_null` came back empty (the audit chain still verifies).
 
+**3. Back in the shell of step 1**, print the link, once, then forget the token:
+
+```sh
+echo "https://<the web address of the service>/t/acme/reset#token=$token"
+unset token token_hash
+```
+
+Replace `acme` with the organisation's slug. Close that shell when the link has been handed
+over.
+
 The SQL block is executed, exactly as written here, by acceptance test 24
-(`apps/api/tests/stage2.acceptance.test.ts`) and by test `r2-1c`
-(`apps/api/tests/stage2.review2.test.ts`), so it cannot drift from the schema unnoticed. If you
-change it, run the tests.
+(`apps/api/tests/stage2.acceptance.test.ts`) and by tests `r2-1c` and `r3-1`
+(`apps/api/tests/stage2.review2.test.ts`, `stage2.review3.test.ts`), so it cannot drift from the
+schema unnoticed. If you change it, run the tests.
 
 ## Afterwards
 
@@ -140,17 +155,19 @@ change it, run the tests.
 2. The owner sets a new password with the link and logs in. Their first session can only set up
    an authenticator app. Ask them to confirm when it is done and to store the new recovery
    codes. Until then the account stays in recovery.
-3. If the link ran out before it was used, run the procedure again with a new token.
+3. If the link ran out before it was used, run the procedure again from step 1, with a new token.
 4. Close the ticket with: who asked, how they were verified, who ran and who checked the steps,
    the time, and the organisation slug. Do not put any secret, code, token or link in the ticket.
 
 ## If something looks wrong
 
-- The block stops with `division by zero`: the token is missing or too short. Nothing was
-  changed. Make a new one with the `\set token` line above.
+- The block stops with `division by zero`: `token_hash` is not 64 characters of `0-9` and `a-f`.
+  Nothing was changed. Set it again from the output of step 1. If what was pasted was the token
+  itself, it has now been sent to the database: throw it away and start again from step 1.
 - The block stops with `invalid input syntax for type uuid: ""`: the slug or the email did not
-  match one active organisation and one active owner. Nothing was changed. Check the values, make
-  a new token, and run it again; do not edit the block to force it through.
+  match one active organisation and one active owner. Nothing was changed. Check the values and
+  run it again; do not edit the block to force it through. The same hash can be used again: it
+  is not secret.
 - `must_be_null` shows a number: the audit chain of that organisation does not verify from that
   sequence number on. Roll back if the transaction is still open, and escalate; this is an
   incident in its own right.

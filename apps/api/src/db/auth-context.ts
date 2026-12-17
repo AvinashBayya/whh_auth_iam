@@ -95,8 +95,8 @@ export async function findChallenge(rawToken: string | undefined): Promise<Login
 // Authorization = static role -> permission map (deny by default) + explicit object-ownership checks.
 export const PERMISSIONS: Record<Role, ReadonlySet<string>> = {
   owner:   new Set(["tenant:manage", "user:read", "user:invite", "user:update", "user:disable", "role:assign",
-                    "mfa:read:any", "mfa:reset:any", "audit:read", "oidc:manage", "policy:update"]),
-  admin:   new Set(["user:read", "user:invite", "user:update", "user:disable", "mfa:read:any", "mfa:reset:any",
+                    "user:unlock", "mfa:read:any", "mfa:reset:any", "audit:read", "oidc:manage", "policy:update"]),
+  admin:   new Set(["user:read", "user:invite", "user:update", "user:disable", "user:unlock", "mfa:read:any", "mfa:reset:any",
                     "audit:read", "oidc:manage", "policy:update"]),
   member:  new Set([]), // own-account actions are checked by object ownership, not by role
   auditor: new Set(["user:read", "audit:read"]),

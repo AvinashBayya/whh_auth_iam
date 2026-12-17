@@ -3,6 +3,7 @@ import { serializerCompiler, validatorCompiler } from "fastify-type-provider-zod
 import type { AppConfig } from "../../../packages/core/src/config.ts";
 import { completeMailer, createMailer, type Mailer, type SecurityMailer } from "./email/mailer.ts";
 import { errorHandler } from "./http/errors.ts";
+import type { AfterResponseTask, Timeout } from "./http/guards.ts";
 import { authRoutes } from "./routes/auth.ts";
 import { healthRoutes } from "./routes/health.ts";
 import { invitationRoutes } from "./routes/invitations.ts";
@@ -28,6 +29,14 @@ export type BuildAppOptions = {
    * when NODE_ENV=test. This only adds a log destination; it changes no behaviour.
    */
   logStream?: NodeJS.WritableStream;
+  /** The timer behind the send timeout of after-response email. Defaults to setTimeout; tests inject their own. */
+  timeout?: Timeout;
+};
+
+const systemTimeout: Timeout = (ms) => {
+  let handle: NodeJS.Timeout | undefined;
+  const promise = new Promise<void>((resolve) => { handle = setTimeout(resolve, ms); handle.unref(); });
+  return { promise, cancel: () => clearTimeout(handle) };
 };
 
 export async function buildApp(opts: BuildAppOptions) {
@@ -91,6 +100,26 @@ export async function buildApp(opts: BuildAppOptions) {
       }
     }
   });
+
+  // Work that must not delay an answer (guards.ts, announcePasswordKnown) is queued on the
+  // request and started here, once the response has been sent. Each task catches its own errors.
+  const timeout = opts.timeout ?? systemTimeout;
+  const background = new Set<Promise<void>>();
+  app.decorateRequest("afterResponse", null);
+  app.addHook("onResponse", (req, _reply, done) => {
+    for (const task of req.afterResponse ?? []) {
+      const running: Promise<void> = (async (t: AfterResponseTask) => t({ timeout }))(task)
+        .catch((err: unknown) => { req.log.error({ event: "background.failed", err: { name: (err as Error)?.name } }, "after-response work failed"); })
+        .finally(() => { background.delete(running); });
+      background.add(running);
+    }
+    done();
+  });
+  app.decorate("backgroundIdle", async () => {
+    while (background.size > 0) await Promise.allSettled([...background]);
+  });
+  // The process does not go away underneath an email that is being sent.
+  app.addHook("onClose", async () => { await app.backgroundIdle(); });
 
   await app.register(healthRoutes);
   await app.register(signupRoutes({ config: cfg, mailer, blocklist }));

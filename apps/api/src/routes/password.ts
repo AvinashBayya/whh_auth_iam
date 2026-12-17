@@ -20,7 +20,10 @@ import {
   changePasswordBodySchema, forgotPasswordBodySchema, pathSlugParamsSchema, verifyBodySchema,
 } from "../http/schemas.ts";
 import type { Clock } from "../security/clock.ts";
-import { clearAuthFailuresInTx, passwordResetCompletedInTx, reserveAuthAttempt } from "../security/lockout.ts";
+import {
+  clearAuthFailuresInTx, passwordResetCompletedInTx, reserveAuthAttempt, resetLinkMayBeUsedInTx, unlockRequiredInTx,
+  type ResetLinkIssuer,
+} from "../security/lockout.ts";
 import { hashPassword, validatePasswordPolicy, verifyPassword } from "../security/passwords.ts";
 
 export const PASSWORD_RESET_TTL_SECONDS = 1800;
@@ -33,12 +36,14 @@ export type PasswordDeps = {
   clock: Clock;
 };
 
+type ResetTokenFailureReason = "used" | "expired" | "not_active" | "unlock_required";
+
 class ResetTokenFailure extends Error {
   userId: string;
   tokenId: string;
-  reason: "used" | "expired" | "not_active";
+  reason: ResetTokenFailureReason;
 
-  constructor(userId: string, tokenId: string, reason: "used" | "expired" | "not_active") {
+  constructor(userId: string, tokenId: string, reason: ResetTokenFailureReason) {
     super("invalid_token");
     this.userId = userId;
     this.tokenId = tokenId;
@@ -95,6 +100,11 @@ export function passwordRoutes(deps: PasswordDeps): FastifyPluginAsyncZod {
           // nothing: no link is sent, and the operator's link is neither deleted nor replaced.
           // Only `iam recover-owner`, or the hosted runbook, issues another (second review, R2-1).
           if (user.in_recovery) return { sent: false as const, reason: "owner_recovery", userId: user.id };
+          // The password has been blocked for the third time (or more) with no completed
+          // second-factor sign-in in between. Email no longer lifts that: no link is sent, and a
+          // link issued by an owner, an admin or the operator is neither deleted nor replaced
+          // (third review, R3-2).
+          if (await unlockRequiredInTx(db, tenant.id, user.id)) return { sent: false as const, reason: "unlock_required", userId: user.id };
           if (!underLimit) return { sent: false as const, reason: "rate_limited", userId: user.id };
 
           // One live token per user: asking again replaces the previous link.
@@ -165,8 +175,8 @@ export function passwordRoutes(deps: PasswordDeps): FastifyPluginAsyncZod {
               )).rows[0];
               // Read again under the lock: the token may have been used or deleted while this
               // request waited its turn.
-              const tok = (await db.query<{ id: string; expires_at: Date; used_at: Date | null }>(
-                `SELECT id, expires_at, used_at FROM password_reset_tokens
+              const tok = (await db.query<{ id: string; expires_at: Date; used_at: Date | null; issued_by: ResetLinkIssuer }>(
+                `SELECT id, expires_at, used_at, issued_by FROM password_reset_tokens
                   WHERE tenant_id = $1 AND token_hash = $2 AND user_id = $3
                   FOR UPDATE`,
                 [tenant.id, tokenHash, found.user_id],
@@ -176,6 +186,11 @@ export function passwordRoutes(deps: PasswordDeps): FastifyPluginAsyncZod {
               if (row.used_at !== null) throw new ResetTokenFailure(row.user_id, row.id, "used");
               if (row.expires_at.getTime() <= now.getTime()) throw new ResetTokenFailure(row.user_id, row.id, "expired");
               if (row.status !== "active") throw new ResetTokenFailure(row.user_id, row.id, "not_active");
+              // After a third block, a link the user asked for by email opens nothing: the
+              // answer is the one for any link that does not work, and the link is not used up.
+              if (!(await resetLinkMayBeUsedInTx(db, tenant.id, row.user_id, row.issued_by))) {
+                throw new ResetTokenFailure(row.user_id, row.id, "unlock_required");
+              }
 
               // A weak password is refused without using up the token.
               const policyFailure = validatePasswordPolicy(

@@ -79,6 +79,9 @@ export const slugTaken = () =>
 export const alreadyMember = () =>
   new HttpError(409, "already_member", "That email already has an account in this organisation.");
 
+export const cannotUnlock = (message: string) =>
+  new HttpError(409, "cannot_unlock", message);
+
 export const rateLimited = (retryAfterSeconds: number) =>
   new HttpError(429, "rate_limited", "Too many requests. Please try again later.", {
     headers: { "Retry-After": String(Math.max(1, Math.ceil(retryAfterSeconds))) },

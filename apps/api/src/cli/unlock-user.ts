@@ -8,7 +8,9 @@
 // It stores and prints a one-time password reset link (30 minutes, single use) and does nothing
 // else. The password, the second factor, the sessions and the block all stay as they are until
 // the link is used; using it is an ordinary password reset, which never touches the second
-// factor. An account in owner recovery is refused: its link comes from `iam recover-owner`.
+// factor. Unlike a link the user asked for by email, this one also lifts a third block
+// (security/lockout.ts). An account in owner recovery is refused: its link comes from
+// `iam recover-owner`.
 import { randomBytes } from "node:crypto";
 import type { AppConfig } from "../../../../packages/core/src/config.ts";
 import { hashToken } from "../db/auth-context.ts";
@@ -73,7 +75,7 @@ export async function runUnlockUser(
       [tenant.id, u.id],
     );
     await db.query(
-      "INSERT INTO password_reset_tokens (tenant_id, user_id, token_hash, expires_at) VALUES ($1, $2, $3, $4)",
+      "INSERT INTO password_reset_tokens (tenant_id, user_id, token_hash, expires_at, issued_by) VALUES ($1, $2, $3, $4, 'operator')",
       [tenant.id, u.id, hashToken(rawToken), expiresAt],
     );
     // No actor: this was done by whoever operates the server, not by a signed-in user.

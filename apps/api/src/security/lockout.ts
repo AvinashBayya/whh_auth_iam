@@ -17,12 +17,18 @@
 //     and no second factor is checked, until the user completes a password reset by link.
 //     Only a completed second-factor sign-in sets this count back to zero: not a correct
 //     password, not a step-up, not a password change. A password reset lifts the block but
-//     leaves ATTEMPTS_AFTER_RESET attempts, not ten (second review, R2-2).
-//     A wrong code at STEP-UP is not evidence about the password (a session cookie is enough to
-//     try one), so it does not count here; it counts on the session (routes/mfa-auth.ts) and
-//     toward limit 1 (second review, R2-3).
+//     does not hand back ten attempts (second review, R2-2), and each block leaves fewer
+//     (third review, R3-2): the first reset after a block leaves 3 attempts, the second 1. From
+//     the third block on, a link the user asked for by email no longer lifts the block: only a
+//     link issued by an owner or admin of the organisation, or by the operator, does. That
+//     history too is forgotten only by a completed second-factor sign-in.
 //     The first wrong login code that follows a correct password is reported to the user by
 //     email, at most once per account per NOTICE_INTERVAL_SECONDS.
+//
+// A code at STEP-UP is outside both limits (second review, R2-3; third review, R3-4). A session
+// cookie is enough to try one, so a wrong one is not evidence about the password and must not be
+// a way to lock the account's owner out. Its only limit is on the session
+// (routes/mfa-auth.ts). attemptStepUp() below counts nothing on the account.
 //
 // A password is verified between the reservation and the outcome, with no transaction open
 // (Argon2id is slow on purpose). A second factor is different: comparing a code is fast, so
@@ -42,8 +48,21 @@ const MAX_LOCK_SECONDS = 86400;
  */
 export const SECOND_FACTOR_MAX_FAILURES = 10;
 
-/** How many second-factor attempts a password reset leaves on an account that was blocked. */
-export const ATTEMPTS_AFTER_RESET = 3;
+/** Second-factor attempts left by the reset that follows the first block since a completed sign-in. */
+export const ATTEMPTS_AFTER_FIRST_RESET = 3;
+/** ... and by every later one. */
+export const ATTEMPTS_AFTER_LATER_RESET = 1;
+/**
+ * From this many blocks with no completed second-factor sign-in in between, a link the user
+ * asked for by email does not lift the block (third review, R3-2).
+ */
+export const BLOCKS_BEFORE_UNLOCK_REQUIRED = 3;
+
+/** Who caused a password reset link to exist (password_reset_tokens.issued_by). */
+export type ResetLinkIssuer = "email" | "admin" | "operator";
+
+/** While the "someone has your password" email is being sent, nobody else sends it. */
+const NOTICE_CLAIM_SECONDS = 300;
 
 /** At most one "someone has your password" email per account in this long. */
 export const NOTICE_INTERVAL_SECONDS = 86_400;
@@ -51,13 +70,12 @@ export const NOTICE_INTERVAL_SECONDS = 86_400;
 /**
  * `second_factor`: a WRONG code or recovery code at login, after a correct password. The only
  *   factor that counts toward limit 2.
- * `step_up`: a code on a session.
  * `overtaken`: a code that was right when it was compared but could not be used after all
  *   (replayed, or another request got there first). It is not a guess at the code and says
  *   nothing new about the password, so it counts toward limit 1 only. Otherwise one right code
  *   sent many times, by a retrying client or on purpose, would block the account.
  */
-export type Factor = "password" | "second_factor" | "step_up" | "overtaken";
+export type Factor = "password" | "second_factor" | "overtaken";
 
 type Limits = Pick<AppConfig["rateLimits"], "loginFailsPerAccount" | "loginWindowSeconds">;
 
@@ -71,9 +89,16 @@ export type FailureResult = {
   lockedSeconds: number | null;
   /** TRUE when this failure was the one that made the password count as compromised. */
   passwordResetNowRequired: boolean;
-  /** TRUE when this failure is the one the user is to be told about ("someone has your password"). */
+  /** Which block that was, counted from the last completed second-factor sign-in. NULL otherwise. */
+  blockNumber: number | null;
+  /**
+   * TRUE when a wrong second factor followed a correct password and the user has not been told
+   * in the last 24 hours. Whether THIS request tells them is decided by claimPasswordKnownNotice().
+   */
   passwordKnownNoticeDue: boolean;
 };
+
+const NOTHING_COUNTED: FailureResult = { lockedSeconds: null, passwordResetNowRequired: false, blockNumber: null, passwordKnownNoticeDue: false };
 
 async function reserveInTx(
   db: PoolClient, tenantId: string, userId: string, limits: Limits, now: Date, factor: Factor,
@@ -110,7 +135,7 @@ async function countFailureInTx(
     "SELECT failed_login_count, auth_attempts FROM users WHERE id = $1 AND tenant_id = $2 FOR NO KEY UPDATE",
     [userId, tenantId],
   )).rows[0];
-  if (!cur) return { lockedSeconds: null, passwordResetNowRequired: false, passwordKnownNoticeDue: false };
+  if (!cur) return NOTHING_COUNTED;
   const fails = cur.failed_login_count + 1;
   const lock = cur.auth_attempts >= limits.loginFailsPerAccount;
   const lockedSeconds = lock
@@ -127,30 +152,64 @@ async function countFailureInTx(
       WHERE id = $1 AND tenant_id = $2`,
     [userId, tenantId, fails, lockedSeconds, now, factor === "second_factor" ? 1 : 0],
   );
-  // The failure that reaches the limit marks the password as compromised. One guarded UPDATE:
-  // of any number of callers exactly one is told it did so.
-  const marked = factor === "second_factor"
-    ? await db.query(
-        `UPDATE users SET password_reset_required_at = $3::timestamptz
-          WHERE id = $1 AND tenant_id = $2
-            AND password_reset_required_at IS NULL AND second_factor_failures >= $4::int
-         RETURNING id`,
-        [userId, tenantId, now, SECOND_FACTOR_MAX_FAILURES],
-      )
-    : null;
-  // A wrong second factor at login means a correct password came first. Tell the user, once
-  // per interval: the guarded UPDATE lets exactly one of any number of callers through.
-  const notice = factor === "second_factor"
-    ? await db.query(
-        `UPDATE users SET password_known_notice_at = $3::timestamptz
-          WHERE id = $1 AND tenant_id = $2
-            AND (password_known_notice_at IS NULL
-                 OR password_known_notice_at + make_interval(secs => $4::int) <= $3::timestamptz)
-         RETURNING id`,
-        [userId, tenantId, now, NOTICE_INTERVAL_SECONDS],
-      )
-    : null;
-  return { lockedSeconds, passwordResetNowRequired: marked?.rowCount === 1, passwordKnownNoticeDue: notice?.rowCount === 1 };
+  if (factor !== "second_factor") return { ...NOTHING_COUNTED, lockedSeconds };
+  // The failure that reaches the limit marks the password as compromised, and that is one more
+  // block. One guarded UPDATE: of any number of callers exactly one is told it did so.
+  const marked = await db.query<{ second_factor_blocks: number }>(
+    `UPDATE users SET password_reset_required_at = $3::timestamptz, second_factor_blocks = second_factor_blocks + 1
+      WHERE id = $1 AND tenant_id = $2
+        AND password_reset_required_at IS NULL AND second_factor_failures >= $4::int
+     RETURNING second_factor_blocks`,
+    [userId, tenantId, now, SECOND_FACTOR_MAX_FAILURES],
+  );
+  // A wrong second factor at login means a correct password came first. The user is told, once
+  // per interval. Nothing is written here: the slot is marked only after the email has been
+  // sent (third review, R3-3).
+  const notice = await db.query(
+    `SELECT 1 FROM users
+      WHERE id = $1 AND tenant_id = $2
+        AND (password_known_notice_at IS NULL
+             OR password_known_notice_at + make_interval(secs => $4::int) <= $3::timestamptz)`,
+    [userId, tenantId, now, NOTICE_INTERVAL_SECONDS],
+  );
+  return {
+    lockedSeconds,
+    passwordResetNowRequired: marked.rowCount === 1,
+    blockNumber: marked.rows[0]?.second_factor_blocks ?? null,
+    passwordKnownNoticeDue: notice.rowCount === 1,
+  };
+}
+
+/**
+ * Take the right to send the "someone has your password" email, for a few minutes. Of any
+ * number of requests at the same moment one gets it. Not given when the user was told within
+ * the last NOTICE_INTERVAL_SECONDS. Its own committed transaction (rule 4).
+ */
+export async function claimPasswordKnownNotice(tenantId: string, userId: string, now: Date): Promise<boolean> {
+  return withTenant(tenantId, async (db) => (await db.query(
+    `UPDATE users SET password_known_notice_claimed_at = $3::timestamptz
+      WHERE id = $1 AND tenant_id = $2
+        AND (password_known_notice_at IS NULL
+             OR password_known_notice_at + make_interval(secs => $4::int) <= $3::timestamptz)
+        AND (password_known_notice_claimed_at IS NULL
+             OR password_known_notice_claimed_at + make_interval(secs => $5::int) <= $3::timestamptz)
+     RETURNING id`,
+    [userId, tenantId, now, NOTICE_INTERVAL_SECONDS, NOTICE_CLAIM_SECONDS],
+  )).rowCount === 1);
+}
+
+/**
+ * Give the claim back. `sent` says whether the email was sent: only then is the 24-hour slot
+ * used. If it was not, the next wrong code tries again.
+ */
+export async function settlePasswordKnownNotice(tenantId: string, userId: string, claimedAt: Date, sent: boolean): Promise<void> {
+  await withTenant(tenantId, (db) => db.query(
+    `UPDATE users
+        SET password_known_notice_at = CASE WHEN $4::boolean THEN $3::timestamptz ELSE password_known_notice_at END,
+            password_known_notice_claimed_at = NULL
+      WHERE id = $1 AND tenant_id = $2 AND password_known_notice_claimed_at = $3::timestamptz`,
+    [userId, tenantId, claimedAt, sent],
+  ));
 }
 
 /**
@@ -186,12 +245,13 @@ export type SecondFactorAttempt =
  * codes compared between two completed sign-ins.
  */
 export async function attemptSecondFactor(
-  tenantId: string, userId: string, limits: Limits, now: Date, factor: "second_factor" | "step_up",
+  tenantId: string, userId: string, limits: Limits, now: Date,
   compare: (db: PoolClient) => Promise<"right" | "wrong" | "void">,
   /** Runs last in the transaction, whatever was compared: the place for an audit event (rule 4). */
   last: (db: PoolClient) => Promise<void> = async () => {},
 ): Promise<SecondFactorAttempt> {
   return withTenant(tenantId, async (db) => {
+    const factor: Factor = "second_factor";
     const reservation = await reserveInTx(db, tenantId, userId, limits, now, factor);
     if (!reservation.reserved) return { outcome: "refused", reason: reservation.reason };
     const compared = await compare(db);
@@ -203,6 +263,43 @@ export async function attemptSecondFactor(
     } else out = { outcome: "wrong", result: await countFailureInTx(db, tenantId, userId, limits, now, factor) };
     await last(db);
     return out;
+  });
+}
+
+export type StepUpAttempt =
+  | { outcome: "refused"; reason: RefusalReason }
+  | { outcome: "void" }
+  | { outcome: "wrong" }
+  | { outcome: "right" };
+
+/**
+ * One step-up attempt, in ONE committed transaction under the user's row lock. Nothing is
+ * reserved and nothing is counted on the account, whatever the code was (third review, R3-4):
+ * the caller's `compare` counts a wrong code on the session, which is its only limit.
+ *
+ * The account's state is still respected. While the account is locked, or its password is being
+ * treated as compromised, no code is compared: a session of that account cannot be used to
+ * learn whether a code is right.
+ */
+export async function attemptStepUp(
+  tenantId: string, userId: string, now: Date,
+  compare: (db: PoolClient) => Promise<"right" | "wrong" | "void">,
+  /** Runs last in the transaction, whatever was compared: the place for an audit event (rule 4). */
+  last: (db: PoolClient) => Promise<void> = async () => {},
+): Promise<StepUpAttempt> {
+  return withTenant(tenantId, async (db) => {
+    // The user's row lock first, as everywhere (tenant-db.ts rule 6).
+    const cur = (await db.query<{ required: boolean; locked: boolean }>(
+      `SELECT password_reset_required_at IS NOT NULL AS required,
+              (locked_until IS NOT NULL AND locked_until > $3::timestamptz) AS locked
+         FROM users WHERE id = $1 AND tenant_id = $2 FOR NO KEY UPDATE`,
+      [userId, tenantId, now],
+    )).rows[0];
+    if (!cur || cur.locked) return { outcome: "refused", reason: "locked" };
+    if (cur.required) return { outcome: "refused", reason: "password_reset_required" };
+    const compared = await compare(db);
+    await last(db);
+    return { outcome: compared };
   });
 }
 
@@ -223,8 +320,7 @@ export async function releaseAuthAttemptInTx(db: PoolClient, tenantId: string, u
 /**
  * Count a failed attempt after the request's transaction has ended. The failure that brings the
  * window to the limit locks the account: 15 minutes, doubling with each repeat lock up to 24
- * hours, until a successful login. A second-factor failure also counts toward
- * SECOND_FACTOR_MAX_FAILURES. (A wrong code never gets here: attemptSecondFactor() has counted
+ * hours, until a successful login. (A wrong code never gets here: attemptSecondFactor() has counted
  * it already. This is for a password, and, as `overtaken`, for a code that was right when
  * compared but could not be used after all: replayed, or overtaken by another request.)
  */
@@ -255,23 +351,58 @@ export async function clearAuthFailuresInTx(db: PoolClient, tenantId: string, us
  */
 export async function secondFactorSignInCompletedInTx(db: PoolClient, tenantId: string, userId: string): Promise<void> {
   await clearAuthFailuresInTx(db, tenantId, userId);
-  await db.query("UPDATE users SET second_factor_failures = 0 WHERE id = $1 AND tenant_id = $2", [userId, tenantId]);
+  await db.query(
+    "UPDATE users SET second_factor_failures = 0, second_factor_blocks = 0 WHERE id = $1 AND tenant_id = $2",
+    [userId, tenantId],
+  );
 }
 
 /**
- * Inside the transaction that completes a password reset by link, and nowhere else. The
- * password is new, so the block on the old one is lifted, and the lock of limit 1 with it. The
- * count of wrong second factors is NOT forgotten: an account that was blocked gets
- * ATTEMPTS_AFTER_RESET attempts, not ten, and any other account keeps the count it had.
- * Otherwise someone who has the mailbox as well as the password could reset and guess for ever.
+ * Inside the transaction that redeems a password reset link, under the user's row lock and
+ * BEFORE anything is changed: may this link be used at all?
+ *
+ * FALSE for an account whose password has been blocked BLOCKS_BEFORE_UNLOCK_REQUIRED times or
+ * more with no completed second-factor sign-in in between, when the link is one the user asked
+ * for by email. Whoever keeps getting the password and the mailbox has had their turns; from
+ * here a person decides (an owner or admin of the organisation, or the operator).
+ */
+export async function resetLinkMayBeUsedInTx(
+  db: PoolClient, tenantId: string, userId: string, issuedBy: ResetLinkIssuer,
+): Promise<boolean> {
+  if (issuedBy !== "email") return true;
+  return !(await unlockRequiredInTx(db, tenantId, userId));
+}
+
+/** TRUE while the account is blocked and only an owner, an admin or the operator can lift that. */
+export async function unlockRequiredInTx(db: PoolClient, tenantId: string, userId: string): Promise<boolean> {
+  const r = await db.query(
+    `SELECT 1 FROM users
+      WHERE id = $1 AND tenant_id = $2
+        AND password_reset_required_at IS NOT NULL AND second_factor_blocks >= $3::int`,
+    [userId, tenantId, BLOCKS_BEFORE_UNLOCK_REQUIRED],
+  );
+  return r.rowCount === 1;
+}
+
+/**
+ * Inside the transaction that completes a password reset by link, and nowhere else, after
+ * resetLinkMayBeUsedInTx() said yes. The password is new, so the block on the old one is lifted,
+ * and the lock of limit 1 with it. The count of wrong second factors is NOT forgotten: an
+ * account that was blocked gets 3 attempts after its first block and 1 after any later one, and
+ * any other account keeps the count it had. Otherwise someone who has the mailbox as well as
+ * the password could reset and guess for ever. (An account that was blocked before the blocks
+ * were counted has the count 0: that is a first block.)
  */
 export async function passwordResetCompletedInTx(db: PoolClient, tenantId: string, userId: string): Promise<void> {
   await clearAuthFailuresInTx(db, tenantId, userId);
   await db.query(
     `UPDATE users
-        SET second_factor_failures = CASE WHEN password_reset_required_at IS NULL THEN second_factor_failures ELSE $3::int END,
+        SET second_factor_failures = CASE
+              WHEN password_reset_required_at IS NULL THEN second_factor_failures
+              WHEN second_factor_blocks <= 1 THEN $3::int
+              ELSE $4::int END,
             password_reset_required_at = NULL
       WHERE id = $1 AND tenant_id = $2`,
-    [userId, tenantId, SECOND_FACTOR_MAX_FAILURES - ATTEMPTS_AFTER_RESET],
+    [userId, tenantId, SECOND_FACTOR_MAX_FAILURES - ATTEMPTS_AFTER_FIRST_RESET, SECOND_FACTOR_MAX_FAILURES - ATTEMPTS_AFTER_LATER_RESET],
   );
 }

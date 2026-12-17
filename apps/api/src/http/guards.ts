@@ -7,7 +7,8 @@ import { auditInTx, rateLimitHit, recordAudit, withTenant, type AuditEvent } fro
 import { notify, type SecurityMailer } from "../email/mailer.ts";
 import type { Clock } from "../security/clock.ts";
 import {
-  clearAuthFailuresInTx, recordAuthFailure, releaseAuthAttemptInTx, reserveAuthAttempt, SECOND_FACTOR_MAX_FAILURES,
+  BLOCKS_BEFORE_UNLOCK_REQUIRED, claimPasswordKnownNotice, clearAuthFailuresInTx, recordAuthFailure, releaseAuthAttemptInTx,
+  reserveAuthAttempt, SECOND_FACTOR_MAX_FAILURES, settlePasswordKnownNotice,
   type Factor, type FailureResult, type RefusalReason,
 } from "../security/lockout.ts";
 import { verifyPassword } from "../security/passwords.ts";
@@ -221,53 +222,143 @@ export class AuditedFailure extends Error {
   }
 }
 
-export type SettleDeps = { config: AppConfig; clock: Clock; mailer: Pick<SecurityMailer, "sendPasswordResetRequired" | "sendPasswordKnown"> };
+/** A timer that can be cancelled. The service's is setTimeout; tests bring their own. */
+export type Timeout = (ms: number) => { promise: Promise<void>; cancel(): void };
+
+/** Work to do once the response has been sent. It must catch its own errors. */
+export type AfterResponseTask = (ctx: { timeout: Timeout }) => Promise<void>;
+
+declare module "fastify" {
+  interface FastifyRequest {
+    /** Run by app.ts after the response has gone out. Never awaited by the request. */
+    afterResponse: AfterResponseTask[] | null;
+  }
+  interface FastifyInstance {
+    /** Resolves when no after-response work is running. For shutdown and for tests. */
+    backgroundIdle(): Promise<void>;
+  }
+}
+
+export type SettleDeps = {
+  config: AppConfig; clock: Clock;
+  mailer: Pick<SecurityMailer, "sendPasswordResetRequired" | "sendPasswordKnown" | "sendAccountBlocked">;
+};
 
 /**
  * An account has just had its tenth second-factor failure in a row (security/lockout.ts), so its
- * password is now treated as compromised. Record that and tell the account holder by email.
- * Called once per account, by the request that made it so, with no transaction open.
- * Neither the event nor the email contains anything secret.
+ * password is now treated as compromised. Record that, tell the account holder by email, and
+ * tell the organisation's other owners and admins (third review, R3-2): at every block, because
+ * from the third one on it is one of them who has to lift it.
+ * Called once per block, by the request that caused it, with no transaction open.
+ * Neither the event nor any of the emails contains anything secret.
  */
 export async function announcePasswordResetRequired(
-  req: FastifyRequest, deps: Pick<SettleDeps, "mailer">, tenantId: string, userId: string,
+  req: FastifyRequest, deps: Pick<SettleDeps, "mailer">, tenantId: string, userId: string, blockNumber: number,
 ): Promise<void> {
+  const unlockRequired = blockNumber >= BLOCKS_BEFORE_UNLOCK_REQUIRED;
   await recordFailure(req, tenantId, {
     actorUserId: userId, action: "auth.password.reset_required", resourceType: "user", resourceId: userId,
-    outcome: "failure", metadata: { reason: "second_factor_failures", failures: SECOND_FACTOR_MAX_FAILURES },
+    outcome: "failure",
+    metadata: { reason: "second_factor_failures", failures: SECOND_FACTOR_MAX_FAILURES, block: blockNumber, unlock_required: unlockRequired },
   });
   try {
-    const who = await withTenant(tenantId, async (db) => (await db.query<{ email: string; slug: string }>(
-      "SELECT u.email, t.slug FROM users u JOIN tenants t ON t.id = u.tenant_id WHERE u.id = $1 AND u.tenant_id = $2",
-      [userId, tenantId],
-    )).rows[0]);
-    if (who) notify(req.log, "password_reset_required", () => deps.mailer.sendPasswordResetRequired(who.email, who.slug));
+    const found = await withTenant(tenantId, async (db) => {
+      const who = (await db.query<{ email: string; slug: string }>(
+        "SELECT u.email, t.slug FROM users u JOIN tenants t ON t.id = u.tenant_id WHERE u.id = $1 AND u.tenant_id = $2",
+        [userId, tenantId],
+      )).rows[0];
+      const others = (await db.query<{ email: string }>(
+        `SELECT email FROM users
+          WHERE tenant_id = $1 AND id <> $2 AND status = 'active' AND role IN ('owner', 'admin')
+          ORDER BY email`,
+        [tenantId, userId],
+      )).rows;
+      return { who, others };
+    });
+    if (!found.who) return;
+    const { who } = found;
+    notify(req.log, "password_reset_required", () => deps.mailer.sendPasswordResetRequired(who.email, who.slug, unlockRequired));
+    for (const o of found.others) {
+      notify(req.log, "account_blocked", () => deps.mailer.sendAccountBlocked(o.email, who.slug, who.email, unlockRequired));
+    }
   } catch (err) {
     req.log.error({ event: "mail.send_failed", mail: "password_reset_required", err: { name: (err as Error)?.name } }, "email could not be sent");
   }
 }
 
+/** How long the "someone has your password" email may take before the attempt is given up. */
+export const NOTICE_SEND_TIMEOUT_MS = 10_000;
+
 /**
  * A wrong second-factor code has just followed a correct password, and the account has not been
- * told in the last 24 hours (security/lockout.ts decides that, once per account). Record it and
- * tell the account holder by email. Neither the event nor the email contains anything secret.
+ * told in the last 24 hours. Tell the account holder by email, and record it.
+ *
+ * At most one email per account per 24 hours, and the 24 hours start only when an email has
+ * actually been sent (third review, R3-3). The answer to the request never waits for the mail
+ * server:
+ *
+ *  - now, with the request's transaction over: claim the right to send (one of any number of
+ *    requests gets it) and write the audit event;
+ *  - after the response has gone out (afterResponse, app.ts): send, with a timeout; then, on a
+ *    connection taken only at that point, mark the slot if the send succeeded or give the claim
+ *    back if it did not, so that the next wrong code tries again.
+ *
+ * Neither the event nor the email contains anything secret.
  */
 export async function announcePasswordKnown(
-  req: FastifyRequest, deps: Pick<SettleDeps, "mailer">, tenantId: string, userId: string,
+  req: FastifyRequest, deps: Pick<SettleDeps, "mailer" | "clock">, tenantId: string, userId: string,
 ): Promise<void> {
-  await recordFailure(req, tenantId, {
-    actorUserId: userId, action: "auth.password.exposed", resourceType: "user", resourceId: userId,
-    outcome: "failure", metadata: { reason: "wrong_code_after_password" },
-  });
+  const failed = (err: unknown) =>
+    req.log.error({ event: "mail.send_failed", mail: "password_known", err: { name: (err as Error)?.name } }, "email could not be sent");
+  const settle = async (claimedAt: Date, sent: boolean) => {
+    try {
+      await settlePasswordKnownNotice(tenantId, userId, claimedAt, sent);
+    } catch (err) {
+      // The claim runs out by itself after a few minutes.
+      req.log.error({ event: "notice.settle_failed", mail: "password_known", err: { name: (err as Error)?.name } }, "notice state could not be written");
+    }
+  };
+
+  const claimedAt = deps.clock();
   try {
-    const who = await withTenant(tenantId, async (db) => (await db.query<{ email: string; slug: string }>(
+    if (!(await claimPasswordKnownNotice(tenantId, userId, claimedAt))) return;
+  } catch (err) {
+    return failed(err);
+  }
+  let who: { email: string; slug: string } | undefined;
+  try {
+    await recordFailure(req, tenantId, {
+      actorUserId: userId, action: "auth.password.exposed", resourceType: "user", resourceId: userId,
+      outcome: "failure", metadata: { reason: "wrong_code_after_password" },
+    });
+    who = await withTenant(tenantId, async (db) => (await db.query<{ email: string; slug: string }>(
       "SELECT u.email, t.slug FROM users u JOIN tenants t ON t.id = u.tenant_id WHERE u.id = $1 AND u.tenant_id = $2",
       [userId, tenantId],
     )).rows[0]);
-    if (who) notify(req.log, "password_known", () => deps.mailer.sendPasswordKnown(who.email, who.slug));
   } catch (err) {
-    req.log.error({ event: "mail.send_failed", mail: "password_known", err: { name: (err as Error)?.name } }, "email could not be sent");
+    failed(err);
   }
+  if (!who) return settle(claimedAt, false);
+  const to = who;
+
+  (req.afterResponse ??= []).push(async ({ timeout }) => {
+    let sent = false;
+    const limit = timeout(NOTICE_SEND_TIMEOUT_MS);
+    try {
+      const sending = deps.mailer.sendPasswordKnown(to.email, to.slug);
+      // If the timeout wins, whatever the send does later is not an unhandled rejection.
+      sending.catch(() => {});
+      sent = await Promise.race([
+        sending.then(() => true),
+        limit.promise.then(() => { throw Object.assign(new Error("the mail server did not answer in time"), { name: "TimeoutError" }); }),
+      ]);
+    } catch (err) {
+      failed(err);
+    } finally {
+      limit.cancel();
+    }
+    await settle(claimedAt, sent);
+  });
 }
 
 /**
@@ -297,7 +388,9 @@ export async function settleFailures<T>(
       });
     }
     if (attempt && counted?.passwordKnownNoticeDue) await announcePasswordKnown(req, deps, err.tenantId, attempt.userId);
-    if (attempt && counted?.passwordResetNowRequired) await announcePasswordResetRequired(req, deps, err.tenantId, attempt.userId);
+    if (attempt && counted?.passwordResetNowRequired) {
+      await announcePasswordResetRequired(req, deps, err.tenantId, attempt.userId, counted.blockNumber ?? 1);
+    }
     throw err.httpError;
   }
 }
@@ -438,7 +531,10 @@ export async function requireFreshCheck(db: PoolClient, ctx: AuthContext, cfg: A
 /** The roles whose holders can invite people and reset other people's second factors. */
 export const PRIVILEGED_ROLES: ReadonlySet<string> = new Set(["owner", "admin"]);
 
-/** The per-account bucket shared by every second-factor attempt (verify, step-up, confirm). */
+/**
+ * The per-account bucket shared by the second-factor attempts that follow a password: the code
+ * at login (verify) and the code that confirms an enrollment. Step-up is not in it (R3-4).
+ */
 export const mfaAccountRateLimit = (cfg: AppConfig, tenantId: string, userId: string): RateLimitSpec => ({
   key: `mfa:acct:${tenantId}:${userId}`,
   windowSeconds: cfg.rateLimits.loginWindowSeconds,

@@ -3,7 +3,7 @@
 import { after, before, test } from "node:test";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { randomBytes, randomUUID } from "node:crypto";
+import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -618,18 +618,24 @@ test("13. second-factor failures count toward the account lockout and hit the ra
   assert.equal(perIp.headers["retry-after"], "60");
   expectError(await verify(R, org.slug, null, { code: "000000" }, "203.0.113.78"), 401, "mfa_verification_failed");
 
-  // Per account: confirm, verify and step-up share one bucket (limit 3 here).
+  // Per account: confirm and verify share one bucket (limit 3 here).
+  // Changed by the owner's decision on the third review (R3-4): step-up is no longer in that
+  // bucket. This part used to assert that a step-up was answered 429 once the bucket was full.
+  // It now asserts that wrong step-up codes do not use the bucket up, and that a step-up is
+  // still answered when the bucket is full.
   const { app: P, sent: sentP } = await makeApp(shared, { RL_MFA_PER_ACCOUNT: "3" });
   const { org: org2, owner: owner2 } = await orgWithEnrolledOwner(P, sentP, "bucket-org"); // the confirmation is hit 1
+  // Three wrong step-up codes on the owner's session: as many as the whole bucket holds.
+  for (let i = 0; i < 3; i++) expectError(await stepUp(P, owner2.session, wrongCode(owner2.secret)), 401, "mfa_verification_failed");
   const ch = await passwordStep(P, org2.slug, owner2.email, owner2.password);
+  // The login codes still have their two places: the step-ups took none of them.
   expectError(await verify(P, org2.slug, ch, { code: wrongCode(owner2.secret) }), 401, "mfa_verification_failed"); // 2
   expectError(await verify(P, org2.slug, ch, { code: wrongCode(owner2.secret) }), 401, "mfa_verification_failed"); // 3
   const perAccount = await verify(P, org2.slug, ch, { code: freshCode(owner2.secret) });
   expectError(perAccount, 429, "rate_limited");
   assert.equal(perAccount.headers["retry-after"], "900");
-  const su = await stepUp(P, owner2.session, freshCode(owner2.secret));
-  expectError(su, 429, "rate_limited");
-  assert.equal(su.headers["retry-after"], "900");
+  // A step-up is not turned away by the full bucket.
+  assert.equal((await stepUp(P, owner2.session, freshCode(owner2.secret))).statusCode, 200);
   const attempts = (await rows<{ attempts: number }>(org2.tenantId, "SELECT attempts FROM mfa_challenges WHERE tenant_id = $1", [org2.tenantId]))[0].attempts;
   assert.equal(attempts, 2, "a rate-limited request is not compared and does not use up the challenge");
 });
@@ -1223,11 +1229,14 @@ test("24. iam recover-owner works in local mode and refuses to run in hosted mod
   const bystander = await colleague(A, sentA, manualOwner.session, manual, "bystander@runbook.test", "admin");
   const pending = await passwordStep(A, manual.slug, manualOwner.email, manualOwner.password);
   // Changed by the owner's decision on the second review (R2-1): the runbook now makes the old
-  // password unusable and stores a one-time link, so the block takes a fourth value, the token.
+  // password unusable and stores a one-time link, so the block takes a fourth value.
+  // Changed again by the owner's decision on the third review (R3-1): that fourth value is the
+  // SHA-256 hash of the token, made on the operator's machine. The token itself is never given
+  // to the database. This test used to pass the token.
   const runbookToken = randomBytes(32).toString("base64url");
   seen.tokens.add(runbookToken);
   const runBlock = async (given: Record<string, string>) => {
-    const vars: Record<string, string> = { token: runbookToken, ...given };
+    const vars: Record<string, string> = { token_hash: createHash("sha256").update(runbookToken).digest("hex"), ...given };
     const sql = block.replace(/:'(\w+)'/g, (_m, name: string) => `'${vars[name].replaceAll("'", "''")}'`);
     const db = await pool.connect();
     try {
@@ -1253,7 +1262,8 @@ test("24. iam recover-owner works in local mode and refuses to run in hosted mod
   // This line used to assert that the row was left as it was ("the password is not touched").
   assert.equal(cleared.user[0].password_hash, null, "the old password is made unusable, as the command does");
   assert.notEqual(untouched.user[0].password_hash, null);
-  await assert.rejects(runBlock({ slug: manual.slug, email: manualOwner.email, ticket: "TEST-1", token: "short" }), /division by zero/, "a token that is too short stops the block");
+  // (R3-1) This line used to pass a token that was too short. The check is now on the hash.
+  await assert.rejects(runBlock({ slug: manual.slug, email: manualOwner.email, ticket: "TEST-1", token_hash: "short" }), /division by zero/, "something that is not a SHA-256 hash stops the block");
   assert.equal(await isAlive(A, manualOwner.session.cookie), false);
   expectError(await verify(A, manual.slug, pending, { code: freshCode(manualOwner.secret) }), 401, "mfa_verification_failed");
   assert.equal((await factorSnapshot(manual.tenantId, bystander.userId)).enr.length, 1, "nobody else is touched");

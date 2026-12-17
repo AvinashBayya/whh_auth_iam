@@ -108,7 +108,7 @@ export async function runRecoverOwner(
       [tenant.id, target.id],
     );
     await db.query(
-      "INSERT INTO password_reset_tokens (tenant_id, user_id, token_hash, expires_at) VALUES ($1, $2, $3, $4)",
+      "INSERT INTO password_reset_tokens (tenant_id, user_id, token_hash, expires_at, issued_by) VALUES ($1, $2, $3, $4, 'operator')",
       [tenant.id, target.id, hashToken(rawToken), expiresAt],
     );
     // No actor: this was done by whoever operates the server, not by a signed-in user.

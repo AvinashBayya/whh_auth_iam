@@ -15,7 +15,7 @@ import {
 import { codeBodySchema, mfaVerifyBodySchema, pathSlugParamsSchema } from "../http/schemas.ts";
 import type { Clock } from "../security/clock.ts";
 import {
-  attemptSecondFactor, clearAuthFailuresInTx, secondFactorSignInCompletedInTx, type FailureResult,
+  attemptSecondFactor, attemptStepUp, clearAuthFailuresInTx, secondFactorSignInCompletedInTx, type FailureResult,
 } from "../security/lockout.ts";
 import {
   compareSecondFactor, consumeRecoveryCode, consumeTotpStep, countRecoveryCodes, loadConfirmedEnrollment,
@@ -34,14 +34,17 @@ type VerifyFailureReason =
  * has counted it already, null when it does not count.
  */
 type Counts = "count" | FailureResult | null;
-const countedAttempt = (userId: string, counts: Counts, factor: "second_factor" | "step_up" = "second_factor") =>
+const countedAttempt = (userId: string, counts: Counts) =>
   counts === null ? null
     // "count": the code passed the comparison and failed afterwards (replayed, overtaken). That
     // is counted toward the window lock only, never toward the ten (security/lockout.ts).
-    : counts === "count" ? { userId, factor: factor === "step_up" ? factor : "overtaken" as const }
-    : { userId, factor, counted: counts };
+    : counts === "count" ? { userId, factor: "overtaken" as const }
+    : { userId, factor: "second_factor" as const, counted: counts };
 
-/** Wrong step-up codes after which a session is revoked (second review, R2-3). Not configurable. */
+/**
+ * Wrong step-up codes after which a session is revoked (second review, R2-3). Not configurable.
+ * It is the only limit on step-up codes: they count nowhere on the account (third review, R3-4).
+ */
 export const STEP_UP_MAX_FAILURES = 5;
 
 export function mfaAuthRoutes(deps: MfaAuthDeps): FastifyPluginAsyncZod {
@@ -99,7 +102,7 @@ export function mfaAuthRoutes(deps: MfaAuthDeps): FastifyPluginAsyncZod {
           // is wrong. Ten wrong answers in a row, on any number of challenges, and nothing is
           // compared for this account any more, right code or wrong (security/lockout.ts).
           const wrongReason = req.body.code !== undefined ? "bad_code" : "bad_recovery_code";
-          const attempt = await attemptSecondFactor(ch.tenantId, ch.userId, cfg.rateLimits, now, "second_factor",
+          const attempt = await attemptSecondFactor(ch.tenantId, ch.userId, cfg.rateLimits, now,
             (db) => compareSecondFactor(db, cfg.keys, owner, req.body, now));
           if (attempt.outcome === "refused") throw failure(attempt.reason, null);
           // Nothing to verify against: the second factor was reset or removed after the challenge was issued.
@@ -202,17 +205,20 @@ export function mfaAuthRoutes(deps: MfaAuthDeps): FastifyPluginAsyncZod {
           cfg,
           {
             csrf: true,
-            rateLimit: (ctx) => mfaAccountRateLimit(cfg, ctx.tenantId, ctx.userId),
+            // No rate limit of the account's: step-up is not in the bucket that login codes and
+            // enrollment share, so a session cannot use it up for the account holder. The five
+            // wrong codes a session gets are the only limit (third review, R3-4).
             before: async (ctx) => {
               if (!ctx.hasConfirmedMfa) throw mfaNotEnrolled();
-              // Reserved, compared and counted in one committed transaction under the user's row
-              // lock, like a login code (see verify above). The difference: a wrong code here
-              // says nothing about the password (a session cookie is enough to try one), so it
-              // does not count toward the ten. It counts on the SESSION, and the fifth wrong
-              // code revokes the session. The count is never set back.
+              // Compared and counted in one committed transaction under the user's row lock,
+              // like a login code (see verify above). The difference: a wrong code here says
+              // nothing about the password (a session cookie is enough to try one), and must not
+              // be a way to lock the account holder out. So it counts nowhere on the account. It
+              // counts on the SESSION, and the fifth wrong code revokes the session. That count
+              // is never set back.
               const now = clock();
               let revoked = false;
-              const attempt = await attemptSecondFactor(ctx.tenantId, ctx.userId, cfg.rateLimits, now, "step_up",
+              const attempt = await attemptStepUp(ctx.tenantId, ctx.userId, now,
                 async (db) => {
                   revoked = false;
                   // Requests on one session take turns here. One that waited while an earlier
@@ -245,9 +251,9 @@ export function mfaAuthRoutes(deps: MfaAuthDeps): FastifyPluginAsyncZod {
                     outcome: "success", ip, userAgent: ua, metadata: { reason: "step_up_failures", failures: STEP_UP_MAX_FAILURES },
                   });
                 });
-              if (attempt.outcome === "refused") throw stepUpFailure(ctx, attempt.reason, null);
+              if (attempt.outcome === "refused") throw stepUpFailure(ctx, attempt.reason);
               if (attempt.outcome === "void") throw mfaNotEnrolled();
-              if (attempt.outcome === "wrong") throw stepUpFailure(ctx, "bad_code", attempt.result);
+              if (attempt.outcome === "wrong") throw stepUpFailure(ctx, "bad_code");
             },
           },
           async (ctx, db) => {
@@ -258,8 +264,8 @@ export function mfaAuthRoutes(deps: MfaAuthDeps): FastifyPluginAsyncZod {
             if (!enrollment) throw mfaNotEnrolled();
             const now = clock();
             const step = matchTotpStep(openTotpSecret(cfg.keys, owner, PURPOSE_CONFIRMED, enrollment), req.body.code, now);
-            if (step === null) throw stepUpFailure(ctx, "bad_code", "count");
-            if (!(await consumeTotpStep(db, owner, enrollment, step))) throw stepUpFailure(ctx, "replayed_code", "count");
+            if (step === null) throw stepUpFailure(ctx, "bad_code");
+            if (!(await consumeTotpStep(db, owner, enrollment, step))) throw stepUpFailure(ctx, "replayed_code");
 
             await db.query(
               `UPDATE sessions
@@ -284,10 +290,11 @@ export function mfaAuthRoutes(deps: MfaAuthDeps): FastifyPluginAsyncZod {
 
 function stepUpFailure(
   ctx: { tenantId: string; userId: string; sessionId: string },
-  reason: "bad_code" | "replayed_code" | "locked" | "password_reset_required", counts: Counts,
+  reason: "bad_code" | "replayed_code" | "locked" | "password_reset_required",
 ): AuditedFailure {
+  // No CountedAttempt: a failed step-up is recorded and counted on the session, never on the account.
   return new AuditedFailure(mfaVerificationFailed(), ctx.tenantId, {
     actorUserId: ctx.userId, action: "auth.step_up", resourceType: "session", resourceId: ctx.sessionId,
     outcome: "failure", metadata: { reason },
-  }, countedAttempt(ctx.userId, counts, "step_up"));
+  });
 }
