@@ -7,7 +7,7 @@ import assert from "node:assert/strict";
 import net from "node:net";
 import { pool } from "../src/db/tenant-db.ts";
 import { createDummyHash, loadBlocklist } from "../src/security/passwords.ts";
-import { ORIGIN, testConfig, type App, type SentMail, type Signed } from "./helpers.ts";
+import { addUser, json, login, ORIGIN, testConfig, type App, type SentMail, type Signed } from "./helpers.ts";
 import {
   auditOf, clock, closeApps, colleague, countAudit, expectError, makeApp, mfaLogin, orgWithEnrolledOwner, passwordStep, rows,
   sess, verify, wrongCode, type Person, type Shared,
@@ -182,4 +182,49 @@ test("m-5: the client address, scheme and host come from forwarded headers only 
   assert.equal((await behind(PROXY, { ...forwarded, "x-forwarded-for": "1.2.3.4, 203.0.113.77" })).audited, "203.0.113.77");
   // The trusted proxy with no header at all: the peer itself.
   assert.equal((await behind(PROXY, {})).audited, PROXY);
+});
+
+// ---------- Audit, phase 0: a user without a password ----------
+
+test("audit: a user with no password is refused cleanly everywhere a password is asked for, and can get one by email", async () => {
+  const { app: A, sent } = await makeApp(shared);
+  const { org, owner } = await orgWithEnrolledOwner(A, sent, "no-password-org");
+  // With a second factor, and a session made while the password still existed.
+  const member = await colleague(A, sent, owner.session, org, "member@no-password.test", "member");
+  const memberS = await mfaLogin(A, org.slug, member.email, member.password, member.secret);
+  // Without a second factor yet, and a session (enroll_only) made while the password still existed.
+  await addUser(A, sent, owner.session, org.slug, "fresh@no-password.test", "member", member.password);
+  const freshFirst = await login(A, org.slug, "fresh@no-password.test", member.password);
+  assert.equal(freshFirst.statusCode, 200, freshFirst.body);
+  await rows(org.tenantId, "UPDATE users SET password_hash = NULL WHERE tenant_id = $1 AND email IN ($2, $3)",
+    [org.tenantId, member.email, "fresh@no-password.test"]);
+  const freshCookie = String(freshFirst.headers["set-cookie"]).match(/sid=([^;]+)/)![1];
+  const me = await A.inject({ method: "GET", url: "/me", headers: { cookie: `sid=${freshCookie}` } });
+  assert.equal(me.statusCode, 200, me.body);
+  const freshS = { cookie: freshCookie, csrf: me.json().csrf_token as string };
+
+  // Sign-in: the one generic answer, whatever is typed.
+  for (const pw of [member.password, "anything at all 1!", "x"]) {
+    expectError(await login(A, org.slug, member.email, pw), 401, "invalid_credentials");
+  }
+  // Changing "the current password": the same generic answer.
+  expectError(await A.inject({
+    method: "POST", url: "/me/password", headers: sess(memberS),
+    payload: { current_password: member.password, new_password: "A brand new passphrase 2026!" },
+  }), 401, "invalid_credentials");
+  // Starting an enrollment that asks for the password again: the same.
+  expectError(await A.inject({
+    method: "POST", url: "/me/mfa/totp/start", headers: sess(freshS), payload: { current_password: member.password },
+  }), 401, "invalid_credentials");
+  // Nothing above counted against the account or wrote a server error.
+  const state = await rows<{ email: string; failed: number; locked: boolean }>(org.tenantId,
+    "SELECT email, failed_login_count AS failed, locked_until IS NOT NULL AS locked FROM users WHERE tenant_id = $1 AND password_hash IS NULL ORDER BY email", [org.tenantId]);
+  assert.deepEqual(state, [
+    { email: "fresh@no-password.test", failed: 0, locked: false },
+    { email: member.email, failed: 0, locked: false },
+  ]);
+  // The way to a password is the emailed link.
+  const forgot = await A.inject({ method: "POST", url: `/t/${org.slug}/auth/password/forgot`, headers: json, payload: { email: member.email } });
+  assert.equal(forgot.statusCode, 202, forgot.body);
+  assert.equal(mailsTo(sent, "password_reset", member.email).length, 1);
 });

@@ -759,6 +759,11 @@ rules are those of the MFA reset: an admin may unlock a member or an auditor; on
 unlock an admin or another owner; anything else is `403 forbidden`. A target that is not
 blocked, is not active or is in owner recovery is `409 cannot_unlock`.
 
+Rate limits (stage 3 phase 0, R4-3), applied after every check above, so a refused request
+uses up nothing: one person may unlock 20 times in 24 hours, and one account may be unlocked 3
+times in 24 hours, whoever asks. Over either limit: `429 rate_limited` with `Retry-After`;
+nothing is stored and nothing is sent.
+
 A blocked sole owner therefore cannot be unlocked from inside the organisation: that is
 `iam recover-owner` or the hosted runbook.
 
@@ -769,9 +774,10 @@ the target. Using it is a password reset (section 6), which lifts the block and 
 the second factor.
 
 Errors: `401 unauthenticated`, `403 csrf_failed`, `403 forbidden`, `403 step_up_required`,
-`404 not_found`, `409 cannot_unlock`.
+`404 not_found`, `409 cannot_unlock`, `429 rate_limited`.
 
-Audit: `user.unlock` (success; actor is the administrator, resource is the target user,
+Audit: a rate-limited request writes `user.unlock` (failure, `metadata.reason` `rate_limited`,
+`metadata.limit` `actor` or `target`). `user.unlock` (success; actor is the administrator, resource is the target user,
 `metadata.via` `admin`, `metadata.target_role`, `metadata.block`); `user.unlock` (failure,
 `metadata.reason` `self` or `role`, `metadata.target_role`); `auth.step_up.required` (failure).
 The token is in neither.
