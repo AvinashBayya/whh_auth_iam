@@ -141,3 +141,45 @@ test("r4-3: an account can be unlocked 3 times in 24 hours, and one actor can un
   // The limit is the actor's own: the admin can still unlock the auditor.
   assert.equal((await unlock(A, adminS, auditor.userId)).statusCode, 204);
 });
+
+// ---------- M-5: forwarded headers count only when the connecting peer is a trusted proxy ----------
+
+test("m-5: the client address, scheme and host come from forwarded headers only when the peer is in TRUSTED_PROXIES", async () => {
+  const PROXY = "10.9.8.7";
+  const forwarded = { "x-forwarded-for": "203.0.113.50", "x-forwarded-proto": "https", "x-forwarded-host": "login.example.org" };
+  const run = async (slug: string, env: Record<string, string>) => {
+    const { app, sent } = await makeApp(shared, env);
+    const seenBy: { ip: string; protocol: string; host: string }[] = [];
+    app.addHook("onRequest", async (req) => { seenBy.push({ ip: req.ip, protocol: req.protocol, host: req.host }); });
+    const { org, owner } = await orgWithEnrolledOwner(app, sent, slug);
+    /** One failed sign-in from `peer`; what the app took the request to be, and the address it wrote to the audit log. */
+    const from = async (peer: string, headers: Record<string, string>) => {
+      const res = await app.inject({
+        method: "POST", url: `/t/${org.slug}/auth/login`, remoteAddress: peer,
+        headers: { origin: ORIGIN, "content-type": "application/json", host: "api.internal:3000", ...headers },
+        payload: { email: owner.email, password: "not the password 1!" },
+      });
+      assert.equal(res.statusCode, 401, res.body);
+      const audited = (await rows<{ ip: string }>(org.tenantId,
+        "SELECT host(ip) AS ip FROM audit_events WHERE tenant_id = $1 AND action = 'auth.login.failure' ORDER BY chain_seq DESC LIMIT 1", [org.tenantId]))[0].ip;
+      return { ...seenBy.at(-1)!, audited };
+    };
+    return from;
+  };
+
+  // No proxy is trusted by default: the headers are ignored, whoever sends them.
+  const plain = await run("proxy-none-org", {});
+  assert.deepEqual(await plain(PROXY, forwarded), { ip: PROXY, protocol: "http", host: "api.internal:3000", audited: PROXY });
+
+  const behind = await run("proxy-one-org", { TRUSTED_PROXIES: `${PROXY}, 172.16.0.0/24` });
+  // From the trusted proxy: the forwarded values are used.
+  assert.deepEqual(await behind(PROXY, forwarded), { ip: "203.0.113.50", protocol: "https", host: "login.example.org", audited: "203.0.113.50" });
+  assert.equal((await behind("172.16.0.200", forwarded)).audited, "203.0.113.50", "a peer inside a listed range is trusted");
+  // From anyone else: the same headers change nothing.
+  assert.deepEqual(await behind("198.51.100.9", forwarded), { ip: "198.51.100.9", protocol: "http", host: "api.internal:3000", audited: "198.51.100.9" });
+  // A client cannot choose its own address by sending the header through the proxy: the proxy
+  // appends the address it saw, and the last address that is not a trusted proxy is the client.
+  assert.equal((await behind(PROXY, { ...forwarded, "x-forwarded-for": "1.2.3.4, 203.0.113.77" })).audited, "203.0.113.77");
+  // The trusted proxy with no header at all: the peer itself.
+  assert.equal((await behind(PROXY, {})).audited, PROXY);
+});

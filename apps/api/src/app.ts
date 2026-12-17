@@ -56,6 +56,11 @@ export async function buildApp(opts: BuildAppOptions) {
   };
   const app = Fastify({
     bodyLimit: 16 * 1024,
+    // Stage 1 audit, M-5. X-Forwarded-For, -Proto and -Host are believed only on a connection
+    // from a listed proxy; req.ip is then the last address in the chain that is not such a
+    // proxy. With no proxy listed (the default) they are never read. The list holds literal
+    // addresses and ranges only and can never cover every peer (config.ts, TRUSTED_PROXIES).
+    trustProxy: cfg.trustedProxies.length > 0 ? [...cfg.trustedProxies] : false,
     logger: opts.logStream
       ? { level: "trace", stream: opts.logStream, redact }
       : cfg.nodeEnv === "test"
