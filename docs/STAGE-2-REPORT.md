@@ -1,6 +1,7 @@
 # Stage 2 report: second factor, recovery and password reset
 
-Date: 16 December 2026, updated the same day after the owner's decisions on the review. Branch
+Date: 16 December 2026, updated the same day after the owner's decisions on the review, and on
+17 December 2026 after the decisions on the third review. Branch
 `stage-2`, from `main` at `dccce5d`. Run locally on Windows 11,
 Node 24.18.0, PostgreSQL 16 (`postgres:16` in Docker, port 5433). CI runs Node 22 and
 PostgreSQL 16 on Ubuntu.
@@ -15,7 +16,7 @@ request from `stage-2` to `main` is open for the owner to review.
 | `npm test`: unit tests (`packages/core/tests`) | Pass |
 | `npm test`: no-outside-calls check | Pass (32 source files, 6 runtime dependencies) |
 | `npm test`: type check | Pass |
-| `npm run test:db`: migrations `001` to `007` | Applied |
+| `npm run test:db`: migrations `001` to `008` | Applied |
 | `npm run test:db`: `db/tests/audit_tamper.sql`, `db/tests/rls_isolation.sql` | Pass |
 | `db.integration.test.ts` (Stage 0) | 13 of 13 pass |
 | `stage1.acceptance.test.ts` | 23 of 23 pass |
@@ -27,24 +28,30 @@ request from `stage-2` to `main` is open for the owner to review.
 | `stage2.overlap.test.ts` (lock order, deadlock) | 5 of 5 pass |
 | `stage2.review.test.ts` (fixes after the first review) | 6 of 6 pass |
 | `stage2.review2.test.ts` (decisions on the second review) | 11 of 11 pass |
+| `stage2.review3.test.ts` (decisions on the third review) | 8 of 8 pass |
 | `stage2.smtp.test.ts` | 5 of 5 pass |
 | `npm audit --audit-level=high` | 0 vulnerabilities |
 | CI on GitHub | See "What was run" |
 
-Every number above is from a run made in the session that wrote this report, on commit `d52eac1`,
+Every number above is from a run made in the session that wrote this report, on commit `1bf2e18`,
 which has all the code and tests. Nothing is reported as passing that was not run.
 
-Four things the owner should read first:
+Five things the owner should read first:
 
-1. Every decision on the first review and on the second review is carried out. See "After the
-   owner's decisions" and "After the decisions on the second review".
-2. A third independent review, limited to the commits after `67aa42b`, found no Critical or High
-   issue. It found five smaller ones, recorded and not fixed. The first is in the hosted
-   runbook written in this round: the recovery token travels to the database inside the
-   statement text and can reach the server's log.
-3. Existing tests were changed where a decision reversed what they asserted. Every one is listed
-   under "Existing tests that were changed".
-4. The work was not committed item by item during the first build (see "Departures").
+1. Every decision on the first, second and third review is carried out. See "After the owner's
+   decisions", "After the decisions on the second review" and "After the decisions on the third
+   review".
+2. A fourth independent review covered decision 64 and everything after it. This reviewer ran
+   the tests and its own proofs. It found no Critical or High issue. It found one Medium issue,
+   in the change made for R3-3 in this round, which is recorded and not fixed: a client that
+   closes the connection before the answer arrives stops the "someone has your password" email,
+   and can keep it stopped. See "Fourth independent security review".
+3. A blocked sole owner cannot be unlocked from inside the organisation (decision 67). In hosted
+   mode that leaves only the runbook, which also removes the second factor.
+4. Existing tests were changed where a decision reversed what they asserted. Every one is listed
+   under "Existing tests that were changed". In the last round each was approved by the owner
+   before it was changed.
+5. The work was not committed item by item during the first build (see "Departures").
 
 ## What was built
 
@@ -341,6 +348,18 @@ decision made the old assertion wrong, or to make a test stricter. None was weak
 | `finding 2a` | After a reset the count is 7, not 0 | Decision on R2-2: a reset leaves 3 attempts |
 | `finding 2c` | A wrong step-up code used to be the tenth failure; now it is not, and the tenth wrong login code is | Decision on R2-3 |
 
+Changed after the decisions on the third review. Each of these was reported to the owner first,
+while it was failing and untouched, and changed only after the owner approved the change.
+
+| Test | Change | Why |
+|---|---|---|
+| Stage 2 acceptance test 24, runbook part | The block is given the SHA-256 hash of the token, not the token; the "too short" check became "not a hash" | R3-1 |
+| `r2-1c` | The same | R3-1 |
+| `r2-2b` | The second reset after a block leaves 1 attempt (it expected the count unchanged). The check "a reset of an account that is not blocked keeps its count" moved to before the blocks. A third block lifted by email was removed from it; that is now `r3-2a` | R3-2 |
+| `M-2` (`stage1.followup.test.ts`) | `POST /users/:id/unlock` added to the list of routes that need a full session | New endpoint |
+| `M-3` (`stage1.followup.test.ts`) | One successful unlock, and the use of its link, added to the tour of every endpoint | New endpoint |
+| Stage 2 acceptance test 13 | It asserted that a step-up was answered `429` when the per-account bucket was full. It now asserts that three wrong step-up codes take nothing from the bucket, that login codes still reach `429` with `Retry-After`, and that a step-up is answered when the bucket is full | R3-4 and the owner's answer on the bucket |
+
 ## Second independent security review (commit `67aa42b`)
 
 **How it was run.** A new reviewer agent with a fresh context was given the repository path, the
@@ -402,6 +421,9 @@ How each was read, where the wording left a choice:
 
 ## Third independent security review (commits after `67aa42b`)
 
+All five findings below have since been decided by the owner; see "After the decisions on the third
+review". The text of this section is as it was written at the time.
+
 **How it was run.** A new reviewer agent with a fresh context was given the repository path, the
 same instruction word for word, and "limit the review to the commits after `67aa42b`". It read
 the code, the migration and the runbook. It did not run the tests or the service, and it changed
@@ -422,6 +444,92 @@ and not fixed:
 One thing was done for R3-1, in the runbook's wording only: psql now stops at the first error,
 and the operator is told to make a new token after any failed run. The token still travels in
 the statement text.
+
+## After the decisions on the third review
+
+Commit `1bf2e18`. The tests are in `apps/api/tests/stage2.review3.test.ts`. Each was written
+before its change and failed on the code as it was. Decisions 65 to 70.
+
+| Decision | What changed | Tests | How it failed first |
+|---|---|---|---|
+| R3-1, fix | The hosted runbook makes the token and its hash in a shell and gives the database only the hash | `r3-1`, acceptance 24, `r2-1c` | The runbook used a psql variable called `token` |
+| R3-2, fix | Blocks are counted between two completed second-factor sign-ins (migration `008`). 3 attempts after the first, 1 after the second. From the third, a link asked for by email does not lift it. Owners and admins are emailed at every block | `r3-2a`, `r3-2c`, `r3-2d` | The count of blocks stayed 0; after the third round the account was not blocked; `[0, 0]` emails where `[1, 1]` were expected |
+| R3-2, the unlock | `POST /users/{id}/unlock`: fresh step-up, the role rules of the MFA reset, never yourself | `r3-2b`, `r3-2e` | The endpoint did not exist; then, before the role rules, an admin unlocked another admin (`204 !== 403`) |
+| R3-3, fix | The warning email is sent after the response, with a 10-second timeout; the 24-hour slot is written only when it was sent | `r3-3` | The slot was marked although the send failed; then, with a mail server that never answers, the request was never answered |
+| R3-4, fix | A step-up code counts nowhere on the account and is not in the per-account rate-limit bucket | `r3-4`, acceptance 13 | `401 !== 200`: eight wrong step-up codes had locked the account |
+| R3-5, no action | Recorded as decision 70: the session was shown the secret it is confirming | none | |
+
+Two of the new tests were corrected after their first run because of mistakes in the tests
+themselves, not in the code: the fake mailer of `r3-3` could not be switched while the app was
+running, and `r3-2e` blocked its own actors before they had signed in.
+
+**What the owner decided in the second message, and where it is:** the five tests (above); step-up
+out of the bucket (decision 69); the role rules of the unlock (decision 67); the email after the
+response with a timeout (decision 68).
+
+**Choices made that the brief did not specify** (all in decisions 66 to 69, and confirmed by the
+owner's "your other choices stand"):
+
+- After the third block forgot-password answers `202` and sends nothing. A link emailed before
+  the block is refused as `invalid_token` and the password is not changed.
+- The reset that follows an unlock by an admin or by `iam unlock-user` on a later block leaves
+  1 attempt.
+- An account that is already blocked when migration `008` runs starts with the count 0.
+- Step-up is still refused while the account is locked or its password is blocked, and a
+  step-up that succeeds still clears the per-window lock.
+- `auth.password.exposed` is written once per attempt to send the email, not once per email. An
+  email that the mail server accepts after the 10 seconds is not counted, so a second may follow.
+
+### The hosted runbook, run once in psql
+
+Every line of the runbook was run once, inside the database container (psql 16.16), as the
+runtime role `iam_app`, against a test database that held an organisation with an enrolled
+owner. The only edits were the example slug, email, ticket and web address.
+
+| Step | Output |
+|---|---|
+| 1, shell: make the token and its hash | A 43-character token; `echo` printed the 64-character hash |
+| 2, psql, with `token_hash` left as the runbook prints it | Both `set_config` rows, then `ERROR: division by zero` at the hash check. psql exit code 3. Nothing changed |
+| 2, psql, with the hash pasted | `BEGIN`; both `set_config` rows; `token_hash_is_a_sha256_hash` 1; `UPDATE 1` (the owner's row); `DELETE 1` (enrollment); `DELETE 0` (pending); `DELETE 10` (recovery codes); `DELETE 0` (old links); `INSERT 0 1` (the link); `UPDATE 4` (sessions); `UPDATE 0` (challenges); `INSERT 0 1` (audit); `must_be_null` empty; `COMMIT`. Exit code 0 |
+| 3, shell: print the link, forget the token | The link was printed; after `unset` the variable was empty |
+
+Checked afterwards, outside the runbook: the stored hash equals SHA-256 of the token;
+`issued_by` is `operator`; the lifetime is 30 minutes; the owner's `password_hash` is NULL and
+enrollment is required; no enrollment, recovery code or live session is left; the audit event is
+`owner.recover`, `via` `runbook`, with the ticket. The token appears 0 times in the text given
+to psql and 0 times in the database server's log (the failed first attempt is in that log, with
+the placeholder in it). Through the real service the link was redeemed (`200`), a second use was
+`400 invalid_token`, and signing in with the new password gave an `enroll_only` session.
+
+## Fourth independent security review (decision 64, commit `d52eac1`, and every commit after it)
+
+A new reviewer with a fresh context and the same instruction as before. This one was told to run
+the tests and to write and run its own proofs. It ran `npm test` (passed) and the whole database
+suite (exit 0; 133 tests in 12 files, 133 pass), then five proof files of its own, which it
+deleted afterwards; the repository was unchanged when it finished.
+
+**It found no way to log in without the second factor, reuse a code, cross a tenant boundary,
+bypass step-up or leak a secret. No Critical or High finding.**
+
+| Finding | Severity | What | Status |
+|---|---|---|---|
+| R4-1 | Medium, confirmed by the reviewer's proof | The "someone has your password" email is started when the response finishes. If the client has already closed the connection, that moment never comes: the email is not sent and the claim is not given back for 5 minutes, during which ordinary wrong codes send nothing either. Someone who has only the password can repeat this every 5 minutes, so the account holder is never warned. The wrong code is still counted and audited, and the block at ten and its emails are not affected. It is a loss of the early warning, not a way in. In the proof, six requests that closed at once produced no email | Recorded, not fixed. Introduced in this round by decision 68. Proposal: also start the email when the connection closes |
+| R4-2 | Low | At a block of an owner's account the admins are emailed, and from the third block the text says one of them has to unlock it. By the role rules an admin cannot unlock an owner. An admin who has not enrolled yet is emailed too | Recorded, not fixed. Proposal: word the email by who can act, or send that one only to those who can |
+| R4-3 | Low, a limit of the design | The link from an owner's or admin's unlock goes to the mailbox that the reason for R3-2 assumes may be compromised. Each unlock gives whoever reads it one more attempt. The only control is the sentence asking the administrator to check by another channel. The endpoint has no rate limit | Recorded, not fixed |
+
+Attacks the reviewer tried with proofs and ruled out: more than ten wrong codes by sending 40 at
+once (10 compared, 30 refused); reusing a right code on six challenges at once (one session);
+using replays to buy more comparisons; carrying a link across a third block or stockpiling
+links; a race between an emailed reset and the wrong code that makes the third block, in both
+orders; unlock across organisations (`404`); every caller who may not unlock (no session,
+auditor, enroll-only admin, no CSRF token, admin on owner, admin or self); unlock with a stale
+step-up; the token or its hash in audit rows or trace-level logs (absent); twenty wrong step-up
+codes at once on one session (five compared, session revoked, account untouched); step-up as a
+way to test codes while the password is blocked (identical answers).
+
+The reviewer could not check: a real mail server; a reverse proxy in front of the service, which
+decides whether R4-1 can be reached from outside; the runbook's shell and psql lines (run by
+hand, above); timing.
 
 ## A CI failure on a documents-only commit, and what it showed
 
@@ -445,8 +553,9 @@ third reviewer did not see this change; it was made after that review.
 
 ## Decisions made
 
-All are recorded in `docs/DECISIONS.md` with their reasons (numbers 19 to 64). 44 to 56 were
-added after the owner's first decisions and 57 to 64 after the second; 43 is replaced by 44.
+All are recorded in `docs/DECISIONS.md` with their reasons (numbers 19 to 71). 44 to 56 were
+added after the owner's first decisions, 57 to 64 after the second and 65 to 71 after the third;
+43 is replaced by 44.
 
 | # | Decision |
 |---|---|
@@ -497,11 +606,12 @@ added after the owner's first decisions and 57 to 64 after the second; 43 is rep
 
 **Not verified**
 
-- **The five findings of the third review** are not fixed.
-- **The last fix (decision 64) has had no independent review.** It was made after the third
-  review, in answer to the CI failure described above.
-- **The hosted runbook was not run in psql.** The tests execute its SQL block with the values
-  filled in by the test; the `\set` lines, the `openssl` command and `\echo` were not run.
+- **The three findings of the fourth review** (R4-1 to R4-3) are not fixed.
+- **The hosted runbook was run once, on a test database inside the database container.** It was
+  not run against a production database, from an operator's own machine or with another version
+  of psql or openssl.
+- **The 10-second timeout of the warning email was not run against a real mail server.** The
+  test owns the timer and fires it by hand.
 - **Sending through a real mail provider.** `smtp 1` to `5` use a local SMTP stub with a
   certificate made for the test. Port 465 was not exercised against a live server.
 - **Timing.** Forgot-password and login answer identically for known and unknown addresses. The
@@ -525,24 +635,29 @@ added after the owner's first decisions and 57 to 64 after the second; 43 is rep
 
 **Open decisions for the owner** (all in `docs/DECISIONS.md`, "Still open")
 
-- Third review findings R3-1 to R3-5.
+- Fourth review findings R4-1 to R4-3. R4-1 first.
+- Whether a blocked sole owner in hosted mode should have a lighter way back than the runbook,
+  which removes the second factor (decision 67).
 - Stage 1 audit M-5, L-6, L-8, L-10, L-11.
 - Hosted-mode owner recovery: the second channel and the waiting period.
 
 ## What was run
 
-On commit `d52eac1`, in this session:
+On commit `1bf2e18`, in the session that wrote this part of the report:
 
 | Command | Output |
 |---|---|
 | `npm test` | Exit 0. "ALL TESTS PASS", "CONFIG TESTS PASS", "NO-OUTSIDE-CALLS CHECK PASSED (32 source files, 6 runtime dependency)", type check clean |
-| `node scripts/db-test.mjs` (what `npm run test:db` runs) | Exit 0. Migrations `001` to `007` applied. Both SQL test files passed. 13, 23, 2, 4, 10, 28, 18, 5, 6, 11 and 5 pass; 0 fail, 0 cancelled |
-| `node scripts/db-test.mjs --only=stage2.acceptance.test.ts`, three more times | 28 of 28 each time |
-| `node scripts/db-test.mjs --only=stage2.review2.test.ts`, before the second review's changes | 0 of 10 pass |
-| Test `replay`, before its fix | Failed: `401 !== 200` |
+| `node scripts/db-test.mjs` (what `npm run test:db` runs) | Exit 0. Migrations `001` to `008` applied. Both SQL test files passed. 13, 23, 2, 4, 10, 28, 18, 5, 6, 11, 8 and 5 pass; 0 fail, 0 cancelled, 0 skipped |
+| `node scripts/db-test.mjs --only=stage2.review3.test.ts`, before the third review's changes | 0 of 7 pass |
+| The same with only migration `008` added | 0 of 7 pass, each on behaviour |
+| `r3-2e` and the rewritten `r3-3`, before the role rules and the after-response email | Both failed (`204 !== 403`; "the answer must not wait for the mail server") |
+| Every existing test file, unchanged, against the new code | Exactly five tests failed (acceptance 24, `r2-1c`, `r2-2b`, `M-2`, `M-3`); everything else passed |
+| The hosted runbook in psql | See "The hosted runbook, run once in psql" |
+| The fourth reviewer's own run of `npm test` and `node scripts/db-test.mjs` | Passed; 133 of 133 |
 
-Before the four existing tests were updated for the second review's decisions, the suite showed
-exactly those four failing (acceptance 24 and 25, `finding 2a`, `finding 2c`) and nothing else.
+Earlier in the same pull request: `stage2.review2.test.ts` before the second review's changes,
+0 of 10 pass; test `replay` before its fix, failed with `401 !== 200`.
 
 CI on GitHub (`.github/workflows/ci.yml`), in order:
 
@@ -551,7 +666,9 @@ CI on GitHub (`.github/workflows/ci.yml`), in order:
 | 49774564520 | `2da9512` (before the second review's decisions) | Success |
 | 49779673541 | `3ba8a48` (the second review's decisions) | Success |
 | 49780112217 | `d7480c3` (a change to this report only) | **Failed**: acceptance test 7, see above |
-| 49781203676 | `d52eac1` (the fix; all code and tests) | Success, every step. Whole log read (1,449 lines): migrations `001` to `007`; the same counts as above, under both database owners; 0 fail, 0 cancelled, 0 skipped; `npm audit` found 0 vulnerabilities; only the known warnings |
+| 49781203676 | `d52eac1` (the fix for it) | Success |
+| 49781820670 | `2fbd8b9` (report only) | Success. Whole log read |
+| 49997480416 | `4437769` (the third review's decisions: all code, tests, contract and decisions) | Success, every step. 13, 23, 2, 4, 10, 28, 18, 5, 6, 11, 8 and 5 pass under both database owners; 0 fail |
 
-The commit that adds this table changes only this file, so its own CI result cannot be written
-here. It is stated on the pull request.
+The commit that adds this table changes only this file and `docs/DECISIONS.md`, so its own CI
+result cannot be written here. It is stated on the pull request.
