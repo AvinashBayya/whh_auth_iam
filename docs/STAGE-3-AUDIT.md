@@ -146,8 +146,10 @@ injected. If not, token-lifetime tests set stored expiry times directly, as the 
 tests do; no sleeps.
 
 **A-9. A blocked password does not end live sessions** (Stage 2 design: the second factor
-held). Tokens issued from such a session stay valid too. Record in the contract; no change
-proposed.
+held). *Corrected after the owner's answers:* I first wrote that tokens issued from such a session
+would stay valid too. The brief says a blocked user ends single sign-on and makes the next
+refresh fail, so in Stage 3 a blocked password ends product sign-in and every grant, while the
+service session itself stays as Stage 2 left it (`docs/api/stage-3-contract.md` section 2.4).
 
 **A-10. A not-yet-enrolled admin still receives block emails** (second half of R4-2). They may
 unlock by role but cannot until they have a second factor. Left as the brief words it
