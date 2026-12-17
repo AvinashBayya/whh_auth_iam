@@ -8,10 +8,10 @@
 // max_age and acr_values, and the extra parameter `org`. Everything else is off, explicitly where
 // the library's default would be on.
 import { createPrivateKey } from "node:crypto";
-import Provider, { errors, type Configuration, type ErrorOut, type JWK, type KoaContextWithOIDC } from "oidc-provider";
+import Provider, { errors, interactionPolicy, type Configuration, type ErrorOut, type JWK, type KoaContextWithOIDC } from "oidc-provider";
 import type { AppConfig } from "../../../../packages/core/src/config.ts";
 import { deriveKey, openFor } from "../../../../packages/core/src/secret-box.ts";
-import type { SigningKeyRecord } from "../db/oidc-records.ts";
+import { findApplicationByKey, type SigningKeyRecord } from "../db/oidc-records.ts";
 import { makeAdapter } from "./adapter.ts";
 import { errorPage, escapeHtml, PAGE_HEADERS, renderPage } from "./pages.ts";
 import { currentOidcContext } from "./request-context.ts";
@@ -99,6 +99,47 @@ const refuseFetch = async (): Promise<Response> => {
   throw new Error("outbound requests are refused");
 };
 
+/**
+ * Whether this authorization asks for a second factor (section 2.6): the application has
+ * require_mfa, or the request asks for urn:whh:acr:mfa.
+ */
+export async function wantsSecondFactor(clientId: string, acrValues: unknown): Promise<boolean> {
+  if (typeof acrValues === "string" && acrValues.split(" ").includes(ACR_MFA)) return true;
+  return (await findApplicationByKey(clientId))?.require_mfa === true;
+}
+
+/**
+ * The interaction policy: the library's own (login, then consent) with two checks added to its
+ * login prompt, so that a library session that exists already is used only while the service
+ * session behind it allows it (section 2.4). Each makes the library send the browser to the
+ * sign-in pages, or answer an error with prompt=none.
+ */
+function policy() {
+  const { base, Check } = interactionPolicy;
+  const p = base();
+  const login = p.get("login")!;
+  // Conditions 1 to 5: the session cookie names a usable service session of the same user, who is
+  // not locked. An enroll_only session is left to the next check.
+  login.checks.add(new Check("service_session", "End-User authentication is required", "login_required", (ctx) => {
+    const accountId = ctx.oidc.session?.accountId;
+    if (!accountId) return Check.NO_NEED_TO_PROMPT; // the library's own no_session check asks
+    const s = currentOidcContext()?.productSession;
+    if (!s || s.userId !== accountId || s.locked) return Check.REQUEST_PROMPT;
+    return s.usable || s.scope === "enroll_only" ? Check.NO_NEED_TO_PROMPT : Check.REQUEST_PROMPT;
+  }));
+  // Condition 9 and section 2.6: an enroll_only session, or a second factor wanted and this
+  // session has none (its user has none: a user who has one always signs in with it).
+  login.checks.add(new Check("second_factor", "a second factor is required", "interaction_required", async (ctx) => {
+    const s = currentOidcContext()?.productSession;
+    const accountId = ctx.oidc.session?.accountId;
+    if (!accountId || !s || s.userId !== accountId) return Check.NO_NEED_TO_PROMPT;
+    if (s.scope === "enroll_only") return Check.REQUEST_PROMPT;
+    if (!s.mfa && (await wantsSecondFactor(ctx.oidc.client!.clientId, ctx.oidc.params?.acr_values))) return Check.REQUEST_PROMPT;
+    return Check.NO_NEED_TO_PROMPT;
+  }));
+  return p;
+}
+
 export type CreateProviderOptions = {
   config: AppConfig;
   signingKeys: JWK[];
@@ -149,10 +190,15 @@ export function createProvider({ config, signingKeys }: CreateProviderOptions): 
       client.tokenEndpointAuthMethod === "none" && (client.redirectUris ?? []).some((uri) => new URL(uri).origin === origin),
     fetch: refuseFetch,
     renderError,
-    // Who is signed in is decided from the service session (build item 6). Until then no account
-    // is ever found.
-    findAccount: async () => undefined,
-    interactions: { url: (_ctx, interaction) => `/interaction/${interaction.uid}` },
+    // Who is signed in is decided by the service session: during an authorization, the account is
+    // the user of the session cookie, and no other. Build item 6 adds the claims, the code
+    // exchange, refresh and userinfo, and the entitlement and role checks.
+    findAccount: async (_ctx, sub) => {
+      const s = currentOidcContext()?.productSession;
+      if (!s || s.userId !== sub) return undefined;
+      return { accountId: sub, claims: async () => ({ sub }) };
+    },
+    interactions: { url: (_ctx, interaction) => `/interaction/${interaction.uid}`, policy: policy() },
     features: {
       userinfo: { enabled: true },
       rpInitiatedLogout: { enabled: true, logoutSource, postLogoutSuccessSource },

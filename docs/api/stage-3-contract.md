@@ -643,7 +643,10 @@ Audit: as `POST /t/{slug}/auth/login`.
 
 ### 5.4 Second-factor page: POST /interaction/{uid}/mfa
 
-Fields: `code` or `recovery_code`, `csrf`. Calls the function of `POST /t/{slug}/auth/mfa/verify`.
+Fields: `code` or `recovery_code`, `csrf`, and a hidden `org` written by the sign-in step (the
+challenge cookie does not name the organisation; the field plays the part of the `/t/{slug}` path,
+and the challenge must have been issued by that organisation, decision 96). Calls the function of
+`POST /t/{slug}/auth/mfa/verify`.
 Success: the session cookie is set, the interaction is finished. Failure: `401`, the page again
 with "That code did not work."; `429` over a limit. All stage 2 rules hold: ten wrong codes
 block, replayed codes are refused.
@@ -659,7 +662,11 @@ Audit: as `POST /t/{slug}/auth/mfa/verify`.
 - `POST /interaction/{uid}/enroll/confirm` (`code`, `csrf`): calls the function of
   `POST /me/mfa/totp/confirm`. Shows the recovery codes once, with a "Continue" form.
 - `POST /interaction/{uid}/continue` (`csrf`): finishes the interaction. The new session has
-  `auth_methods` `{pwd,otp}`, so the token says `urn:whh:acr:mfa`.
+  `auth_methods` `{pwd,otp}`, so the token says `urn:whh:acr:mfa`. If confirming replaced the
+  service session that the library's sign-in in this browser belonged to, that sign-in has ended
+  (section 2.4) and the interaction with it: `Continue` then sends the browser to `/oidc/auth`
+  with the same request the interaction was made for, which goes through with the new session
+  without a page (decision 97). The cookie, `Origin` and token checks of section 5.1 apply.
 
 Errors: wrong code `401` with "That code did not work."; others as the JSON routes, as pages.
 Audit: as the JSON routes.
@@ -1064,3 +1071,8 @@ are refused. Decision 89.
   allow the script, so the browser stays on that page. Only a product that sends a mode it was
   not registered for reaches it, and no code is ever issued. Proposal: none; recorded (build
   item 4).
+- **G-5.** `prompt=none` from a browser that is signed in to the service (`POST /t/{slug}/auth/login`)
+  but has not yet signed in to any product answers `login_required`: the library's sign-in in a
+  browser begins with an interaction, and `prompt=none` allows none. The same request without
+  `prompt=none` goes through without a page. Proposal: none; the integration guide says so (build
+  item 5).

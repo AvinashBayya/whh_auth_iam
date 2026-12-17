@@ -19,6 +19,7 @@ const ALLOWED_DEPENDENCIES = {
   nodemailer: "Outbound email delivery over SMTP in hosted mode (or configured local SMTP)",
   "oidc-provider": "OpenID Connect protocol (stage 3, rule 13; pinned 9.16.1, MIT, OpenID Certified). It can fetch client-supplied addresses (jwks_uri, sector_identifier_uri, request_uri); its fetch setting is a function that refuses every call, and nothing it could fetch is ever configured (apps/api/src/oidc/provider.ts)",
   pg: "PostgreSQL driver; connects only to the configured database",
+  uqr: "QR code of the authenticator secret on the enrollment page, made on the server as inline SVG (stage 3 brief: one small permissive dependency; pinned 0.1.3, MIT, no dependencies, no network code). The secret never leaves the service",
   zod: "Request and input schema validation",
 };
 const RULES = [

@@ -77,8 +77,16 @@ export async function recordFailure(req: FastifyRequest, tenantId: string, event
 
 export type RateLimitSpec = { key: string; windowSeconds: number; max: number };
 
+/**
+ * The CSRF token of a sign-in page (stage 3, decision A-6): a hidden form field, computed for
+ * `interaction:{uid}` instead of the session id. The same check as the header token, on another
+ * binding; there is no option that skips it.
+ */
+export type FormCsrf = { bindTo: string; submitted: unknown };
+
 export type AuthGuardOptions = {
-  csrf?: boolean;
+  /** `true`: the X-CSRF-Token header, bound to the session. A FormCsrf: a sign-in page's form field. */
+  csrf?: true | FormCsrf;
   /**
    * Let an `enroll_only` session call this route. The default is the safe one: a route is
    * `full`-only unless it says otherwise (contract 2.5). Only GET /me, logout and the
@@ -131,6 +139,18 @@ export async function runWithAuth<T>(
   return guarded(req, cfg, opts, handler);
 }
 
+/**
+ * A session as every guard sees it (contract 2.5), decided from the database on each request:
+ * null when it is not signed in (it has no second-factor check but its user now has a confirmed
+ * second factor); `enroll_only` if it was created as one, or if a second factor is now required
+ * and the user has none. Shared by the routes' guards and product sign-in (stage 3).
+ */
+export function effectiveSession(stored: AuthContext): AuthContext | null {
+  if (stored.hasConfirmedMfa && stored.mfaVerifiedAt === null) return null;
+  const enrollOnly = stored.scope === "enroll_only" || (stored.mfaRequired && !stored.hasConfirmedMfa);
+  return { ...stored, scope: enrollOnly ? "enroll_only" : "full" };
+}
+
 async function guarded<T>(
   req: FastifyRequest,
   cfg: AppConfig,
@@ -139,15 +159,13 @@ async function guarded<T>(
 ): Promise<T> {
   const rawToken = parseCookie(req.headers.cookie, cfg.session.cookieName);
   const result = await withAuth(rawToken, async (stored, db) => {
-    if (stored.hasConfirmedMfa && stored.mfaVerifiedAt === null) {
-      throw unauthenticated();
-    }
-    const enrollOnly = stored.scope === "enroll_only" || (stored.mfaRequired && !stored.hasConfirmedMfa);
-    const ctx: AuthContext = { ...stored, scope: enrollOnly ? "enroll_only" : "full" };
+    const ctx = effectiveSession(stored);
+    if (!ctx) throw unauthenticated();
 
     if (opts.csrf) {
       requireAllowedOrigin(req, cfg);
-      if (!verifyCsrfToken(cfg.keys.csrfSecret, ctx.sessionId, req.headers["x-csrf-token"])) {
+      const [bindTo, submitted] = opts.csrf === true ? [ctx.sessionId, req.headers["x-csrf-token"]] : [opts.csrf.bindTo, opts.csrf.submitted];
+      if (!verifyCsrfToken(cfg.keys.csrfSecret, bindTo, submitted)) {
         throw csrfFailed("Invalid or missing CSRF token.");
       }
     }
@@ -480,10 +498,10 @@ export type PasswordCheckDeps = SettleDeps & { dummyHash: string };
  */
 export async function confirmCurrentPassword(
   req: FastifyRequest, deps: PasswordCheckDeps,
-  guard: Pick<AuthGuardOptions, "allowEnrollOnly" | "permission">, password: string, action: string,
+  guard: Pick<AuthGuardOptions, "allowEnrollOnly" | "permission" | "csrf">, password: string, action: string,
 ): Promise<void> {
   const { config: cfg, clock, dummyHash } = deps;
-  const opts: AuthGuardOptions = { csrf: true, ...guard };
+  const opts: AuthGuardOptions = { ...guard, csrf: guard.csrf ?? true };
 
   // 1. Who is asking, and which hash is the account's.
   const pre = await runWithAuth(req, cfg, opts, async (ctx, db) => {

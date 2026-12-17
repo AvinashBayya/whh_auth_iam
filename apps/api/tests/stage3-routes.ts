@@ -7,8 +7,8 @@
 // covers every route here. A route that is added and put in neither file's tour makes one of the
 // two fail.
 
-export const STAGE3_ROUTES: readonly string[] = [
-  // Build item 4: the library's addresses (contract section 2.1, CORS preflight of section 4).
+/** Build item 4: the library's addresses (contract section 2.1, CORS preflight of section 4). */
+export const LIBRARY_ROUTES: readonly string[] = [
   "GET /.well-known/openid-configuration",
   "GET /oidc/jwks",
   "GET /oidc/auth",
@@ -22,6 +22,20 @@ export const STAGE3_ROUTES: readonly string[] = [
   "POST /oidc/session/end/confirm",
   "GET /oidc/session/end/success",
 ];
+
+/** Build item 5: the sign-in pages (contract section 5). */
+export const PAGE_ROUTES: readonly string[] = [
+  "GET /signin/style.css",
+  "GET /interaction/:uid",
+  "POST /interaction/:uid/login",
+  "POST /interaction/:uid/mfa",
+  "POST /interaction/:uid/enroll/start",
+  "POST /interaction/:uid/enroll/confirm",
+  "POST /interaction/:uid/continue",
+];
+
+/** Every route added in stage 3. */
+export const STAGE3_ROUTES: readonly string[] = [...LIBRARY_ROUTES, ...PAGE_ROUTES];
 
 /** Every route an app serves, as "METHOD /path", from Fastify's own table. HEAD is left out: it is GET. */
 export function routeTable(app: { printRoutes(opts: { commonPrefix: boolean }): string }): string[] {

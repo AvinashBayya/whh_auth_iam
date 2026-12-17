@@ -18,7 +18,10 @@ import { rateLimitHit, rateLimitReached } from "../db/tenant-db.ts";
 import { sha256Hex } from "../http/guards.ts";
 import { errorPage, PAGE_HEADERS } from "../oidc/pages.ts";
 import { DISCOVERY_PATH, OIDC_PATHS } from "../oidc/provider.ts";
-import { runWithOidcContext } from "../oidc/request-context.ts";
+import { runWithOidcContext, type OidcRequestContext } from "../oidc/request-context.ts";
+import { productSession } from "../oidc/service-session.ts";
+import { parseCookie } from "../http/cookies.ts";
+import type { Clock } from "../security/clock.ts";
 
 /** The routes that reach the library, as "METHOD /path". */
 export const OIDC_ROUTES: ReadonlyArray<readonly ["GET" | "POST" | "OPTIONS", string]> = [
@@ -97,9 +100,13 @@ export type OidcRoutesOptions = {
   config: AppConfig;
   /** Undefined when the service has no active signing key: every route then answers 503. */
   provider: Provider | undefined;
+  clock: Clock;
 };
 
-export function oidcRoutes({ config: cfg, provider }: OidcRoutesOptions) {
+/** The routes at which the browser's service session matters to the library (section 2.4). */
+const BROWSER_ROUTES = new Set([`GET ${OIDC_PATHS.authorization}`, `GET ${OIDC_PATHS.authorization}/:uid`]);
+
+export function oidcRoutes({ config: cfg, provider, clock }: OidcRoutesOptions) {
   const rl = cfg.rateLimits;
   // A failed client authentication is counted once the library has decided it and before its
   // answer is sent: the token endpoint answers 401 for invalid_client only. The address is the
@@ -168,8 +175,16 @@ export function oidcRoutes({ config: cfg, provider }: OidcRoutesOptions) {
           for (const [name, value] of Object.entries(reply.getHeaders())) {
             if (value !== undefined) raw.setHeader(name, value as string | number | readonly string[]);
           }
+          // The service session named by the session cookie: the interaction policy checks it, and
+          // a library session or grant saved in this request belongs to it while it is usable.
+          const context: OidcRequestContext = {};
+          if (BROWSER_ROUTES.has(route)) {
+            const session = await productSession(parseCookie(req.headers.cookie, cfg.session.cookieName), clock);
+            context.productSession = session;
+            if (session?.usable) context.serviceSessionId = session.sessionId;
+          }
           reply.hijack();
-          await runWithOidcContext({}, () => callback(libraryRequest(req), raw));
+          await runWithOidcContext(context, () => callback(libraryRequest(req), raw));
           return reply;
         },
       });

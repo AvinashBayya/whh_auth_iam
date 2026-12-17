@@ -11,6 +11,7 @@ import { meRoutes } from "./routes/me.ts";
 import { mfaAuthRoutes } from "./routes/mfa-auth.ts";
 import { mfaRoutes } from "./routes/mfa.ts";
 import { isOidcPath, oidcRoutes } from "./routes/oidc.ts";
+import { signinRoutes } from "./routes/signin.ts";
 import { loadSigningKeys } from "./db/oidc-records.ts";
 import { createProvider, openSigningKeys } from "./oidc/provider.ts";
 import { passwordRoutes } from "./routes/password.ts";
@@ -177,7 +178,8 @@ export async function buildApp(opts: BuildAppOptions) {
     ? createProvider({ config: cfg, signingKeys: openSigningKeys(signingKeys, cfg.keys) })
     : undefined;
   app.decorate("oidcReady", provider !== undefined);
-  await app.register(oidcRoutes({ config: cfg, provider }));
+  await app.register(oidcRoutes({ config: cfg, provider, clock }));
+  await app.register(signinRoutes({ config: cfg, provider, mailer, dummyHash, clock }));
 
   return app;
 }

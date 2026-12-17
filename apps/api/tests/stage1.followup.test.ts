@@ -84,6 +84,9 @@ const PUBLIC = [
   "GET /.well-known/openid-configuration", "GET /oidc/jwks", "GET /oidc/auth", "GET /oidc/auth/:uid",
   "POST /oidc/token", "OPTIONS /oidc/token", "GET /oidc/userinfo", "POST /oidc/userinfo", "OPTIONS /oidc/userinfo",
   "GET /oidc/session/end", "POST /oidc/session/end/confirm", "GET /oidc/session/end/success",
+  // The sign-in pages (M-2 approval).
+  "GET /signin/style.css", "GET /interaction/:uid", "POST /interaction/:uid/login", "POST /interaction/:uid/mfa",
+  "POST /interaction/:uid/enroll/start", "POST /interaction/:uid/enroll/confirm", "POST /interaction/:uid/continue",
 ];
 /** The routes that have opted in to an enroll_only session: who am I, sign out, and enrolling. */
 const ENROLL_ONLY_ALLOWED = ["GET /me", "POST /auth/logout", "GET /me/mfa", "POST /me/mfa/totp/start", "POST /me/mfa/totp/confirm"];

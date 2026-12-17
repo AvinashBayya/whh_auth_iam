@@ -12,7 +12,7 @@ import { runAppCommand } from "../src/cli/applications.ts";
 import { runKeysCommand } from "../src/cli/keys.ts";
 import { pool } from "../src/db/tenant-db.ts";
 import { makeTestEnv } from "./helpers.ts";
-import { STAGE3_ROUTES } from "./stage3-routes.ts";
+import { LIBRARY_ROUTES, STAGE3_ROUTES } from "./stage3-routes.ts";
 
 const ROOT = path.join(path.dirname(fileURLToPath(import.meta.url)), "..", "..", "..");
 const appUrl = new URL(process.env.DATABASE_URL ?? "postgres://iam_app:iam_app_dev@127.0.0.1:5433/iam_test");
@@ -61,7 +61,7 @@ function serviceHeaders(res: Res, what: string): void {
 test("without an active signing key every library address answers 503, and the server refuses to start", async () => {
   const app = await startApp();
   assert.equal(app.oidcReady, false);
-  for (const route of STAGE3_ROUTES) {
+  for (const route of LIBRARY_ROUTES) {
     const [method, pattern] = route.split(" ") as ["GET" | "POST" | "OPTIONS", string];
     const res = await app.inject({ method, url: pattern.replace(":uid", "abc"), headers: HOST });
     assert.equal(res.statusCode, 503, route);
