@@ -80,6 +80,30 @@ export async function buildApp(opts: BuildAppOptions) {
     });
   });
 
+  // The timer and the register of after-response work.
+  const timeout = opts.timeout ?? systemTimeout;
+  const background = new Set<Promise<void>>();
+
+  // The first hook of all, so that every request has its queue (see "Work that must not delay
+  // an answer" below). `close` on the response is emitted when it has been sent and also when
+  // the connection goes away before that.
+  app.addHook("onRequest", (req, reply, done) => {
+    const waiting: AfterResponseTask[] = [];
+    let ended = false;
+    const start = (task: AfterResponseTask) => {
+      const running: Promise<void> = (async () => task({ timeout }))()
+        .catch((err: unknown) => { req.log.error({ event: "background.failed", err: { name: (err as Error)?.name } }, "after-response work failed"); })
+        .finally(() => { background.delete(running); });
+      background.add(running);
+    };
+    req.afterResponse = {
+      push: (task) => { if (ended) start(task); else waiting.push(task); },
+      end: () => { ended = true; for (const task of waiting.splice(0)) start(task); },
+    };
+    reply.raw.once("close", () => req.afterResponse?.end());
+    done();
+  });
+
   // Security headers and CORS preflight/response headers on allowed origins.
   const allowedOrigins = new Set([cfg.origins.app, ...cfg.origins.cors]);
   app.addHook("onRequest", async (req, reply) => {
@@ -102,19 +126,12 @@ export async function buildApp(opts: BuildAppOptions) {
   });
 
   // Work that must not delay an answer (guards.ts, announcePasswordKnown) is queued on the
-  // request and started here, once the response has been sent. Each task catches its own errors.
-  const timeout = opts.timeout ?? systemTimeout;
-  const background = new Set<Promise<void>>();
+  // request and started when the request has ENDED, for whatever reason: the response was
+  // sent, or the client closed the connection first (fourth review of stage 2, R4-1). If the
+  // request has ended already when the work is queued, it starts at once. Each task catches its
+  // own errors.
   app.decorateRequest("afterResponse", null);
-  app.addHook("onResponse", (req, _reply, done) => {
-    for (const task of req.afterResponse ?? []) {
-      const running: Promise<void> = (async (t: AfterResponseTask) => t({ timeout }))(task)
-        .catch((err: unknown) => { req.log.error({ event: "background.failed", err: { name: (err as Error)?.name } }, "after-response work failed"); })
-        .finally(() => { background.delete(running); });
-      background.add(running);
-    }
-    done();
-  });
+  app.addHook("onResponse", (req, _reply, done) => { req.afterResponse?.end(); done(); });
   app.decorate("backgroundIdle", async () => {
     while (background.size > 0) await Promise.allSettled([...background]);
   });

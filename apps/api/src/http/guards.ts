@@ -228,10 +228,16 @@ export type Timeout = (ms: number) => { promise: Promise<void>; cancel(): void }
 /** Work to do once the response has been sent. It must catch its own errors. */
 export type AfterResponseTask = (ctx: { timeout: Timeout }) => Promise<void>;
 
+/**
+ * Work for after the request has ended: the response was sent, or the client went away first.
+ * push() after that moment starts the work at once.
+ */
+export type AfterResponseQueue = { push(task: AfterResponseTask): void; end(): void };
+
 declare module "fastify" {
   interface FastifyRequest {
-    /** Run by app.ts after the response has gone out. Never awaited by the request. */
-    afterResponse: AfterResponseTask[] | null;
+    /** Run by app.ts when the request has ended, sent or closed. Never awaited by the request. */
+    afterResponse: AfterResponseQueue | null;
   }
   interface FastifyInstance {
     /** Resolves when no after-response work is running. For shutdown and for tests. */
@@ -299,7 +305,8 @@ export const NOTICE_SEND_TIMEOUT_MS = 10_000;
  *
  *  - now, with the request's transaction over: claim the right to send (one of any number of
  *    requests gets it) and write the audit event;
- *  - after the response has gone out (afterResponse, app.ts): send, with a timeout; then, on a
+ *  - when the request has ended, whether the response went out or the client closed the
+ *    connection first (afterResponse, app.ts): send, with a timeout; then, on a
  *    connection taken only at that point, mark the slot if the send succeeded or give the claim
  *    back if it did not, so that the next wrong code tries again.
  *
@@ -341,7 +348,9 @@ export async function announcePasswordKnown(
   if (!who) return settle(claimedAt, false);
   const to = who;
 
-  (req.afterResponse ??= []).push(async ({ timeout }) => {
+  const queue = req.afterResponse;
+  if (!queue) return settle(claimedAt, false); // no queue, no send: give the claim back
+  queue.push(async ({ timeout }) => {
     let sent = false;
     const limit = timeout(NOTICE_SEND_TIMEOUT_MS);
     try {
