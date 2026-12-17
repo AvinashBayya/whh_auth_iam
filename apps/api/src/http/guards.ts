@@ -242,6 +242,8 @@ declare module "fastify" {
   interface FastifyInstance {
     /** Resolves when no after-response work is running. For shutdown and for tests. */
     backgroundIdle(): Promise<void>;
+    /** Whether product sign-in is served: an active signing key was loaded at start (stage 3). */
+    oidcReady: boolean;
   }
 }
 

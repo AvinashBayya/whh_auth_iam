@@ -10,6 +10,9 @@ import { invitationRoutes } from "./routes/invitations.ts";
 import { meRoutes } from "./routes/me.ts";
 import { mfaAuthRoutes } from "./routes/mfa-auth.ts";
 import { mfaRoutes } from "./routes/mfa.ts";
+import { isOidcPath, oidcRoutes } from "./routes/oidc.ts";
+import { loadSigningKeys } from "./db/oidc-records.ts";
+import { createProvider, openSigningKeys } from "./oidc/provider.ts";
 import { passwordRoutes } from "./routes/password.ts";
 import { signupRoutes } from "./routes/signup.ts";
 import { userRoutes } from "./routes/users.ts";
@@ -54,6 +57,16 @@ export async function buildApp(opts: BuildAppOptions) {
     ],
     censor: "[REDACTED]",
   };
+  // Decision A-3: a request is logged with its path only, never its query string, on every route.
+  // (The sign-in protocol carries state, nonce and PKCE values in the query.)
+  const serializers = {
+    req: (req: { method?: string; url?: string; ip?: string; socket?: { remotePort?: number } }) => ({
+      method: req.method,
+      url: typeof req.url === "string" ? req.url.split("?", 1)[0] : undefined,
+      remoteAddress: req.ip,
+      remotePort: req.socket?.remotePort,
+    }),
+  };
   const app = Fastify({
     bodyLimit: 16 * 1024,
     // Stage 1 audit, M-5. X-Forwarded-For, -Proto and -Host are believed only on a connection
@@ -62,10 +75,10 @@ export async function buildApp(opts: BuildAppOptions) {
     // addresses and ranges only and can never cover every peer (config.ts, TRUSTED_PROXIES).
     trustProxy: cfg.trustedProxies.length > 0 ? [...cfg.trustedProxies] : false,
     logger: opts.logStream
-      ? { level: "trace", stream: opts.logStream, redact }
+      ? { level: "trace", stream: opts.logStream, redact, serializers }
       : cfg.nodeEnv === "test"
         ? false
-        : { level: cfg.logLevel, redact },
+        : { level: cfg.logLevel, redact, serializers },
   });
 
   // Each configuration warning is logged once, at startup, at warn level. None contains a secret.
@@ -118,6 +131,10 @@ export async function buildApp(opts: BuildAppOptions) {
     // Responses carry session state, CSRF tokens and, in stage 2, secrets that are shown once.
     reply.header("Cache-Control", "no-store");
     const origin = req.headers.origin;
+    // The library answers cross-origin requests to its own addresses itself (stage 3 contract
+    // section 4): any origin for discovery and keys, a public application's own origins for token
+    // and userinfo.
+    if (isOidcPath(req.url)) return;
     if (typeof origin === "string" && allowedOrigins.has(origin)) {
       reply.header("Access-Control-Allow-Origin", origin);
       reply.header("Access-Control-Allow-Credentials", "true");
@@ -152,6 +169,15 @@ export async function buildApp(opts: BuildAppOptions) {
   await app.register(passwordRoutes({ config: cfg, mailer, blocklist, dummyHash, clock }));
   await app.register(invitationRoutes({ config: cfg, mailer, blocklist, dummyHash, clock }));
   await app.register(userRoutes({ config: cfg, mailer, clock }));
+
+  // Product sign-in (stage 3). The signing keys are read once, here (contract section 2.7). Without
+  // an active key the library's routes answer 503, and server.ts refuses to start.
+  const signingKeys = await loadSigningKeys();
+  const provider = signingKeys.some((k) => k.state === "active")
+    ? createProvider({ config: cfg, signingKeys: openSigningKeys(signingKeys, cfg.keys) })
+    : undefined;
+  app.decorate("oidcReady", provider !== undefined);
+  await app.register(oidcRoutes({ config: cfg, provider }));
 
   return app;
 }

@@ -42,7 +42,7 @@ the OpenID conformance suite run.
   (`https` in staging and production, in both modes) stays.
 - **Start-up guard (D-1):** with `NODE_ENV=test` the service refuses to start unless the issuer's
   host is `localhost` or `127.0.0.1`. Tested.
-- The library's addresses:
+- The library's addresses, mounted one by one (decision 94):
 
 | What | Method and path |
 |---|---|
@@ -50,8 +50,8 @@ the OpenID conformance suite run.
 | Published keys | `GET /oidc/jwks` |
 | Authorization | `GET /oidc/auth` |
 | Authorization, resumed after a sign-in page (the library's own) | `GET /oidc/auth/{uid}` |
-| Token | `POST /oidc/token` |
-| Userinfo | `GET /oidc/userinfo`, `POST /oidc/userinfo` |
+| Token | `POST /oidc/token` (and its CORS preflight, `OPTIONS`) |
+| Userinfo | `GET /oidc/userinfo`, `POST /oidc/userinfo` (and its CORS preflight, `OPTIONS`) |
 | Logout | `GET /oidc/session/end`, `POST /oidc/session/end/confirm`, `GET /oidc/session/end/success` |
 
 Every other path under `/oidc/` is `404`. In particular these do not exist: registration,
@@ -126,9 +126,11 @@ client credentials or token exchange.
   the request passes straight through. The demo-product test proves it: a refresh token is issued
   and no consent page appears (the owner's decision).
 - **The library's cookies:** `_interaction`, `_interaction_resume`, `_session` (the library's
-  names), `HttpOnly`, `SameSite=Lax`, `Secure` when the scheme is `https`, signed with
-  `OIDC_COOKIE_SECRET` (section 2.13). They identify library records only; who is signed in is
-  always decided from the service session (section 2.4).
+  names), `HttpOnly`, `SameSite=Lax`, `Secure` when the scheme is `https`, signed (`.sig`
+  cookies) with a key derived from the master key, `deriveKey(master key, "oidc-cookies|v1")`,
+  for the active key version first and the others while a rotation is under way (decision 93;
+  no setting of its own). They identify library records only; who is signed in is always
+  decided from the service session (section 2.4).
 
 ### 2.3 Lifetimes
 
@@ -362,7 +364,7 @@ shape. At the authorization endpoint an error goes back to the application's reg
 |---|---|---|
 | Authorization | `invalid_request` | a missing or bad parameter, `response_mode` other than `query`, PKCE missing or method not `S256` |
 | Authorization | `unsupported_response_type` | anything but `code` |
-| Authorization | `invalid_scope` | a scope that is not one of the four |
+| Authorization | (none) | a scope that is not one of the four is ignored, as OpenID Connect Core 3.1.2.1 says, and never granted (not refused; build item 4) |
 | Authorization | `request_not_supported`, `request_uri_not_supported`, `registration_not_supported` | those parameters |
 | Authorization | `login_required` | `prompt=none` without a usable session |
 | Authorization | `interaction_required` | `prompt=none` that needs a second factor or an enrollment |
@@ -406,8 +408,7 @@ Sign-in pages and the new JSON routes use the stage 1 conventions. JSON codes ad
 
 | Setting | Meaning |
 |---|---|
-| `OIDC_COOKIE_SECRET` | Required. 32 random bytes, base64 or base64url. Signs the library's cookies. Must differ from every other secret |
-| `RL_OIDC_*` | Section 2.10 |
+| `RL_OIDC_*` | Section 2.10: `RL_OIDC_AUTHORIZE_PER_IP_PER_MIN`, `RL_OIDC_AUTHORIZE_PER_CLIENT_PER_MIN`, `RL_OIDC_TOKEN_PER_IP_PER_MIN`, `RL_OIDC_TOKEN_PER_CLIENT_PER_MIN`, `RL_OIDC_CLIENT_AUTH_FAILS_PER_IP` |
 | `TRUSTED_PROXIES` | Phase 0, decision 74 |
 
 `TENANT_QUOTA_OIDC_APPS` (stage 0) stays unused: applications are platform-wide in stage 3.
@@ -466,15 +467,18 @@ the `oidc:manage` permission; the permission map is not changed.
 ## 4. Protocol endpoints
 
 Served by the library. Before a request reaches it: the rate limits of section 2.10, the 16 KB
-body limit (`413` when a request declares a larger body; the library's own limit stops a larger
-body sent without a declared length), the scheme and host hand-over of section 2.1, and the
-response headers `Cache-Control: no-store`, `X-Content-Type-Options: nosniff`,
-`Referrer-Policy: strict-origin-when-cross-origin`. The organisation is never read from a
-parameter.
+body limit (the service reads the body, `413` above 16 KB whether declared or not, and hands the
+same bytes to the library), the scheme and host hand-over of section 2.1, and the response
+headers `Cache-Control: no-store`, `X-Content-Type-Options: nosniff`,
+`Referrer-Policy: strict-origin-when-cross-origin`. The library's pages (the error page and the
+sign-out pages) carry the page headers of section 5.1 instead. The organisation is never read
+from a parameter. Without an active signing key every one of these addresses answers `503`
+(`temporarily_unavailable`); the server itself does not start without one (section 2.7).
 
-CORS: discovery and the published keys answer any origin (the library's behaviour). The token
-and userinfo endpoints answer a cross-origin request only for a `public` application, from the
-origin of one of its own redirect addresses (`clientBasedCORS`).
+CORS: discovery and the published keys answer any origin (the library's behaviour: it names the
+requesting origin, without credentials). The token and userinfo endpoints answer a cross-origin
+request only for a `public` application, from the origin of one of its own redirect addresses
+(`clientBasedCORS`). The service's own CORS rules (stage 1) do not apply to these addresses.
 
 ### GET /.well-known/openid-configuration
 
@@ -1054,3 +1058,9 @@ are refused. Decision 89.
   authorization and token). Proposal: per address, like authorization.
 - Running server instances learn of a key rotation only at restart (section 2.7). Proposal: reload
   the key set when the key table changes.
+- **G-4.** A request that asks for `response_mode=form_post` is refused (decision D-2), but the
+  library delivers that refusal in the mode asked for: a page that posts the error to the
+  registered address with an inline script. The service's `Content-Security-Policy` does not
+  allow the script, so the browser stays on that page. Only a product that sends a mode it was
+  not registered for reaches it, and no code is ever issued. Proposal: none; recorded (build
+  item 4).

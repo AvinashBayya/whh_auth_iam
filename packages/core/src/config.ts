@@ -75,6 +75,11 @@ export type AppConfig = Readonly<{
     mfaPerAccount: number;
     signupPerIpPerHour: number;
     invitesPerTenantPerHour: number;
+    oidcAuthorizePerIpPerMin: number;
+    oidcAuthorizePerClientPerMin: number;
+    oidcTokenPerIpPerMin: number;
+    oidcTokenPerClientPerMin: number;
+    oidcClientAuthFailsPerIp: number;
   };
   quotas: { users: number; oidcApps: number };
   email: {
@@ -240,6 +245,18 @@ export function loadConfig(env: Record<string, string | undefined> = process.env
       }
     }
   }
+  // Stage 3, decision D-1. APP_ORIGIN is the issuer of the sign-in service. In hosted mode it is
+  // https, except on this machine (localhost or 127.0.0.1) with NODE_ENV development or test.
+  // With NODE_ENV=test the service never starts on any other host, so a test setting cannot
+  // serve real users over http.
+  if (appOrigin) {
+    const host = new URL(appOrigin).hostname;
+    const loopback = host === "localhost" || host === "127.0.0.1";
+    if (!strict && deploymentMode === "hosted" && !appOrigin.startsWith("https://") && !loopback) {
+      problems.push("APP_ORIGIN must use https in hosted mode unless its host is localhost or 127.0.0.1");
+    }
+    if (nodeEnv === "test" && !loopback) problems.push("APP_ORIGIN must be on localhost or 127.0.0.1 when NODE_ENV is test");
+  }
 
   // ---- database
   const dbUrl = r.url("DATABASE_URL", { protocols: ["postgres:", "postgresql:"] });
@@ -339,6 +356,14 @@ export function loadConfig(env: Record<string, string | undefined> = process.env
     mfaPerAccount: r.int("RL_MFA_PER_ACCOUNT", { min: 3, max: 100, def: 10 }),
     signupPerIpPerHour: r.int("RL_SIGNUP_PER_IP_PER_HOUR", { min: 1, max: 100, def: 5 }),
     invitesPerTenantPerHour: r.int("RL_INVITES_PER_TENANT_PER_HOUR", { min: 1, max: 500, def: 20 }),
+    // Stage 3 contract section 2.10. The token endpoint's limits are high because a product
+    // server sends every user's refreshes from one address.
+    oidcAuthorizePerIpPerMin: r.int("RL_OIDC_AUTHORIZE_PER_IP_PER_MIN", { min: 1, max: 6000, def: 60 }),
+    oidcAuthorizePerClientPerMin: r.int("RL_OIDC_AUTHORIZE_PER_CLIENT_PER_MIN", { min: 1, max: 60000, def: 600 }),
+    oidcTokenPerIpPerMin: r.int("RL_OIDC_TOKEN_PER_IP_PER_MIN", { min: 1, max: 60000, def: 600 }),
+    oidcTokenPerClientPerMin: r.int("RL_OIDC_TOKEN_PER_CLIENT_PER_MIN", { min: 1, max: 60000, def: 1200 }),
+    // Failed client authentication per address, in a 15-minute window.
+    oidcClientAuthFailsPerIp: r.int("RL_OIDC_CLIENT_AUTH_FAILS_PER_IP", { min: 1, max: 1000, def: 10 }),
   };
 
   // ---- email
@@ -429,6 +454,11 @@ export function loadConfig(env: Record<string, string | undefined> = process.env
       mfaPerAccount: rateLimits.mfaPerAccount!,
       signupPerIpPerHour: rateLimits.signupPerIpPerHour!,
       invitesPerTenantPerHour: rateLimits.invitesPerTenantPerHour!,
+      oidcAuthorizePerIpPerMin: rateLimits.oidcAuthorizePerIpPerMin!,
+      oidcAuthorizePerClientPerMin: rateLimits.oidcAuthorizePerClientPerMin!,
+      oidcTokenPerIpPerMin: rateLimits.oidcTokenPerIpPerMin!,
+      oidcTokenPerClientPerMin: rateLimits.oidcTokenPerClientPerMin!,
+      oidcClientAuthFailsPerIp: rateLimits.oidcClientAuthFailsPerIp!,
     },
     quotas: { users: quotas.users!, oidcApps: quotas.oidcApps! },
     email: { provider: emailProvider!, from: emailFrom!, smtp },

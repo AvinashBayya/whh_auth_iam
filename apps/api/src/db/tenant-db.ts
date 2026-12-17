@@ -133,6 +133,18 @@ export async function rateLimitHit(bucketKey: string, windowSeconds: number, max
   return r.rows[0].ok === true;
 }
 
+/**
+ * Whether a bucket has already reached `max` hits in its current window, without counting a hit.
+ * For a limit on failures that refuses a request before it is tried (stage 3 contract section
+ * 2.10, failed client authentication); the failures themselves are counted with rateLimitHit().
+ */
+export async function rateLimitReached(bucketKey: string, windowSeconds: number, max: number): Promise<boolean> {
+  const r = await pool.query(
+    "SELECT EXISTS (SELECT 1 FROM rate_limits WHERE bucket_key = $1 AND window_start + make_interval(secs => $2) > now() AND hits >= $3) AS reached",
+    [bucketKey, windowSeconds, max]);
+  return r.rows[0].reached === true;
+}
+
 export type TenantSummary = {
   id: string;
   slug: string;

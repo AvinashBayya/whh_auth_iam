@@ -49,6 +49,12 @@ npm run recover-owner -- --slug acme [--email owner@acme.example]               
 npm run unlock-user -- --slug acme --email user@acme.example                    # local mode only
 ```
 
+Product sign-in (stage 3) needs signing keys before the server will start. Once, as the operator
+(with `MIGRATION_DATABASE_URL` set): `node apps/api/src/cli/iam.ts keys init`. Without an active
+key `npm start` stops with a message that names the command. Applications, roles and keys are
+managed with `node apps/api/src/cli/iam.ts app …` and `… keys …` (`docs/api/stage-3-contract.md`
+section 8).
+
 `recover-owner` is for an organisation whose only owner has lost both the authenticator and the
 recovery codes. It refuses to run unless `DEPLOYMENT_MODE=local`. For a hosted deployment follow
 `docs/runbooks/owner-recovery.md`.
@@ -82,7 +88,7 @@ docs/              decisions, API contracts, stage reports, runbooks, original r
    The exceptions are the few queries that must run before an organisation is known. They are all
    in `apps/api/src/db/`, none of them reads a table that holds an organisation's data, and no
    other code may use the connection pool directly:
-   `findTenantBySlug()`, `hasAnyTenant()`, `isDbReady()`, `rateLimitHit()`, the
+   `findTenantBySlug()`, `hasAnyTenant()`, `isDbReady()`, `rateLimitHit()`, `rateLimitReached()`, the
    `auth_session_lookup()` call and the organisation status check inside `withAuth()`, and the
    `auth_challenge_lookup()` call in `findChallenge()`. `recordAudit()` opens its own transaction
    and sets the organisation the same way `withTenant()` does. Stage 3 adds, in
