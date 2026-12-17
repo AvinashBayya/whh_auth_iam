@@ -43,6 +43,27 @@ export const forbidden = (message = "You do not have permission to perform this 
 export const mfaEnrollmentRequired = () =>
   new HttpError(403, "mfa_enrollment_required", "MFA enrollment is required before continuing.");
 
+// One answer for every way a second-factor check can fail (wrong, replayed, expired, exhausted...).
+export const mfaVerificationFailed = () =>
+  new HttpError(401, "mfa_verification_failed", "Verification failed.");
+
+export const stepUpRequired = () =>
+  new HttpError(403, "step_up_required", "Confirm your one-time code to continue.");
+
+// A first enrollment needs the password to have been verified on this session in the last 10
+// minutes. Send the request again with the current password.
+export const passwordRequired = () =>
+  new HttpError(403, "password_required", "Enter your password to continue.");
+
+export const mfaRequiredByPolicy = () =>
+  new HttpError(403, "mfa_required_by_policy", "Your organisation requires a second factor, so it cannot be removed.");
+
+export const mfaNotEnrolled = () =>
+  new HttpError(409, "mfa_not_enrolled", "No second factor is set up for this account.");
+
+export const enrollmentNotPending = () =>
+  new HttpError(409, "enrollment_not_pending", "There is no pending enrollment to confirm. Start again.");
+
 export const csrfFailed = (message = "CSRF verification failed.") =>
   new HttpError(403, "csrf_failed", message);
 
@@ -58,9 +79,20 @@ export const slugTaken = () =>
 export const alreadyMember = () =>
   new HttpError(409, "already_member", "That email already has an account in this organisation.");
 
+export const cannotUnlock = (message: string) =>
+  new HttpError(409, "cannot_unlock", message);
+
 export const rateLimited = (retryAfterSeconds: number) =>
   new HttpError(429, "rate_limited", "Too many requests. Please try again later.", {
     headers: { "Retry-After": String(Math.max(1, Math.ceil(retryAfterSeconds))) },
+  });
+
+// A transaction was ended by PostgreSQL to break a deadlock, twice in a row (db/tenant-db.ts).
+// Nothing was changed; the same request can simply be sent again.
+export const DEADLOCK_RETRY_AFTER_SECONDS = 1;
+export const serviceUnavailable = () =>
+  new HttpError(503, "service_unavailable", "The request could not be completed right now. Nothing was changed. Please try again.", {
+    headers: { "Retry-After": String(DEADLOCK_RETRY_AFTER_SECONDS) },
   });
 
 function formatErrorBody(code: string, message: string, fields?: Record<string, string>) {
@@ -72,6 +104,12 @@ function formatErrorBody(code: string, message: string, fields?: Record<string, 
 }
 
 export function errorHandler(err: FastifyError | Error, _req: FastifyRequest, reply: FastifyReply) {
+  // SQLSTATE 40P01. withTenant() has already run the transaction a second time.
+  if ((err as { code?: unknown }).code === "40P01") {
+    reply.log.warn({ event: "db.deadlock" }, "a transaction was a deadlock victim twice in a row; answered 503");
+    err = serviceUnavailable();
+  }
+
   if (err instanceof HttpError) {
     if (err.headers) {
       for (const [k, v] of Object.entries(err.headers)) reply.header(k, v);
@@ -103,6 +141,15 @@ export function errorHandler(err: FastifyError | Error, _req: FastifyRequest, re
     return reply.status(400).send(formatErrorBody("invalid_request", "Malformed JSON request body."));
   }
 
-  reply.log.error({ err: { name: err.name, message: err.message } }, "unhandled request error");
+  // The class of the error and, for a database error, its five-character error class. Never the
+  // message: it can quote a row, an email address or whatever a mail server answered
+  // (decision 53; second review, R2-4).
+  const code = (err as { code?: unknown }).code;
+  reply.log.error({
+    err: {
+      name: typeof err.name === "string" ? err.name : "Error",
+      ...(typeof code === "string" && /^[0-9A-Z]{5}$/.test(code) ? { code } : {}),
+    },
+  }, "unhandled request error");
   return reply.status(500).send(formatErrorBody("internal_error", "An unexpected error occurred."));
 }

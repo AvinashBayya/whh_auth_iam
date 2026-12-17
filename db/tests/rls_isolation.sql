@@ -40,7 +40,7 @@ BEGIN
   PERFORM set_config('app.tenant_id','', true);
   FOREACH t IN ARRAY ARRAY['tenant_policies','users','mfa_enrollments','recovery_codes','webauthn_credentials',
                            'invitations','email_verification_tokens','password_reset_tokens','oidc_clients',
-                           'sessions','mfa_challenges','audit_events'] LOOP
+                           'sessions','mfa_challenges','audit_events','mfa_pending_enrollments'] LOOP
     EXECUTE format('SELECT count(*) FROM %I', t) INTO n;
     IF n <> 0 THEN RAISE EXCEPTION 'T1 failed: % rows visible in % with no context', n, t; END IF;
   END LOOP;
@@ -74,6 +74,32 @@ BEGIN
     VALUES ('aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa','b1b1b1b1-0000-0000-0000-000000000001', gen_random_uuid(), '\x00');
   EXCEPTION WHEN foreign_key_violation THEN ok := TRUE; END;
   IF NOT ok THEN RAISE EXCEPTION 'T5 failed: composite FK did not block cross-tenant child'; END IF;
+
+  -- 5b. stage 2 table mfa_pending_enrollments: own rows only, no cross-tenant write, composite FK
+  INSERT INTO mfa_pending_enrollments (tenant_id, user_id, secret_ciphertext, secret_nonce, key_version, expires_at)
+  VALUES ('aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa','a1a1a1a1-0000-0000-0000-000000000001', '\x01', '\x02', 1, now() + interval '15 minutes');
+  PERFORM set_config('app.tenant_id','bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb', true);
+  SELECT count(*) INTO n FROM mfa_pending_enrollments;
+  IF n <> 0 THEN RAISE EXCEPTION 'T5b failed: tenant B sees % pending enrollments of tenant A', n; END IF;
+  UPDATE mfa_pending_enrollments SET expires_at = now() + interval '1 day';
+  GET DIAGNOSTICS n = ROW_COUNT;                           IF n <> 0 THEN RAISE EXCEPTION 'T5c failed: cross-tenant UPDATE of a pending enrollment'; END IF;
+  DELETE FROM mfa_pending_enrollments;
+  GET DIAGNOSTICS n = ROW_COUNT;                           IF n <> 0 THEN RAISE EXCEPTION 'T5d failed: cross-tenant DELETE of a pending enrollment'; END IF;
+  ok := FALSE;
+  BEGIN
+    INSERT INTO mfa_pending_enrollments (tenant_id, user_id, secret_ciphertext, secret_nonce, key_version, expires_at)
+    VALUES ('aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa','a1a1a1a1-0000-0000-0000-000000000001', '\x01', '\x02', 1, now());
+  EXCEPTION WHEN insufficient_privilege THEN ok := TRUE; END;
+  IF NOT ok THEN RAISE EXCEPTION 'T5e failed: cross-tenant INSERT of a pending enrollment allowed'; END IF;
+  ok := FALSE;
+  BEGIN
+    INSERT INTO mfa_pending_enrollments (tenant_id, user_id, secret_ciphertext, secret_nonce, key_version, expires_at)
+    VALUES ('bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb','a1a1a1a1-0000-0000-0000-000000000001', '\x01', '\x02', 1, now());
+  EXCEPTION WHEN foreign_key_violation THEN ok := TRUE; END;
+  IF NOT ok THEN RAISE EXCEPTION 'T5f failed: composite FK did not block a pending enrollment for another tenant''s user'; END IF;
+  PERFORM set_config('app.tenant_id','aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa', true);
+  SELECT count(*) INTO n FROM mfa_pending_enrollments;
+  IF n <> 1 THEN RAISE EXCEPTION 'T5g failed: tenant A sees % of its own pending enrollments, expected 1', n; END IF;
 
   -- 6. audit log: insert works, chain links and verifies, update/delete blocked, head table unreachable
   INSERT INTO audit_events (tenant_id, action, resource_type, outcome) VALUES ('aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa','test.one','test','success');

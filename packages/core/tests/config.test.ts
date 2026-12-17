@@ -112,6 +112,33 @@ assert.equal(loadConfig({ ...dev(), DEPLOYMENT_MODE: "local" }).deploymentMode, 
 fails({ ...dev(), DEPLOYMENT_MODE: "cloud" }, "DEPLOYMENT_MODE");
 fails({ ...dev(), DEPLOYMENT_MODE: "local", PASSWORD_BLOCKLIST_API_URL: "https://x.example" }, "not allowed");
 
+// stage 2: second-factor settings
+assert.equal(cfg.session.stepUpSeconds, 300);
+assert.equal(cfg.session.mfaChallengeTtlSeconds, 300);
+assert.equal(cfg.session.mfaChallengeMaxAttempts, 5);
+assert.equal(cfg.session.mfaCookieName, "mfa");
+assert.equal(loadConfig(prod()).session.mfaCookieName, "__Host-mfa");
+assert.equal(cfg.rateLimits.mfaPerIpPerMin, 20);
+assert.equal(cfg.rateLimits.mfaPerAccount, 10);
+assert.equal(cfg.rateLimits.resetPerIpPerHour, 10);
+fails({ ...prod(), MFA_COOKIE_NAME: "mfa" }, "MFA_COOKIE_NAME must start with __Host-");
+fails({ ...dev(), MFA_COOKIE_NAME: "sid" }, "must differ from SESSION_COOKIE_NAME");
+fails({ ...dev(), STEP_UP_SECONDS: "30" }, "STEP_UP_SECONDS");
+fails({ ...dev(), STEP_UP_SECONDS: "0" }, "STEP_UP_SECONDS");
+fails({ ...dev(), MFA_CHALLENGE_MAX_ATTEMPTS: "0" }, "MFA_CHALLENGE_MAX_ATTEMPTS");
+fails({ ...dev(), RL_MFA_PER_ACCOUNT: "100000" }, "RL_MFA_PER_ACCOUNT");
+
+// stage 2 review, finding 9: email is sent over TLS with a verified certificate
+assert.equal(loadConfig(prod()).email.smtp?.allowPlaintext, false);
+assert.equal(loadConfig({ ...prod(), DEPLOYMENT_MODE: "local" }).email.smtp?.allowPlaintext, false);
+fails({ ...prod(), SMTP_ALLOW_PLAINTEXT: "true" }, "SMTP_ALLOW_PLAINTEXT must not be true unless DEPLOYMENT_MODE is local");
+fails({ ...dev(), SMTP_ALLOW_PLAINTEXT: "true" }, "SMTP_ALLOW_PLAINTEXT");
+fails({ ...prod(), DEPLOYMENT_MODE: "local", SMTP_ALLOW_PLAINTEXT: "yes" }, "SMTP_ALLOW_PLAINTEXT must be one of");
+const plainSmtp = loadConfig({ ...prod(), DEPLOYMENT_MODE: "local", SMTP_ALLOW_PLAINTEXT: "true" });
+assert.equal(plainSmtp.email.smtp?.allowPlaintext, true);
+assert.equal(plainSmtp.warnings.filter((w) => w.includes("SMTP_ALLOW_PLAINTEXT")).length, 1);
+assert.equal(loadConfig(prod()).warnings.some((w) => w.includes("SMTP_ALLOW_PLAINTEXT")), false);
+
 // summary leaks nothing
 const dumped = JSON.stringify(summarize(loadConfig(dev())));
 for (const secret of [dev().DATABASE_URL.split(":")[2].split("@")[0], cfg.keys.recoveryPepper.toString("base64"), cfg.keys.csrfSecret.toString("base64"), cfg.keys.byVersion[1].toString("base64")]) {

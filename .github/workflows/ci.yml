@@ -7,7 +7,7 @@ permissions:
 jobs:
   test:
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 20
     services:
       postgres:
         image: postgres:16
@@ -48,6 +48,11 @@ jobs:
           OWNER_DATABASE_URL: postgres://iam_owner:iam_owner_dev@127.0.0.1:5432/postgres
           TEST_DB: iam_test_acceptance
         run: npm run test:acceptance
+      - name: Stage 2 acceptance tests (standalone script)
+        env:
+          OWNER_DATABASE_URL: postgres://iam_owner:iam_owner_dev@127.0.0.1:5432/postgres
+          TEST_DB: iam_test_acceptance2
+        run: npm run test:acceptance:stage2
       - name: Same suite with a superuser owner
         env:
           OWNER_DATABASE_URL: postgres://postgres:postgres_ci@127.0.0.1:5432/postgres

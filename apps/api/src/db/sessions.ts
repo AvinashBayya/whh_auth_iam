@@ -1,0 +1,173 @@
+// Session and MFA-challenge rows. Every function takes the open tenant transaction: none of
+// them opens a connection of its own.
+import { randomBytes, randomUUID } from "node:crypto";
+import type { PoolClient } from "pg";
+import type { AppConfig } from "../../../../packages/core/src/config.ts";
+import { hashToken, type SessionScope } from "./auth-context.ts";
+
+export type SessionPolicy = { mfa_required: boolean; session_idle_seconds: number; session_absolute_seconds: number };
+
+export async function loadPolicy(db: PoolClient, tenantId: string, cfg: AppConfig): Promise<SessionPolicy> {
+  const r = await db.query<SessionPolicy>(
+    "SELECT mfa_required, session_idle_seconds, session_absolute_seconds FROM tenant_policies WHERE tenant_id = $1",
+    [tenantId],
+  );
+  // No policy row: fall back to the strictest reading.
+  return r.rows[0] ?? {
+    mfa_required: true,
+    session_idle_seconds: cfg.session.idleSeconds,
+    session_absolute_seconds: cfg.session.absoluteSeconds,
+  };
+}
+
+export type NewSession = { id: string; rawToken: string; scope: SessionScope; idleExpiresAt: Date; absoluteExpiresAt: Date };
+
+export type CreateSessionInput = {
+  tenantId: string;
+  userId: string;
+  scope: SessionScope;
+  authMethods: string[];
+  mfaVerifiedAt: Date | null;
+  /**
+   * When the account's password was verified on this session (application clock), or null when
+   * that is not known. A login completed with a second factor passes null.
+   */
+  passwordVerifiedAt: Date | null;
+  ip: string | null;
+  userAgent: string | null;
+  policy: SessionPolicy;
+  /**
+   * Set when this session replaces another (rotation). The new session keeps the old one's
+   * login time and absolute expiry: rotating never extends how long a login lasts.
+   */
+  rotatedFrom?: { id: string; authTime: Date; absoluteExpiresAt: Date };
+};
+
+/** Insert a session with a brand-new random token. Only the token's SHA-256 is stored. */
+export async function createSession(db: PoolClient, s: CreateSessionInput): Promise<NewSession> {
+  const rawToken = randomBytes(32).toString("base64url");
+  const id = randomUUID();
+  const r = await db.query<{ idle_expires_at: Date; absolute_expires_at: Date }>(
+    `INSERT INTO sessions (id, tenant_id, user_id, token_hash, scope, auth_methods, mfa_verified_at, ip, user_agent,
+                           auth_time, absolute_expires_at, idle_expires_at, parent_session_id, password_verified_at)
+     SELECT $1::uuid, $2::uuid, $3::uuid, $4::bytea, $5::text, $6::text[], $7::timestamptz, $8::inet, $9::text,
+            a.auth_time, a.absolute_expires_at,
+            LEAST(now() + make_interval(secs => $10::int), a.absolute_expires_at), $13::uuid, $15::timestamptz
+       FROM (SELECT COALESCE($11::timestamptz, now()) AS auth_time,
+                    COALESCE($12::timestamptz, now() + make_interval(secs => $14::int)) AS absolute_expires_at) a
+     RETURNING idle_expires_at, absolute_expires_at`,
+    [
+      id, s.tenantId, s.userId, hashToken(rawToken), s.scope, s.authMethods, s.mfaVerifiedAt, s.ip, s.userAgent,
+      s.policy.session_idle_seconds, s.rotatedFrom?.authTime ?? null, s.rotatedFrom?.absoluteExpiresAt ?? null,
+      s.rotatedFrom?.id ?? null, s.policy.session_absolute_seconds, s.passwordVerifiedAt,
+    ],
+  );
+  return { id, rawToken, scope: s.scope, idleExpiresAt: r.rows[0].idle_expires_at, absoluteExpiresAt: r.rows[0].absolute_expires_at };
+}
+
+/** Revoke one session. FALSE means it was not live any more: something else had already ended it. */
+export async function revokeSession(db: PoolClient, tenantId: string, sessionId: string, reason: string): Promise<boolean> {
+  const r = await db.query(
+    "UPDATE sessions SET revoked_at = now(), revoked_reason = $3 WHERE id = $1 AND tenant_id = $2 AND revoked_at IS NULL",
+    [sessionId, tenantId, reason],
+  );
+  return r.rowCount === 1;
+}
+
+/** Revoke every live session of a user, optionally sparing one. Returns how many were revoked. */
+export async function revokeUserSessions(
+  db: PoolClient, tenantId: string, userId: string, reason: string, exceptSessionId: string | null = null,
+): Promise<number> {
+  const r = await db.query(
+    `UPDATE sessions SET revoked_at = now(), revoked_reason = $3
+      WHERE tenant_id = $1 AND user_id = $2 AND revoked_at IS NULL
+        AND ($4::uuid IS NULL OR id <> $4::uuid)`,
+    [tenantId, userId, reason, exceptSessionId],
+  );
+  return r.rowCount ?? 0;
+}
+
+export type RotatableSession = {
+  sessionId: string; tenantId: string; userId: string; authTime: Date; absoluteExpiresAt: Date;
+};
+
+/**
+ * Replace the current session with a new one (new token); the old token stops working at commit.
+ *
+ * Returns NULL, and creates nothing, when the current session is no longer live: another request
+ * (a logout, a password reset, an administrator) ended it while this one was running. The caller
+ * must then refuse the request. A session that has been ended never comes back as a new one.
+ *
+ * The new session keeps the old one's password-check time, unless `passwordVerifiedAt` says the
+ * password has just been verified again.
+ */
+export async function rotateSession(
+  db: PoolClient, current: RotatableSession, cfg: AppConfig,
+  next: {
+    scope: SessionScope; authMethods: string[]; mfaVerifiedAt: Date | null; ip: string | null; userAgent: string | null;
+    passwordVerifiedAt?: Date;
+  },
+): Promise<NewSession | null> {
+  const policy = await loadPolicy(db, current.tenantId, cfg);
+  // The UPDATE waits for a concurrent revocation of the same row and then sees its result.
+  const old = await db.query<{ password_verified_at: Date | null }>(
+    `UPDATE sessions SET revoked_at = now(), revoked_reason = 'rotated'
+      WHERE id = $1 AND tenant_id = $2 AND revoked_at IS NULL
+     RETURNING password_verified_at`,
+    [current.sessionId, current.tenantId],
+  );
+  if (old.rowCount !== 1) return null;
+  const { passwordVerifiedAt, ...rest } = next;
+  return createSession(db, {
+    tenantId: current.tenantId, userId: current.userId, policy, ...rest,
+    passwordVerifiedAt: passwordVerifiedAt ?? old.rows[0].password_verified_at,
+    rotatedFrom: { id: current.sessionId, authTime: current.authTime, absoluteExpiresAt: current.absoluteExpiresAt },
+  });
+}
+
+/** Create a login challenge and return its raw token (for the cookie). Only the SHA-256 is stored. */
+export async function createLoginChallenge(
+  db: PoolClient, c: { tenantId: string; userId: string; ip: string | null; expiresAt: Date; maxAttempts: number },
+): Promise<{ id: string; rawToken: string }> {
+  const rawToken = randomBytes(32).toString("base64url");
+  const r = await db.query<{ id: string }>(
+    `INSERT INTO mfa_challenges (tenant_id, user_id, token_hash, purpose, expires_at, max_attempts, ip)
+     VALUES ($1, $2, $3, 'login', $4, $5, $6) RETURNING id`,
+    [c.tenantId, c.userId, hashToken(rawToken), c.expiresAt, c.maxAttempts, c.ip],
+  );
+  return { id: r.rows[0].id, rawToken };
+}
+
+/**
+ * Count one attempt against a challenge. Run it in its OWN committed transaction, before
+ * verifying anything. FALSE means the challenge is used, expired or out of attempts.
+ */
+export async function countChallengeAttempt(db: PoolClient, tenantId: string, challengeId: string, now: Date): Promise<boolean> {
+  const r = await db.query(
+    `UPDATE mfa_challenges SET attempts = attempts + 1
+      WHERE id = $1 AND tenant_id = $2 AND purpose = 'login'
+        AND consumed_at IS NULL AND expires_at > $3 AND attempts < max_attempts
+     RETURNING id`,
+    [challengeId, tenantId, now],
+  );
+  return r.rowCount === 1;
+}
+
+/** Mark a challenge used. FALSE means it was already used or has expired: a challenge works once. */
+export async function consumeChallenge(db: PoolClient, tenantId: string, challengeId: string, now: Date): Promise<boolean> {
+  const r = await db.query(
+    `UPDATE mfa_challenges SET consumed_at = $3
+      WHERE id = $1 AND tenant_id = $2 AND consumed_at IS NULL AND expires_at > $3
+     RETURNING id`,
+    [challengeId, tenantId, now],
+  );
+  return r.rowCount === 1;
+}
+
+/** Kill every open challenge of a user (password changed or reset, second factor reset). */
+export async function consumeUserChallenges(db: PoolClient, tenantId: string, userId: string, now: Date): Promise<void> {
+  await db.query(
+    "UPDATE mfa_challenges SET consumed_at = $3 WHERE tenant_id = $1 AND user_id = $2 AND consumed_at IS NULL",
+    [tenantId, userId, now],
+  );
+}
