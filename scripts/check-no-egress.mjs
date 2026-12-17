@@ -17,6 +17,7 @@ const ALLOWED_DEPENDENCIES = {
   fastify: "HTTP server framework",
   "fastify-type-provider-zod": "Zod schema validation integration for Fastify",
   nodemailer: "Outbound email delivery over SMTP in hosted mode (or configured local SMTP)",
+  "oidc-provider": "OpenID Connect protocol (stage 3, rule 13; pinned 9.16.1, MIT, OpenID Certified). It can fetch client-supplied addresses (jwks_uri, sector_identifier_uri, request_uri); its fetch setting is a function that refuses every call, and nothing it could fetch is ever configured (apps/api/src/oidc/provider.ts)",
   pg: "PostgreSQL driver; connects only to the configured database",
   zod: "Request and input schema validation",
 };

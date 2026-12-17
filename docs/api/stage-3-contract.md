@@ -264,14 +264,27 @@ Whether `email` and `email_verified` also appear in the ID token follows the lib
   refresh tokens) are stored in table `oidc_records` (section 10) through an adapter written to
   the library's adapter interface (`upsert`, `find`, `findByUid`, `consume`, `destroy`,
   `revokeByGrantId`).
-- **Identifiers.** Each record's own identifier is stored only as its SHA-256 (`id_hash`) and is
-  removed from the stored payload. A library session's `uid` is stored only as its SHA-256.
-  References from one record to another inside a payload (the grant id, the session uid on a
-  token) are kept as given: the library needs them back, and none of them can be presented to the
-  service in place of a code, a token or a cookie. The interaction record repeats its own id in
-  `returnTo`; that record lives 10 minutes and the id alone cannot resume an interaction without
-  the signed `_interaction` cookie. **Verified at install:** if a payload carries any other
-  identifier, it is listed here.
+- **Identifiers (verified at install, decision 92).** Each record's own identifier (the code, the
+  token, the cookie value, the interaction id) is stored only as its SHA-256 (`id_hash`) and is
+  removed from the stored payload; the adapter puts it back from the identifier it is asked for.
+  - An interaction's `returnTo` contains its own id: stored with a placeholder in its place.
+  - The library copies the library session's cookie value into an interaction
+    (`session.cookie`) and never reads it back: not stored.
+  - A library session's `uid` is kept in its payload as well as hashed (`uid_hash`, for
+    `findByUid`): the library needs it back on every lookup by cookie. It cannot be presented to
+    the service in place of a code, a token or a cookie. A session found by its `uid` is returned
+    without its cookie value.
+  - References from one record to another (a token's grant id and session uid, a library session's
+    grant ids and per-application `sid`) are kept as given: the library needs them back, and none
+    of them can be presented in place of a code, a token or a cookie.
+  - Payloads also hold the request's parameters (`state`, `nonce`, the PKCE challenge) for the
+    record's lifetime; none of them is a credential.
+- Only six kinds are stored: `Session`, `Interaction`, `Grant`, `AuthorizationCode`,
+  `AccessToken`, `RefreshToken`. Storing any other kind (they belong to features that are off) is
+  refused. `Client` is read, never written, from the application tables: a disabled or unknown
+  application is not found, and a `web` application's secret is opened in memory for the library.
+  The library looks a client up again on every use and keys its cache by the client's settings, so
+  a rotated secret or a disabled application takes effect at once (verified at install).
 - Records tied to a user carry `tenant_id`, `user_id` and `session_id` (the service session).
 - **Every access goes through `SECURITY DEFINER` functions** that the runtime role may execute.
   The runtime role has no privilege on the table itself. Lookups return live rows only: not past
@@ -293,7 +306,8 @@ Whether `email` and `email_verified` also appear in the ID token follows the lib
   belongs to the user the record names.
 - **Consuming** an authorization code or a refresh token is one guarded statement:
   `UPDATE … SET consumed_at = now() WHERE kind = $1 AND id_hash = $2 AND consumed_at IS NULL`.
-  When it changes no row, the adapter answers the library with `invalid_grant`. Of 16 concurrent
+  When it changes no row, the adapter revokes the record's grant and answers the library with
+  `invalid_grant` (the library's own error class). Of 16 concurrent
   redemptions of one code exactly one succeeds; the others get `400 invalid_grant`. A code or
   refresh token that loses this race counts as used twice, as it would one after the other: its
   grant is revoked (so the winner's tokens stop working too, section 2.4) and, for a refresh

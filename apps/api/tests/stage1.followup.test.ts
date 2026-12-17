@@ -417,6 +417,16 @@ test("L-9: the connection pool is used directly only by the helpers that README 
     "db/auth-context.ts: query SELECT * FROM auth_session_lookup($1)", // withAuth(): the only way to find a session
     "db/auth-context.ts: query SELECT status FROM tenants WHERE id = $1", // withAuth(): is the organisation active
     "db/auth-context.ts: query SELECT * FROM auth_challenge_lookup($1)", // findChallenge(): the only way to find a challenge
+    // Stage 3 (added with the owner's standing permission): the library's records, only through their functions,
+    // by a hashed code, token or cookie before any organisation is known; and two platform-wide tables.
+    "db/oidc-records.ts: query SELECT oidc_record_upsert($1, $2, $3, $4, $5, $6, $7)", // oidcRecordUpsert()
+    "db/oidc-records.ts: query SELECT payload, consumed FROM oidc_record_find($1, $2)", // oidcRecordFind()
+    "db/oidc-records.ts: query SELECT payload, consumed FROM oidc_record_find_by_uid($1)", // oidcRecordFindByUid()
+    "db/oidc-records.ts: query SELECT oidc_record_consume($1, $2) AS ok", // oidcRecordConsume()
+    "db/oidc-records.ts: query SELECT oidc_record_destroy($1, $2)", // oidcRecordDestroy()
+    "db/oidc-records.ts: query SELECT oidc_record_revoke_grant($1)", // oidcRecordRevokeGrant()
+    "db/oidc-records.ts: query", // findApplicationByKey(): applications, addresses, sealed secret
+    "db/oidc-records.ts: query", // loadSigningKeys(): the keys to publish
     "db/tenant-db.ts: connect", // withTenant()
     "db/tenant-db.ts: connect", // recordAudit()
     "db/tenant-db.ts: query SELECT rate_limit_hit($1, $2, $3) AS ok", // rateLimitHit()
@@ -425,7 +435,9 @@ test("L-9: the connection pool is used directly only by the helpers that README 
     "db/tenant-db.ts: query SELECT 1", // isDbReady()
   ], "a new query outside withTenant() must be justified, and named in README rule 1");
   const readme = await readFile(path.resolve(here, "..", "..", "..", "README.md"), "utf8");
-  for (const name of ["findTenantBySlug()", "hasAnyTenant()", "isDbReady()", "rateLimitHit()", "auth_session_lookup()", "auth_challenge_lookup()", "recordAudit()"]) {
+  for (const name of ["findTenantBySlug()", "hasAnyTenant()", "isDbReady()", "rateLimitHit()", "auth_session_lookup()", "auth_challenge_lookup()", "recordAudit()",
+    "oidcRecordUpsert()", "oidcRecordFind()", "oidcRecordFindByUid()", "oidcRecordConsume()", "oidcRecordDestroy()", "oidcRecordRevokeGrant()",
+    "findApplicationByKey()", "loadSigningKeys()"]) {
     assert.ok(readme.includes(`\`${name}\``), `README rule 1 names ${name}`);
   }
 });

@@ -85,7 +85,13 @@ docs/              decisions, API contracts, stage reports, runbooks, original r
    `findTenantBySlug()`, `hasAnyTenant()`, `isDbReady()`, `rateLimitHit()`, the
    `auth_session_lookup()` call and the organisation status check inside `withAuth()`, and the
    `auth_challenge_lookup()` call in `findChallenge()`. `recordAudit()` opens its own transaction
-   and sets the organisation the same way `withTenant()` does. The operator commands for
+   and sets the organisation the same way `withTenant()` does. Stage 3 adds, in
+   `apps/api/src/db/oidc-records.ts`: the storage of the sign-in library's records, which is found
+   by a hashed code, token or cookie before any organisation is known and goes only through the
+   table's own functions (`oidcRecordUpsert()`, `oidcRecordFind()`, `oidcRecordFindByUid()`,
+   `oidcRecordConsume()`, `oidcRecordDestroy()`, `oidcRecordRevokeGrant()`), and two reads of
+   platform-wide tables that hold no organisation's data (`findApplicationByKey()`,
+   `loadSigningKeys()`). The operator commands for
    applications, signing keys and prune (stage 3) connect as the database owner role with
    `connectAsOwner()`, never with the pool, and never in the server.
 2. Tenant isolation tests pass before any feature is merged.
