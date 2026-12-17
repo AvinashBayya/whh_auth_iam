@@ -176,4 +176,4 @@ Not findings; listed so the contract can point at them.
 | R4-1 warning email lost when the client disconnects | Fixed | `r4-1`: 0 emails, expected 1 | `f47a91a`, decision 72 |
 | R4-3 no rate limit on unlock | Fixed: 3 per account, 20 per person, per 24 hours | `r4-3`: no limit existed | `c8d7491`, decision 73 |
 | M-5 trusted proxies | Fixed: `TRUSTED_PROXIES` | `trusted-proxies.test.ts`; `m-5`: forwarded values ignored from a proxy | `1180d7b`, decision 74 |
-| R4-2 block emails to people who cannot unlock | Written and passing, **not committed**: it reverses one assertion of the existing test `r3-2d` | `r4-2`: an admin was told about a blocked admin | Waiting for the owner (rule 16) |
+| R4-2 block emails to people who cannot unlock | Fixed. The existing test `r3-2d` changed from `[3, 4]` to `[3, 3]` with the owner's approval (rule 16) | `r4-2`: an admin was told about a blocked admin | The R4-2 commit, decision 75 |

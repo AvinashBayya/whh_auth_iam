@@ -23,8 +23,10 @@ export interface SecurityMailer {
   /** `unlockRequired`: a link asked for by email will not help; an owner or admin has to unlock the account. */
   sendPasswordResetRequired(to: string, slug: string, unlockRequired: boolean): Promise<void>;
   sendPasswordKnown(to: string, slug: string): Promise<void>;
-  /** To the organisation's other owners and admins, when a colleague's password has been blocked. */
+  /** To the active people who may unlock that colleague (contract section 7), when a colleague's password has been blocked. */
   sendAccountBlocked(to: string, slug: string, blockedEmail: string, unlockRequired: boolean): Promise<void>;
+  /** In place of sendPasswordResetRequired(…, true), when nobody in the organisation may unlock the account. */
+  sendOperatorUnlockRequired(to: string, slug: string): Promise<void>;
 }
 
 export type FullMailer = Mailer & SecurityMailer;
@@ -86,16 +88,21 @@ export const messages = {
     text: `Someone entered the correct password for your account and then got the second sign-in step wrong 10 times in a row. That means your password may be known to someone else, so it has stopped working. Nobody got in: the second sign-in step held.\n\nTo sign in again, set a new password. Go to the sign-in page and choose "Forgot password":\n\n${signInPage}\n\nYour authenticator app and recovery codes are unchanged, and you will still need them. If the wrong codes were your own, the same steps apply.\n\n${CONTACT}`,
   }),
   unlockRequired: (): Message => ({
-    subject: "Your password no longer works: ask an administrator to unlock your account",
-    text: `Someone entered the correct password for your account and then got the second sign-in step wrong, again and again: your password has now been blocked three times or more without a completed sign-in in between. Nobody got in: the second sign-in step held.\n\nWhoever is doing this seems to learn each new password, so "Forgot password" will no longer unblock the account. Ask an owner or administrator of your organisation to unlock it; they have been told. You will then be emailed a link to set a new password.\n\nYour authenticator app and recovery codes are unchanged, and you will still need them. If the wrong codes were your own, the same steps apply.`,
+    subject: "Your password no longer works: ask for your account to be unlocked",
+    text: `Someone entered the correct password for your account and then got the second sign-in step wrong, again and again: your password has now been blocked three times or more without a completed sign-in in between. Nobody got in: the second sign-in step held.\n\nWhoever is doing this seems to learn each new password, so "Forgot password" will no longer unblock the account. Ask an owner of your organisation to unlock it (an administrator can also do this if you are a member or an auditor). The people who are allowed to unlock your account have been told. You will then be emailed a link to set a new password.\n\nYour authenticator app and recovery codes are unchanged, and you will still need them. If the wrong codes were your own, the same steps apply.`,
+  }),
+  /** As unlockRequired, when nobody in the organisation is allowed to unlock this account. */
+  operatorUnlockRequired: (): Message => ({
+    subject: "Your password no longer works: the operator of this service has to unlock your account",
+    text: `Someone entered the correct password for your account and then got the second sign-in step wrong, again and again: your password has now been blocked three times or more without a completed sign-in in between. Nobody got in: the second sign-in step held.\n\nWhoever is doing this seems to learn each new password, so "Forgot password" will no longer unblock the account. Nobody in your organisation is allowed to unlock your account: that takes another owner, and there is none. Contact the operator of this service, that is, the people who run it for your organisation. They can unlock the account after making sure it is really you.\n\nIf the wrong codes were your own, the same steps apply.`,
   }),
   accountBlocked: (blockedEmail: string, unlockRequired: boolean, signInPage: string): Message => ({
     subject: unlockRequired
       ? `An account in your organisation needs you to unlock it: ${blockedEmail}`
       : `The password of an account in your organisation was blocked: ${blockedEmail}`,
-    text: `You are getting this because you are an owner or administrator.\n\nSomeone entered the correct password for ${blockedEmail} and then got the second sign-in step wrong 10 times in a row. Nobody got in. The password has stopped working because it may be known to someone else.\n\n${unlockRequired
-      ? `This has now happened three times or more without a completed sign-in in between, so the account holder can no longer unblock the account by email. One of the organisation's owners or administrators has to unlock it (not the account holder themselves). First make sure, by some other means than email, that it is really them asking. Unlocking sends them a link to set a new password; it does not change their second sign-in step.`
-      : `The account holder can unblock it with "Forgot password" on the sign-in page. You need do nothing, but you may want to ask them whether the wrong codes were theirs. If this keeps happening, the third time will need one of you to unlock the account.`}\n\n${signInPage}`,
+    text: `You are getting this because you are allowed to unlock this account.\n\nSomeone entered the correct password for ${blockedEmail} and then got the second sign-in step wrong 10 times in a row. Nobody got in. The password has stopped working because it may be known to someone else.\n\n${unlockRequired
+      ? `This has now happened three times or more without a completed sign-in in between, so the account holder can no longer unblock the account by email. Someone who is allowed to has to unlock it: you, or another person who got this email. The account holder cannot do it themselves. First make sure, by some other means than email, that it is really them asking. Unlocking sends them a link to set a new password; it does not change their second sign-in step.`
+      : `The account holder can unblock it with "Forgot password" on the sign-in page. You need do nothing, but you may want to ask them whether the wrong codes were theirs. If this keeps happening, the third time will need you, or another person who got this email, to unlock the account.`}\n\n${signInPage}`,
   }),
 };
 
@@ -169,6 +176,7 @@ export function createMailer(cfg: AppConfig): FullMailer {
         : messages.passwordResetRequired(`${cfg.origins.web}/t/${encodeURIComponent(slug)}/login`), "password reset required"),
     sendAccountBlocked: (to, slug, blockedEmail, unlockRequired) =>
       deliver(to, messages.accountBlocked(blockedEmail, unlockRequired, `${cfg.origins.web}/t/${encodeURIComponent(slug)}/login`), "account blocked"),
+    sendOperatorUnlockRequired: (to) => deliver(to, messages.operatorUnlockRequired(), "operator unlock required"),
     sendPasswordKnown: (to, slug) =>
       deliver(to, messages.passwordKnown(`${cfg.origins.web}/t/${encodeURIComponent(slug)}/login`), "password known"),
   };
@@ -182,7 +190,7 @@ export function completeMailer(m: Mailer & Partial<SecurityMailer>, onMissing: (
   const names: (keyof SecurityMailer)[] = [
     "sendPasswordReset", "sendMfaEnrolled", "sendMfaRemoved", "sendMfaReset",
     "sendRecoveryCodeUsed", "sendPasswordChanged", "sendPasswordResetDone", "sendPasswordResetRequired",
-    "sendPasswordKnown", "sendAccountBlocked",
+    "sendPasswordKnown", "sendAccountBlocked", "sendOperatorUnlockRequired",
   ];
   const filled: Partial<SecurityMailer> = {};
   for (const name of names) {

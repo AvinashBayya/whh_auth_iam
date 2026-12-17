@@ -102,3 +102,14 @@ export const PERMISSIONS: Record<Role, ReadonlySet<string>> = {
   auditor: new Set(["user:read", "audit:read"]),
 };
 export const can = (role: Role, perm: string): boolean => PERMISSIONS[role]?.has(perm) ?? false;
+
+/**
+ * Who may reset whose second factor, and who may unlock whose account (contract section 7). An admin may reset a member or an
+ * auditor. Only an owner may reset an admin or another owner. Nobody may reset themselves; that
+ * is checked separately, before this.
+ */
+export function mayResetMfa(actor: Role, target: Role): boolean {
+  if (actor === "owner") return true;
+  if (actor === "admin") return target === "member" || target === "auditor";
+  return false;
+}

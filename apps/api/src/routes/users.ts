@@ -1,7 +1,7 @@
 import { randomBytes } from "node:crypto";
 import type { FastifyPluginAsyncZod } from "fastify-type-provider-zod";
 import type { AppConfig } from "../../../../packages/core/src/config.ts";
-import { hashToken, type Role } from "../db/auth-context.ts";
+import { hashToken, mayResetMfa, type Role } from "../db/auth-context.ts";
 import { consumeUserChallenges, revokeUserSessions } from "../db/sessions.ts";
 import type { PoolClient } from "pg";
 import type { AuthContext } from "../db/auth-context.ts";
@@ -34,16 +34,7 @@ export const unlockActorBucket = (tenantId: string, userId: string) => `unlock:a
 
 export type UserDeps = { config: AppConfig; mailer: FullMailer; clock: Clock };
 
-/**
- * Who may reset whose second factor, and who may unlock whose account (contract section 7). An admin may reset a member or an
- * auditor. Only an owner may reset an admin or another owner. Nobody may reset themselves; that
- * is checked separately, before this.
- */
-export function mayResetMfa(actor: Role, target: Role): boolean {
-  if (actor === "owner") return true;
-  if (actor === "admin") return target === "member" || target === "auditor";
-  return false;
-}
+export { mayResetMfa };
 
 export function userRoutes(deps: UserDeps): FastifyPluginAsyncZod {
   const { config: cfg, mailer, clock } = deps;

@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import type { FastifyRequest } from "fastify";
 import type { PoolClient } from "pg";
 import type { AppConfig } from "../../../../packages/core/src/config.ts";
-import { can, UNAUTHENTICATED, withAuth, type AuthContext } from "../db/auth-context.ts";
+import { can, mayResetMfa, UNAUTHENTICATED, withAuth, type AuthContext, type Role } from "../db/auth-context.ts";
 import { auditInTx, rateLimitHit, recordAudit, withTenant, type AuditEvent } from "../db/tenant-db.ts";
 import { notify, type SecurityMailer } from "../email/mailer.ts";
 import type { Clock } from "../security/clock.ts";
@@ -247,14 +247,16 @@ declare module "fastify" {
 
 export type SettleDeps = {
   config: AppConfig; clock: Clock;
-  mailer: Pick<SecurityMailer, "sendPasswordResetRequired" | "sendPasswordKnown" | "sendAccountBlocked">;
+  mailer: Pick<SecurityMailer, "sendPasswordResetRequired" | "sendPasswordKnown" | "sendAccountBlocked" | "sendOperatorUnlockRequired">;
 };
 
 /**
  * An account has just had its tenth second-factor failure in a row (security/lockout.ts), so its
  * password is now treated as compromised. Record that, tell the account holder by email, and
- * tell the organisation's other owners and admins (third review, R3-2): at every block, because
- * from the third one on it is one of them who has to lift it.
+ * tell the active people who may unlock that account (third review, R3-2; fourth review,
+ * R4-2): at every block, because from the third one on it is one of them who has to lift it.
+ * If nobody in the organisation may, that third email tells the account holder that the
+ * operator must.
  * Called once per block, by the request that caused it, with no transaction open.
  * Neither the event nor any of the emails contains anything secret.
  */
@@ -269,12 +271,12 @@ export async function announcePasswordResetRequired(
   });
   try {
     const found = await withTenant(tenantId, async (db) => {
-      const who = (await db.query<{ email: string; slug: string }>(
-        "SELECT u.email, t.slug FROM users u JOIN tenants t ON t.id = u.tenant_id WHERE u.id = $1 AND u.tenant_id = $2",
+      const who = (await db.query<{ email: string; slug: string; role: Role }>(
+        "SELECT u.email, u.role, t.slug FROM users u JOIN tenants t ON t.id = u.tenant_id WHERE u.id = $1 AND u.tenant_id = $2",
         [userId, tenantId],
       )).rows[0];
-      const others = (await db.query<{ email: string }>(
-        `SELECT email FROM users
+      const others = (await db.query<{ email: string; role: Role }>(
+        `SELECT email, role FROM users
           WHERE tenant_id = $1 AND id <> $2 AND status = 'active' AND role IN ('owner', 'admin')
           ORDER BY email`,
         [tenantId, userId],
@@ -283,8 +285,16 @@ export async function announcePasswordResetRequired(
     });
     if (!found.who) return;
     const { who } = found;
-    notify(req.log, "password_reset_required", () => deps.mailer.sendPasswordResetRequired(who.email, who.slug, unlockRequired));
-    for (const o of found.others) {
+    // Only the people who may unlock this account are told (fourth review of stage 2, R4-2):
+    // the same rule as POST /users/{id}/unlock, and never the account holder.
+    const canUnlock = found.others.filter((o) => mayResetMfa(o.role, who.role));
+    if (unlockRequired && canUnlock.length === 0) {
+      // For example an organisation's only owner. The operator has to do it (decision 67).
+      notify(req.log, "operator_unlock_required", () => deps.mailer.sendOperatorUnlockRequired(who.email, who.slug));
+    } else {
+      notify(req.log, "password_reset_required", () => deps.mailer.sendPasswordResetRequired(who.email, who.slug, unlockRequired));
+    }
+    for (const o of canUnlock) {
       notify(req.log, "account_blocked", () => deps.mailer.sendAccountBlocked(o.email, who.slug, who.email, unlockRequired));
     }
   } catch (err) {

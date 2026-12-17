@@ -6,10 +6,11 @@ import { after, before, test } from "node:test";
 import assert from "node:assert/strict";
 import net from "node:net";
 import { pool } from "../src/db/tenant-db.ts";
+import { messages } from "../src/email/mailer.ts";
 import { createDummyHash, loadBlocklist } from "../src/security/passwords.ts";
 import { addUser, json, login, ORIGIN, testConfig, type App, type SentMail, type Signed } from "./helpers.ts";
 import {
-  auditOf, clock, closeApps, colleague, countAudit, expectError, makeApp, mfaLogin, orgWithEnrolledOwner, passwordStep, rows,
+  advance, auditOf, clock, closeApps, colleague, countAudit, expectError, makeApp, mfaLogin, orgWithEnrolledOwner, passwordStep, rows,
   sess, verify, wrongCode, type Person, type Shared,
 } from "./stage2.helpers.ts";
 
@@ -182,6 +183,90 @@ test("m-5: the client address, scheme and host come from forwarded headers only 
   assert.equal((await behind(PROXY, { ...forwarded, "x-forwarded-for": "1.2.3.4, 203.0.113.77" })).audited, "203.0.113.77");
   // The trusted proxy with no header at all: the peer itself.
   assert.equal((await behind(PROXY, {})).audited, PROXY);
+});
+
+// ---------- R4-2: a block is announced to the people who can lift it, in words that are true ----------
+
+/** `n` wrong codes after the right password, across as many sign-in attempts as that takes. */
+async function wrongCodes(app: App, slug: string, who: Person, n: number): Promise<void> {
+  for (let left = n; left > 0;) {
+    const k = Math.min(4, left);
+    const ch = await passwordStep(app, slug, who.email, who.password);
+    for (let i = 0; i < k; i++) expectError(await verify(app, slug, ch, { code: wrongCode(who.secret) }), 401, "mfa_verification_failed");
+    left -= k;
+    advance(901);
+  }
+}
+/** The next block of this account will be its third. (How blocks are counted is tested in stage 2.) */
+const twoBlocksBehind = (tenantId: string, userId: string) =>
+  rows(tenantId, "UPDATE users SET second_factor_blocks = 2 WHERE tenant_id = $1 AND id = $2", [tenantId, userId]);
+
+test("r4-2: a block is emailed only to active people who may unlock that account; with nobody, the user is sent to the operator", async () => {
+  const { app: A, sent } = await makeApp(shared);
+  const { org, owner } = await orgWithEnrolledOwner(A, sent, "block-who-org");
+  // A second owner. (An invitation cannot make an owner; the role is set directly.)
+  const owner2 = await colleague(A, sent, owner.session, org, "owner2@block-who.test", "admin");
+  await rows(org.tenantId, "UPDATE users SET role = 'owner' WHERE tenant_id = $1 AND id = $2", [org.tenantId, owner2.userId]);
+  const admin = await colleague(A, sent, owner.session, org, "admin@block-who.test", "admin");
+  const admin2 = await colleague(A, sent, owner.session, org, "admin2@block-who.test", "admin");
+  const gone = await colleague(A, sent, owner.session, org, "gone@block-who.test", "admin");
+  const member = await colleague(A, sent, owner.session, org, "member@block-who.test", "member");
+  const auditor = await colleague(A, sent, owner.session, org, "auditor@block-who.test", "auditor");
+  await rows(org.tenantId, "UPDATE users SET status = 'disabled' WHERE tenant_id = $1 AND id = $2", [org.tenantId, gone.userId]);
+  const everyone = [owner, owner2, admin, admin2, gone, member, auditor];
+  /** Who has been sent an `account_blocked` email about `blocked` so far. */
+  const told = (blocked: Person) =>
+    sent.filter((m) => m.kind === "account_blocked" && (m.args as unknown[])[0] === blocked.email).map((m) => m.to).sort();
+  const emails = (...people: Person[]) => people.map((p) => p.email).sort();
+
+  // A member: owners and admins may unlock a member. The disabled admin is not told.
+  await wrongCodes(A, org.slug, member, 10);
+  assert.deepEqual(told(member), emails(owner, owner2, admin, admin2));
+  // An admin: only owners may unlock an admin. The other admin is not told.
+  await wrongCodes(A, org.slug, admin, 10);
+  assert.deepEqual(told(admin), emails(owner, owner2));
+  // An owner, at the block that needs an unlock: only the other owner. No admin is asked to do
+  // what the role rules forbid.
+  await twoBlocksBehind(org.tenantId, owner.userId);
+  await wrongCodes(A, org.slug, owner, 10);
+  assert.deepEqual(told(owner), emails(owner2));
+  assert.deepEqual(sent.filter((m) => m.kind === "account_blocked" && m.to === owner2.email).at(-1)!.args, [owner.email, true]);
+  assert.deepEqual(mailsTo(sent, "password_reset_required", owner.email).at(-1)!.args, [true], "the owner is told to ask someone who can");
+  assert.equal(sent.filter((m) => m.kind === "operator_unlock_required").length, 0, "somebody in the organisation can unlock each of these");
+  for (const p of everyone) assert.equal(told(p).includes(p.email), false, "nobody is told about their own account this way");
+
+  // An organisation with one owner. Nobody inside it may unlock the owner.
+  const { app: B, sent: sentB } = await makeApp(shared);
+  const { org: solo, owner: only } = await orgWithEnrolledOwner(B, sentB, "block-solo-org");
+  const soloAdmin = await colleague(B, sentB, only.session, solo, "admin@block-solo.test", "admin");
+  // First block: email still lifts it, so the owner gets the ordinary email. The admin, who could do nothing, gets none.
+  await wrongCodes(B, solo.slug, only, 10);
+  assert.deepEqual(mailsTo(sentB, "password_reset_required", only.email).map((m) => m.args), [[false]]);
+  assert.equal(mailsTo(sentB, "account_blocked", soloAdmin.email).length, 0);
+  // The block that needs an unlock: the owner is told that the operator must do it.
+  await rows(solo.tenantId, "UPDATE users SET password_reset_required_at = NULL, second_factor_failures = 0, second_factor_blocks = 2 WHERE tenant_id = $1 AND id = $2", [solo.tenantId, only.userId]);
+  await wrongCodes(B, solo.slug, only, 10);
+  assert.equal(mailsTo(sentB, "operator_unlock_required", only.email).length, 1);
+  assert.equal(mailsTo(sentB, "password_reset_required", only.email).length, 1, "not also the email that says to ask an administrator");
+  assert.equal(sentB.filter((m) => m.kind === "account_blocked").length, 0);
+  assert.ok((await auditOf(solo.tenantId)).some((r) => r.action === "auth.password.reset_required" && r.metadata.block === 3 && r.metadata.unlock_required === true));
+
+  // The words. Every reader of "account blocked" is someone who may unlock that account, so
+  // it must not say that any owner or administrator can; and the user's own email must not
+  // promise an administrator where only an owner will do.
+  const helper = messages.accountBlocked("blocked@example.test", true, "https://web.example.test/t/x/login");
+  assert.doesNotMatch(helper.text, /owners or administrators has to unlock/);
+  assert.doesNotMatch(helper.text, /because you are an owner or administrator/);
+  assert.match(helper.text, /you are allowed to unlock/i);
+  const user = messages.unlockRequired();
+  assert.doesNotMatch(user.text, /Ask an owner or administrator of your organisation to unlock it/);
+  assert.match(user.text, /an owner/);
+  assert.match(user.text, /member or an auditor/);
+  const operator = messages.operatorUnlockRequired();
+  assert.match(operator.subject, /operator/);
+  assert.match(operator.text, /Nobody in your organisation is allowed to unlock/);
+  assert.match(operator.text, /operator/);
+  assert.doesNotMatch(operator.text, /administrator of your organisation to unlock|Forgot password" on/);
 });
 
 // ---------- Audit, phase 0: a user without a password ----------

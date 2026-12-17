@@ -208,7 +208,10 @@ Rules:
   tenth failure writes `auth.password.reset_required` (failure, `metadata.reason`
   `second_factor_failures`, `metadata.failures` 10, `metadata.block` the number of the block,
   `metadata.unlock_required`) and the user is sent the "password reset required" email. **The
-  organisation's other active owners and admins are emailed too, at every block.**
+  organisation's other active people who may unlock this account (the role rules of section 7)
+  are emailed too, at every block.** From the third block on, if nobody in the organisation may
+  unlock the account (for example its only owner), the user is sent the "operator unlock
+  required" email instead (stage 3 phase 0, R4-2).
 - Only a completed password reset by link (`POST /t/{slug}/auth/password/reset`) lifts the
   block, and it does not hand back ten attempts. Blocks are counted from one completed
   second-factor sign-in to the next (`users.second_factor_blocks`):
@@ -271,8 +274,9 @@ logged and does not fail the request.
 | Recovery code used | A login used a recovery code; says how many remain |
 | Password changed | `POST /me/password` |
 | Password reset | `POST /t/{slug}/auth/password/reset` |
-| Password reset required | The tenth wrong second factor at login in a row (section 2.8). It carries the address of the login page and no token. From the third block on it says instead that an owner or admin has to unlock the account |
-| Account blocked | To every other active owner and admin of the organisation, at every block (section 2.8). It names the blocked account's email address and says whether one of them now has to unlock it. No token |
+| Password reset required | The tenth wrong second factor at login in a row (section 2.8). It carries the address of the login page and no token. From the third block on it says instead that the account has to be unlocked: by an owner, or also by an admin if the user is a member or an auditor |
+| Operator unlock required | In place of "password reset required" from the third block on, when nobody in the organisation may unlock the account (section 2.8). It says the operator of the service has to unlock it. No token |
+| Account blocked | To every other active person who may unlock the blocked account (section 7: owners for any account, admins also for members and auditors), at every block (section 2.8). It names the blocked account's email address, says the reader is allowed to unlock it, and says whether someone now has to. No token |
 | Someone has your password | The first wrong second factor at login after a correct password; at most once per account per 24 hours (section 2.8). The address of the login page, no token. Sent after the response; the 24 hours start when it has been sent |
 | Password reset link (unlock) | `POST /users/{id}/unlock`: the same email as for forgot-password, with a one-time link |
 
