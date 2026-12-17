@@ -7,10 +7,10 @@ import assert from "node:assert/strict";
 import net from "node:net";
 import { pool } from "../src/db/tenant-db.ts";
 import { createDummyHash, loadBlocklist } from "../src/security/passwords.ts";
-import { ORIGIN, testConfig, type App, type SentMail } from "./helpers.ts";
+import { ORIGIN, testConfig, type App, type SentMail, type Signed } from "./helpers.ts";
 import {
-  auditOf, closeApps, countAudit, expectError, makeApp, orgWithEnrolledOwner, passwordStep, rows, verify, wrongCode,
-  type Shared,
+  auditOf, clock, closeApps, colleague, countAudit, expectError, makeApp, mfaLogin, orgWithEnrolledOwner, passwordStep, rows,
+  sess, verify, wrongCode, type Person, type Shared,
 } from "./stage2.helpers.ts";
 
 let shared: Shared;
@@ -77,4 +77,67 @@ test("r4-1: a client that closes the connection before the answer still causes t
   expectError(await verify(M, org.slug, ch, { code: wrongCode(owner.secret) }), 401, "mfa_verification_failed");
   await M.backgroundIdle();
   assert.equal(mailsTo(sent, "password_known", owner.email).length, 1);
+});
+
+// ---------- R4-3: unlocking is limited per target and per actor ----------
+
+const unlock = (app: App, s: Signed, userId: string) =>
+  app.inject({ method: "POST", url: `/users/${userId}/unlock`, headers: sess(s, false) });
+/** Block accounts for the third time. (Written directly: how an account gets there is tested in stage 2.) */
+const block = (tenantId: string, userIds: string[]) =>
+  rows(tenantId, "UPDATE users SET password_reset_required_at = $3, second_factor_failures = 10, second_factor_blocks = 3 WHERE tenant_id = $1 AND id = ANY($2)",
+    [tenantId, userIds, clock()]);
+const liveLinks = async (tenantId: string, userId: string): Promise<number> =>
+  (await rows(tenantId, "SELECT 1 FROM password_reset_tokens WHERE tenant_id = $1 AND user_id = $2 AND used_at IS NULL", [tenantId, userId])).length;
+
+test("r4-3: an account can be unlocked 3 times in 24 hours, and one actor can unlock a limited number", async () => {
+  const { UNLOCK_PER_TARGET_PER_DAY, UNLOCK_PER_ACTOR_PER_DAY, unlockTargetBucket, unlockActorBucket } = await import("../src/routes/users.ts");
+  assert.equal(UNLOCK_PER_TARGET_PER_DAY, 3);
+  const { app: A, sent } = await makeApp(shared);
+  const { org, owner } = await orgWithEnrolledOwner(A, sent, "unlock-limit-org");
+  const admin = await colleague(A, sent, owner.session, org, "admin@unlock-limit.test", "admin");
+  const admin2 = await colleague(A, sent, owner.session, org, "admin2@unlock-limit.test", "admin");
+  const member = await colleague(A, sent, owner.session, org, "member@unlock-limit.test", "member");
+  const auditor = await colleague(A, sent, owner.session, org, "auditor@unlock-limit.test", "auditor");
+  const signIn = (p: Person) => mfaLogin(A, org.slug, p.email, p.password, p.secret);
+  const ownerS = await signIn(owner);
+  const adminS = await signIn(admin);
+  await block(org.tenantId, [member.userId, auditor.userId, admin2.userId]);
+  const links = () => mailsTo(sent, "password_reset", member.email).length;
+
+  // Per target: three, whoever asks.
+  for (let i = 0; i < 2; i++) assert.equal((await unlock(A, ownerS, member.userId)).statusCode, 204);
+  assert.equal((await unlock(A, adminS, member.userId)).statusCode, 204);
+  const before = links();
+  for (const s of [ownerS, adminS]) {
+    const res = await unlock(A, s, member.userId);
+    expectError(res, 429, "rate_limited");
+    assert.equal(res.headers["retry-after"], "86400");
+  }
+  assert.equal(links(), before, "a refused unlock sends no link");
+  assert.equal(await liveLinks(org.tenantId, member.userId), 1, "and leaves the last link alone");
+  const audit = await auditOf(org.tenantId);
+  assert.equal(countAudit(audit, "user.unlock", "success"), 3);
+  assert.equal(audit.filter((r) => r.action === "user.unlock" && r.outcome === "failure" && r.metadata.reason === "rate_limited" && r.metadata.limit === "target").length, 2);
+  // Another account is not affected.
+  assert.equal((await unlock(A, adminS, auditor.userId)).statusCode, 204);
+
+  // After 24 hours the account can be unlocked again. (The window is on the database's clock;
+  // the test moves the stored start of the window, it does not wait.)
+  await pool.query("UPDATE rate_limits SET window_start = window_start - interval '24 hours' WHERE bucket_key = $1", [unlockTargetBucket(org.tenantId, member.userId)]);
+  assert.equal((await unlock(A, ownerS, member.userId)).statusCode, 204);
+
+  // An attempt that is refused for another reason does not use up the account's three.
+  for (let i = 0; i < 5; i++) expectError(await unlock(A, adminS, admin2.userId), 403, "forbidden"); // an admin may not unlock an admin
+  for (let i = 0; i < 3; i++) assert.equal((await unlock(A, ownerS, admin2.userId)).statusCode, 204);
+
+  // Per actor: the owner has used 7 of the day's allowance. Put the count at the limit.
+  assert.equal((await pool.query<{ hits: number }>("SELECT hits FROM rate_limits WHERE bucket_key = $1", [unlockActorBucket(org.tenantId, owner.userId)])).rows[0].hits, 7);
+  await pool.query("UPDATE rate_limits SET hits = $2 WHERE bucket_key = $1", [unlockActorBucket(org.tenantId, owner.userId), UNLOCK_PER_ACTOR_PER_DAY]);
+  const refused = await unlock(A, ownerS, auditor.userId);
+  expectError(refused, 429, "rate_limited");
+  assert.equal(refused.headers["retry-after"], "86400");
+  assert.ok((await auditOf(org.tenantId)).some((r) => r.action === "user.unlock" && r.outcome === "failure" && r.metadata.reason === "rate_limited" && r.metadata.limit === "actor"));
+  // The limit is the actor's own: the admin can still unlock the auditor.
+  assert.equal((await unlock(A, adminS, auditor.userId)).statusCode, 204);
 });
