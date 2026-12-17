@@ -95,7 +95,8 @@ docs/              decisions, API contracts, stage reports, runbooks, original r
    `apps/api/src/db/oidc-records.ts`: the storage of the sign-in library's records, which is found
    by a hashed code, token or cookie before any organisation is known and goes only through the
    table's own functions (`oidcRecordUpsert()`, `oidcRecordFind()`, `oidcRecordFindByUid()`,
-   `oidcRecordConsume()`, `oidcRecordDestroy()`, `oidcRecordRevokeGrant()`), and two reads of
+   `oidcRecordConsume()`, `oidcRecordDestroy()`, `oidcRecordRevokeGrant()`, and
+   `oidcGrantOwner()`, which says whose grant a code or token belongs to), and two reads of
    platform-wide tables that hold no organisation's data (`findApplicationByKey()`,
    `loadSigningKeys()`). The operator commands for
    applications, signing keys and prune (stage 3) connect as the database owner role with

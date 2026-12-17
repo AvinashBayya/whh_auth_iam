@@ -25,6 +25,7 @@ import { emailSchema, mfaVerifyBodySchema, totpCodeSchema } from "../http/schema
 import {
   enrollCodePage, enrollStartPage, errorPage, PAGE_HEADERS, recoveryCodesPage, secondFactorPage, signInPage, STYLESHEET,
 } from "../oidc/pages.ts";
+import { applicationAccess } from "../oidc/account.ts";
 import { OIDC_PATHS, wantsSecondFactor } from "../oidc/provider.ts";
 import { runWithOidcContext } from "../oidc/request-context.ts";
 import { methodsOf, productSession, type ProductSession } from "../oidc/service-session.ts";
@@ -117,11 +118,22 @@ export function signinRoutes(deps: SigninDeps) {
     const tooOld = maxAge !== undefined && Number.isFinite(maxAge) && clock().getTime() - session.authTime.getTime() > maxAge * 1000;
     if (!fresh && (interaction.prompt.reasons.includes("login_prompt") || tooOld)) return signIn();
 
+    // Conditions 7 and 8: no page, the application is told access_denied.
+    if (!(await applicationAccess(session.tenantId, session.userId, clientId)).ok) {
+      return refuse(req, reply, "access_denied", "The user may not use this application.", cookies);
+    }
     if (!session.mfa && (await wantsSecondFactor(clientId, interaction.params.acr_values))) {
       // The application or the request wants a second factor, and this user has none.
       return page(reply, 200, enrollStartPage({ uid, csrf, appName, askPassword: !session.passwordFresh }), cookies);
     }
     return finish(req, reply, interaction, session, cookies);
+  }
+
+  /** Ends the interaction with an error, which the library sends to the application. */
+  async function refuse(req: FastifyRequest, reply: FastifyReply, error: string, description: string, cookies: string[]) {
+    const returnTo = await provider!.interactionResult(req.raw, reply.raw, { error, error_description: description }, { mergeWithLastSubmission: false });
+    if (cookies.length) reply.header("Set-Cookie", cookies);
+    return reply.code(303).headers({ ...PAGE_HEADERS, Location: returnTo }).send();
   }
 
   /** Ends the interaction: the person is signed in, and a first-party application is granted at once. */

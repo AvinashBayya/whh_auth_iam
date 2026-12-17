@@ -167,9 +167,9 @@ session and a grant:
    has `acr_values=urn:whh:acr:mfa` (section 2.6).
 
 Failing 1 to 4 sends the browser to the sign-in page (or `login_required` with `prompt=none`),
-except an `enroll_only` session, which goes to the enrollment page (or `interaction_required`
-with `prompt=none`). Failing 5 shows the sign-in page with the generic failure (or `login_required` with
-`prompt=none`). Failing 6 is `invalid_client` on the error page. Failing 7 or 8 is
+except an `enroll_only` session, which goes to the enrollment page (with `prompt=none`:
+`login_required`, section 16, G-5). Failing 5 shows the sign-in page with the generic failure
+(or `login_required` with `prompt=none`). Failing 6 is `invalid_client` on the error page. Failing 7 or 8 is
 `access_denied` back to the application. Failing 9 sends the browser to the enrollment page (or
 `interaction_required` with `prompt=none`): a session of a user who has a second factor always
 has a second-factor check (condition 2), so only a user without one can fail it.
@@ -219,7 +219,7 @@ every product grant at once.
 | `amr` | `["pwd"]`; `["pwd","otp","mfa"]` after a one-time code; `["pwd","mfa"]` after a recovery code | ID token |
 | `acr` | `urn:whh:acr:pwd` or `urn:whh:acr:mfa` | ID token |
 | `auth_time` | the service session's `auth_time` | ID token |
-| `sid` | the library's session identifier for this sign-in | ID token |
+| `sid` | the service session's id: the same for every product signed in through that session (decision 100; the library's own value is given only with back-channel logout, which is off) | ID token |
 | `email`, `email_verified` | with scope `email`; `email_verified` is `email_verified_at IS NOT NULL` | userinfo |
 | `name` | with scope `profile`, only if the data exists. Users have no name today, so it is never sent in stage 3 | userinfo |
 
@@ -227,7 +227,9 @@ Plus the library's standard ID token claims (`iss`, `aud`, `exp`, `iat`, `nonce`
 Whether `email` and `email_verified` also appear in the ID token follows the library's default
 (`conformIdTokenClaims` on: they do not). **Verified at install.**
 
-`amr` and `acr` come from the service session's `auth_methods`: `{pwd}` → `pwd`; `{pwd,otp}` →
+`acr`, `amr`, `auth_time` and `sid` are in every ID token: they are listed under the `openid`
+scope in the library's claims setting (decision 100). `amr` and `acr` come from the service
+session's `auth_methods`: `{pwd}` → `pwd`; `{pwd,otp}` →
 `mfa` with `otp`; `{pwd,recovery}` → `mfa` without `otp`.
 
 ### 2.6 Second-factor level
@@ -374,7 +376,7 @@ shape. At the authorization endpoint an error goes back to the application's reg
 | Token | `invalid_client` (`401`) | unknown or disabled client, wrong or missing secret, a secret sent by a `public` client |
 | Token | `invalid_grant` | code or refresh token unknown, expired, used, issued to another client or redirect address; PKCE verifier wrong; session no longer usable; no entitlement or role |
 | Token | `rate_limited` (`429`) | section 2.10 |
-| Userinfo | `invalid_token` (`401`, `WWW-Authenticate`) | missing, unknown or expired access token; session no longer usable |
+| Userinfo | `invalid_token` (`401`, `WWW-Authenticate`) | missing, unknown or expired access token; session no longer usable; no entitlement or role (so `roles` is never empty, decision 99) |
 | Logout (error page) | `invalid_request` | `post_logout_redirect_uri` not registered for the client, bad `id_token_hint` |
 
 Sign-in pages and the new JSON routes use the stage 1 conventions. JSON codes added:
@@ -1074,5 +1076,7 @@ are refused. Decision 89.
 - **G-5.** `prompt=none` from a browser that is signed in to the service (`POST /t/{slug}/auth/login`)
   but has not yet signed in to any product answers `login_required`: the library's sign-in in a
   browser begins with an interaction, and `prompt=none` allows none. The same request without
-  `prompt=none` goes through without a page. Proposal: none; the integration guide says so (build
-  item 5).
+  `prompt=none` goes through without a page. An `enroll_only` session is in the same position,
+  since a library sign-in never belongs to one: with `prompt=none` it is answered
+  `login_required`, not the `interaction_required` of section 2.4. Proposal: none; the
+  integration guide says so (build items 5 and 6).

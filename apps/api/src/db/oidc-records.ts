@@ -46,6 +46,19 @@ export async function oidcRecordRevokeGrant(grantHash: Buffer): Promise<void> {
   await pool.query("SELECT oidc_record_revoke_grant($1)", [grantHash]);
 }
 
+/**
+ * Whose grant this is: the organisation, the user and the service session it was made from. A
+ * code or token that names the grant has been found live already (oidcRecordFind()).
+ */
+export async function oidcGrantOwner(grantHash: Buffer): Promise<{ tenantId: string; userId: string; sessionId: string } | undefined> {
+  const r = await pool.query<{ tenant_id: string; user_id: string; session_id: string }>(
+    "SELECT tenant_id, user_id, session_id FROM oidc_grant_owner($1)", [grantHash]);
+  const row = r.rows[0];
+  return row?.tenant_id && row.user_id && row.session_id
+    ? { tenantId: row.tenant_id, userId: row.user_id, sessionId: row.session_id }
+    : undefined;
+}
+
 export type ApplicationRecord = {
   id: string; key: string; name: string; type: "web" | "public"; require_mfa: boolean; status: "active" | "disabled";
   redirect_uris: string[]; post_logout_redirect_uris: string[];

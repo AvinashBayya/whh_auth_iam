@@ -12,6 +12,7 @@ import Provider, { errors, interactionPolicy, type Configuration, type ErrorOut,
 import type { AppConfig } from "../../../../packages/core/src/config.ts";
 import { deriveKey, openFor } from "../../../../packages/core/src/secret-box.ts";
 import { findApplicationByKey, type SigningKeyRecord } from "../db/oidc-records.ts";
+import { applicationAccess, findAccount } from "./account.ts";
 import { makeAdapter } from "./adapter.ts";
 import { errorPage, escapeHtml, PAGE_HEADERS, renderPage } from "./pages.ts";
 import { currentOidcContext } from "./request-context.ts";
@@ -137,6 +138,15 @@ function policy() {
     if (!s.mfa && (await wantsSecondFactor(ctx.oidc.client!.clientId, ctx.oidc.params?.acr_values))) return Check.REQUEST_PROMPT;
     return Check.NO_NEED_TO_PROMPT;
   }));
+  // Conditions 7 and 8: the organisation has the application and the user holds one of its role
+  // keys. The sign-in pages end such an interaction with access_denied, without a page.
+  login.checks.add(new Check("application_access", "the user may not use this application", "access_denied", async (ctx) => {
+    const s = currentOidcContext()?.productSession;
+    const accountId = ctx.oidc.session?.accountId;
+    if (!accountId || !s || s.userId !== accountId) return Check.NO_NEED_TO_PROMPT;
+    const access = await applicationAccess(s.tenantId, s.userId, ctx.oidc.client!.clientId);
+    return access.ok ? Check.NO_NEED_TO_PROMPT : Check.REQUEST_PROMPT;
+  }));
   return p;
 }
 
@@ -162,14 +172,13 @@ export function createProvider({ config, signingKeys }: CreateProviderOptions): 
     pkce: { required: () => true },
     clientAuthMethods: ["client_secret_basic", "none"],
     scopes: ["openid", "profile", "email", "offline_access"],
+    // acr, amr, auth_time and sid are listed under openid so they are in every ID token (section
+    // 2.5); on their own the library adds them only when a request asks for them, or, for sid,
+    // with back-channel logout, which is off. The account's claims for userinfo never hold them.
     claims: {
-      openid: ["sub", "org_id", "org_slug", "roles"],
+      openid: ["sub", "org_id", "org_slug", "roles", "acr", "amr", "auth_time", "sid"],
       profile: ["name"],
       email: ["email", "email_verified"],
-      acr: null,
-      amr: null,
-      auth_time: null,
-      sid: null,
     },
     acrValues: [ACR_PWD, ACR_MFA],
     subjectTypes: ["public"],
@@ -190,14 +199,8 @@ export function createProvider({ config, signingKeys }: CreateProviderOptions): 
       client.tokenEndpointAuthMethod === "none" && (client.redirectUris ?? []).some((uri) => new URL(uri).origin === origin),
     fetch: refuseFetch,
     renderError,
-    // Who is signed in is decided by the service session: during an authorization, the account is
-    // the user of the session cookie, and no other. Build item 6 adds the claims, the code
-    // exchange, refresh and userinfo, and the entitlement and role checks.
-    findAccount: async (_ctx, sub) => {
-      const s = currentOidcContext()?.productSession;
-      if (!s || s.userId !== sub) return undefined;
-      return { accountId: sub, claims: async () => ({ sub }) };
-    },
+    // Who is signed in, and the claims (account.ts).
+    findAccount,
     interactions: { url: (_ctx, interaction) => `/interaction/${interaction.uid}`, policy: policy() },
     features: {
       userinfo: { enabled: true },

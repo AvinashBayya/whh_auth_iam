@@ -4,6 +4,10 @@
 //
 // Build item 4 (the provider wiring): 1, 3 (without a code: the wrong verifier comes with item 6),
 // 4, 7, and decision D-2.
+// Build item 6 (entitlement, roles and claims): 3 and 7 completed, 5, 6, 9, 10, 11, 12, 13, 14,
+// 15, 16, 21. Their apps come from stage2.helpers.ts's makeApp(): a clock the tests move, and the
+// log of every request kept for the scans of tests 31 and 32. Where the library reads the system
+// clock, the tests move stored timestamps; nothing sleeps.
 import { test, after, before } from "node:test";
 import assert from "node:assert/strict";
 import pg from "pg";
@@ -12,7 +16,16 @@ import { buildApp } from "../src/app.ts";
 import { runAppCommand } from "../src/cli/applications.ts";
 import { runKeysCommand } from "../src/cli/keys.ts";
 import { pool } from "../src/db/tenant-db.ts";
-import { testConfig } from "./helpers.ts";
+import { createDummyHash, loadBlocklist } from "../src/security/passwords.ts";
+import { addUser, createOrg, loginSession, testConfig, whoAmI, type Org, type SentMail } from "./helpers.ts";
+import {
+  auditOf, closeApps, codeFor, freshCode, hasAudit, makeApp, mfaLogin, orgWithEnrolledOwner, rows, userIdByEmail, userRow,
+  wrongCode, type Shared,
+} from "./stage2.helpers.ts";
+import {
+  Browser, CODE_FAILED, csrfOf, codeOf, errorOf, LOGIN_FAILED, readIdToken, redeem, sha256, titleOf, tokensFor, userinfo,
+  VERIFIER, type Client, type Person,
+} from "./stage3.browser.ts";
 
 // The owner role on the test database: the operator commands' MIGRATION_DATABASE_URL.
 const appUrl = new URL(process.env.DATABASE_URL ?? "postgres://iam_app:iam_app_dev@127.0.0.1:5433/iam_test");
@@ -46,6 +59,8 @@ before(async () => {
   await runAppCommand(["create", "--key", PUB.key, "--name", "Shop app", "--type", "public", "--redirect-uri", PUB.redirect], cfg);
   A = await startApp();
 });
+// The apps of build item 6 onwards (makeApp()), closed before the pool ends.
+after(async () => { await closeApps(); });
 after(async () => {
   for (const app of apps) await app.close();
   await owner.end();
@@ -284,4 +299,467 @@ test("D-2: response_mode form_post and fragment are refused for every applicatio
   const query = await authorize(A, { response_mode: "query" });
   assert.equal(query.statusCode, 303);
   assert.match(String(query.headers.location), /^\/interaction\//);
+});
+
+// ------------------------------------------------------------------------------------------
+// Build item 6: tokens, claims, entitlement and roles
+// ------------------------------------------------------------------------------------------
+
+// Limits high enough that only the tests about a limit trip one (tests 14 and 35 build their own).
+const ROOMY_OIDC = {
+  MIGRATION_DATABASE_URL: ownerUrl.toString(),
+  RL_OIDC_AUTHORIZE_PER_IP_PER_MIN: "6000", RL_OIDC_AUTHORIZE_PER_CLIENT_PER_MIN: "6000",
+  RL_OIDC_TOKEN_PER_IP_PER_MIN: "6000", RL_OIDC_TOKEN_PER_CLIENT_PER_MIN: "6000",
+};
+const STRICT = { key: "acc-strict", redirect: "https://payroll.example.test/cb" };
+let strictSecret = "";
+let shared: Shared;
+let P: App;
+let sentP: SentMail[];
+let one: Org; // no second factor required; the owner has none
+let oneMember = { email: "m1@acc-one.test", password: "" };
+let two: Awaited<ReturnType<typeof orgWithEnrolledOwner>>; // the owner has an authenticator app
+let three: Org; // the organisation requires a second factor; the owner has none (enroll_only)
+let bee: Org; // another organisation
+
+const web = (): Client => ({ key: WEB.key, redirect: WEB.redirect, secret: webSecret });
+const pub = (): Client => ({ key: PUB.key, redirect: PUB.redirect });
+const strict = (): Client => ({ key: STRICT.key, redirect: STRICT.redirect, secret: strictSecret });
+const who = (org: Org, email = org.ownerEmail, password = org.ownerPassword): Person => ({ org: org.slug, email, password });
+const browser = (app: App = P) => new Browser(app as never, ISSUER);
+
+/** The owner role, inside one transaction, with the organisation set when given (row level security). */
+async function asOwner(sql: string, params: unknown[] = [], tenantId?: string): Promise<void> {
+  await owner.query("BEGIN");
+  try {
+    if (tenantId) await owner.query("SELECT set_config('app.tenant_id', $1, true)", [tenantId]);
+    await owner.query(sql, params);
+    await owner.query("COMMIT");
+  } catch (err) {
+    await owner.query("ROLLBACK");
+    throw err;
+  }
+}
+
+async function enableAll(org: Org): Promise<void> {
+  for (const key of [WEB.key, PUB.key, STRICT.key]) await runAppCommand(["enable", "--slug", org.slug, "--app", key], cfg);
+}
+async function grant(org: Org, email: string, appKey: string, roles: string[]): Promise<void> {
+  const userId = await userIdByEmail(org.tenantId, email);
+  for (const role of roles) {
+    await rows(org.tenantId,
+      `INSERT INTO user_application_roles (tenant_id, user_id, application_id, role_key)
+       SELECT $1, $2, id, $4 FROM applications WHERE key = $3`, [org.tenantId, userId, appKey, role]);
+  }
+}
+/** A new organisation with every application enabled and the owner given `member`-like roles in each. */
+async function newOrg(app: App, sent: SentMail[], slug: string, mfaRequired = false): Promise<Org> {
+  const org = await createOrg(app, sent, { slug, mfaRequired });
+  await enableAll(org);
+  await grant(org, org.ownerEmail, WEB.key, ["viewer"]);
+  await grant(org, org.ownerEmail, PUB.key, ["member"]);
+  await grant(org, org.ownerEmail, STRICT.key, ["member"]);
+  return org;
+}
+async function idOf(c: Client, code: string, app: App = P) {
+  const tokens = await tokensFor(app as never, ISSUER, c, code);
+  const { kid, claims } = await readIdToken(app as never, ISSUER, tokens.id_token);
+  return { tokens, kid, claims };
+}
+/** Enrollment on the pages, from the enrollment page of `uid`; returns the answer to Continue. */
+async function enrollOnPages(b: Browser, uid: string, csrf: string) {
+  const start = await b.post(`/interaction/${uid}/enroll/start`, { csrf });
+  const secret = /<p class="secret">([A-Z2-7]+)<\/p>/.exec(start.body)?.[1];
+  assert.ok(secret, start.body);
+  const confirmed = await b.post(`/interaction/${uid}/enroll/confirm`, { csrf, code: freshCode(secret) });
+  assert.equal(titleOf(confirmed), "Your recovery codes", confirmed.body);
+  return { secret, cont: await b.post(`/interaction/${uid}/continue`, { csrf }) };
+}
+/** Continue answered either by the end of the interaction or by the same request made again. */
+async function codeAfterContinue(b: Browser, cont: Awaited<ReturnType<Browser["get"]>>, c: Client): Promise<string> {
+  let res = await b.resume(cont);
+  if (res.statusCode === 303 && String(res.headers.location).startsWith("/interaction/")) res = await b.resume(await b.get(b.local(res.headers.location)));
+  return codeOf(res, c);
+}
+
+test("set-up (build item 6): organisations, the applications enabled, role keys", async () => {
+  shared = { blocklist: loadBlocklist(), dummyHash: await createDummyHash(cfg.argon2) };
+  const lines = await runAppCommand(["create", "--key", STRICT.key, "--name", "Payroll", "--type", "web", "--redirect-uri", STRICT.redirect, "--require-mfa"], cfg);
+  strictSecret = /: ([A-Za-z0-9_-]{43})$/.exec(lines.find((l) => /secret/i.test(l)) ?? "")?.[1] ?? "";
+  assert.ok(strictSecret);
+  for (const [key, role] of [[WEB.key, "editor"], [WEB.key, "viewer"], [PUB.key, "member"], [STRICT.key, "member"]] as const) {
+    await runAppCommand(["role", "add", "--app", key, "--role", role], cfg);
+  }
+  ({ app: P, sent: sentP } = await makeApp(shared, ROOMY_OIDC));
+
+  one = await createOrg(P, sentP, { slug: "acc-one", mfaRequired: false });
+  await enableAll(one);
+  // Given in this order; the claim is sorted.
+  await grant(one, one.ownerEmail, WEB.key, ["viewer", "editor"]);
+  await grant(one, one.ownerEmail, PUB.key, ["member"]);
+  await grant(one, one.ownerEmail, STRICT.key, ["member"]);
+  const oneOwner = await loginSession(P, one.slug, one.ownerEmail, one.ownerPassword);
+  oneMember = { email: "m1@acc-one.test", password: "a-member-passphrase-of-some-length" };
+  await addUser(P, sentP, oneOwner, one.slug, oneMember.email, "member", oneMember.password);
+  await grant(one, oneMember.email, PUB.key, ["member"]); // and no role in WEB
+
+  two = await orgWithEnrolledOwner(P, sentP, "acc-two", { mfaRequired: false });
+  await enableAll(two.org);
+  await grant(two.org, two.org.ownerEmail, WEB.key, ["editor"]);
+  await grant(two.org, two.org.ownerEmail, STRICT.key, ["member"]);
+
+  three = await newOrg(P, sentP, "acc-three", true);
+  bee = await newOrg(P, sentP, "acc-bee");
+});
+
+test("3 (build item 6). PKCE: a wrong or missing verifier is refused at the token endpoint", async () => {
+  const b = browser();
+  const wrong = await redeem(P as never, ISSUER, web(), await b.signIn(web(), who(one)), "a".repeat(43));
+  assert.equal(wrong.statusCode, 400, wrong.body);
+  assert.equal(wrong.json().error, "invalid_grant");
+  const missing = await redeem(P as never, ISSUER, web(), await b.silent(web()), "");
+  assert.equal(missing.statusCode, 400, missing.body);
+  assert.ok(["invalid_grant", "invalid_request"].includes(missing.json().error), missing.body);
+  // The right verifier, for comparison.
+  assert.equal((await redeem(P as never, ISSUER, web(), await b.silent(web()), VERIFIER)).statusCode, 200);
+});
+
+test("7 (build item 6). a scope that is not one of the four is never granted", async () => {
+  const b = browser();
+  const { tokens } = await idOf(web(), await b.signIn(web(), who(one), { scope: "openid admin email" }));
+  assert.deepEqual(tokens.scope.split(" ").sort(), ["email", "openid"]);
+});
+
+test("5. a code works once; a second use fails and revokes the first use's tokens; of 16 concurrent redemptions exactly one succeeds", async () => {
+  const b = browser();
+  const code = await b.signIn(web(), who(one));
+  const first = await tokensFor(P as never, ISSUER, web(), code);
+  assert.equal((await userinfo(P as never, ISSUER, first.access_token)).statusCode, 200);
+  const second = await redeem(P as never, ISSUER, web(), code);
+  assert.equal(second.statusCode, 400, second.body);
+  assert.equal(second.json().error, "invalid_grant");
+  const revoked = await userinfo(P as never, ISSUER, first.access_token);
+  assert.equal(revoked.statusCode, 401, "the first use's access token is revoked");
+  assert.match(String(revoked.headers["www-authenticate"]), /invalid_token/);
+
+  const contested = await b.silent(web());
+  const all = await Promise.all(Array.from({ length: 16 }, () => redeem(P as never, ISSUER, web(), contested)));
+  assert.equal(all.filter((r) => r.statusCode === 200).length, 1, all.map((r) => r.statusCode).join(","));
+  for (const r of all.filter((x) => x.statusCode !== 200)) {
+    assert.equal(r.statusCode, 400);
+    assert.equal(r.json().error, "invalid_grant");
+  }
+});
+
+test("6. a code cannot be redeemed by another client, with a wrong secret, or after 60 seconds", async () => {
+  const b = browser();
+  const code = await b.signIn(web(), who(one));
+  // Another client: the public application, which authenticates as itself.
+  const other = await redeem(P as never, ISSUER, { key: PUB.key, redirect: WEB.redirect }, code);
+  assert.equal(other.statusCode, 400, other.body);
+  assert.equal(other.json().error, "invalid_grant");
+  // The right client with a wrong secret.
+  const wrongSecret = await redeem(P as never, ISSUER, web(), await b.silent(web()), VERIFIER, basic(WEB.key, "x".repeat(43)));
+  assert.equal(wrongSecret.statusCode, 401, wrongSecret.body);
+  assert.equal(wrongSecret.json().error, "invalid_client");
+  // After 60 seconds: the stored code's expiry is moved into the past (no sleep).
+  const late = await b.silent(web());
+  await asOwner("UPDATE oidc_records SET expires_at = now() - interval '1 second' WHERE kind = 'AuthorizationCode' AND id_hash = $1",
+    [sha256(late)], one.tenantId);
+  const expired = await redeem(P as never, ISSUER, web(), late);
+  assert.equal(expired.statusCode, 400, expired.body);
+  assert.equal(expired.json().error, "invalid_grant");
+});
+
+test("9. an enrolled user never gets a code with the password alone; amr and acr are right for a code and for a recovery code", async () => {
+  const p = two.owner;
+  const signInTo = async (b: Browser) => {
+    const { uid, page } = await b.interaction(web());
+    const csrf = csrfOf(page);
+    const pw = await b.post(`/interaction/${uid}/login`, { csrf, org: two.org.slug, email: p.email, password: p.password });
+    assert.equal(pw.statusCode, 200, pw.body);
+    assert.equal(titleOf(pw), "Second factor");
+    assert.equal(pw.headers.location, undefined, "no code, no redirect");
+    return { uid, csrf };
+  };
+  // The password alone: going to the library's own address does not give a code either.
+  const skipper = browser();
+  const skipped = await signInTo(skipper);
+  const resumed = await skipper.get(`/oidc/auth/${skipped.uid}`);
+  assert.ok(!String(resumed.headers.location ?? "").includes("code="), String(resumed.headers.location));
+
+  const b = browser();
+  const s = await signInTo(b);
+  const code = codeOf(await b.resume(await b.post(`/interaction/${s.uid}/mfa`, { csrf: s.csrf, org: two.org.slug, code: freshCode(p.secret) })), web());
+  const withCode = (await idOf(web(), code)).claims;
+  assert.deepEqual(withCode.amr, ["pwd", "otp", "mfa"]);
+  assert.equal(withCode.acr, "urn:whh:acr:mfa");
+
+  const r = browser();
+  const rs = await signInTo(r);
+  const rcode = codeOf(await r.resume(await r.post(`/interaction/${rs.uid}/mfa`, { csrf: rs.csrf, org: two.org.slug, recovery_code: p.recoveryCodes[0]! })), web());
+  const withRecovery = (await idOf(web(), rcode)).claims;
+  assert.deepEqual(withRecovery.amr, ["pwd", "mfa"]);
+  assert.equal(withRecovery.acr, "urn:whh:acr:mfa");
+});
+
+test("10. an enroll_only session cannot authorize; the user is taken to enrollment and the flow then completes", async () => {
+  const b = browser();
+  const { uid, page } = await b.interaction(web());
+  const csrf = csrfOf(page);
+  const signed = await b.post(`/interaction/${uid}/login`, { csrf, org: three.slug, email: three.ownerEmail, password: three.ownerPassword });
+  assert.equal(titleOf(signed), "Set up a second factor", signed.body);
+  assert.ok(b.jar.get("sid"), "the enroll_only session");
+  // Another authorization with that session: the enrollment page again, never a code.
+  const again = await b.interaction(web());
+  assert.equal(titleOf(again.page), "Set up a second factor");
+  // prompt=none: no page and no code (contract section 16, G-5: login_required).
+  assert.equal(errorOf(await b.authorize(web(), { prompt: "none" }), web()), "login_required");
+
+  const { cont } = await enrollOnPages(b, uid, csrf);
+  const { claims } = await idOf(web(), await codeAfterContinue(b, cont, web()));
+  assert.deepEqual(claims.amr, ["pwd", "otp", "mfa"]);
+  assert.equal(claims.acr, "urn:whh:acr:mfa");
+});
+
+test("11. require_mfa and acr_values force a second factor where the organisation does not; never answered at a lower level", async () => {
+  for (const [c, over, slug] of [[strict(), {}, "acc-want-app"], [web(), { acr_values: "urn:whh:acr:mfa" }, "acc-want-acr"]] as const) {
+    const org = await newOrg(P, sentP, slug);
+    const b = browser();
+    // Signed in to another application with the password only.
+    const pwOnly = (await idOf(pub(), await b.signIn(pub(), who(org)))).claims;
+    assert.equal(pwOnly.acr, "urn:whh:acr:pwd");
+    // prompt=none cannot show the enrollment page.
+    assert.equal(errorOf(await b.authorize(c, { ...over, prompt: "none" }), c), "interaction_required");
+    const { uid, page } = await b.interaction(c, over);
+    assert.equal(titleOf(page), "Set up a second factor", `${slug}: ${page.body}`);
+    const { cont } = await enrollOnPages(b, uid, csrfOf(page));
+    const { claims } = await idOf(c, await codeAfterContinue(b, cont, c));
+    assert.equal(claims.acr, "urn:whh:acr:mfa", slug);
+    assert.deepEqual(claims.amr, ["pwd", "otp", "mfa"], slug);
+  }
+  // A user who has a second factor always signs in with it, so the level asked for is there.
+  const b = browser();
+  const { uid, page } = await b.interaction(strict(), { acr_values: "urn:whh:acr:mfa" });
+  const csrf = csrfOf(page);
+  await b.post(`/interaction/${uid}/login`, { csrf, org: two.org.slug, email: two.owner.email, password: two.owner.password });
+  const code = codeOf(await b.resume(await b.post(`/interaction/${uid}/mfa`, { csrf, org: two.org.slug, code: freshCode(two.owner.secret) })), strict());
+  assert.equal((await idOf(strict(), code)).claims.acr, "urn:whh:acr:mfa");
+});
+
+test("12. prompt=login and max_age force a fresh password and second factor; prompt=none without a session answers login_required with no page", async () => {
+  const p = two.owner;
+  const passwordAndCode = async (b: Browser, over: Record<string, string>) => {
+    const { uid, page } = await b.interaction(web(), over);
+    assert.equal(titleOf(page), "Sign in", page.body);
+    const csrf = csrfOf(page);
+    const pw = await b.post(`/interaction/${uid}/login`, { csrf, org: two.org.slug, email: p.email, password: p.password });
+    assert.equal(titleOf(pw), "Second factor");
+    return codeOf(await b.resume(await b.post(`/interaction/${uid}/mfa`, { csrf, org: two.org.slug, code: freshCode(p.secret) })), web());
+  };
+  // prompt=login, with a live session that has a second-factor check.
+  const b = browser();
+  await idOf(web(), await passwordAndCode(b, {}));
+  const before = b.jar.get("sid");
+  const fresh = (await idOf(web(), await passwordAndCode(b, { prompt: "login" }))).claims;
+  assert.notEqual(b.jar.get("sid"), before, "a new service session");
+  assert.deepEqual(fresh.amr, ["pwd", "otp", "mfa"]);
+
+  // max_age: a session whose sign-in is two hours old (the stored time is moved; no sleep).
+  const m = browser();
+  const s = await mfaLogin(P, two.org.slug, p.email, p.password, p.secret);
+  m.jar.set("sid", s.cookie);
+  await rows(two.org.tenantId, "UPDATE sessions SET auth_time = auth_time - interval '2 hours' WHERE id = $1", [s.sessionId]);
+  const young = (await idOf(web(), await m.silent(web(), { max_age: "86400" }))).claims;
+  const old = (await idOf(web(), await passwordAndCode(m, { max_age: "3600" }))).claims;
+  assert.ok(Number(old.auth_time) - Number(young.auth_time) >= 7200 - 60, "a new sign-in, two hours later than the old one");
+
+  // prompt=none without any session: straight back to the application.
+  const none = await browser().authorize(web(), { prompt: "none" });
+  assert.equal(errorOf(none, web()), "login_required");
+});
+
+test("13. a locked, blocked or disabled user and a suspended organisation cannot authorize; the pages are as generic as stages 1 and 2", async () => {
+  const org = await newOrg(P, sentP, "acc-four");
+  const userId = await userIdByEmail(org.tenantId, org.ownerEmail);
+  const b = browser();
+  await b.signIn(web(), who(org));
+  const generic = (body: string) => body.replace(/name="csrf" value="[^"]+"/, "").replace(/\/interaction\/[^/"]+\//, "/interaction/{uid}/");
+  // The answer to a wrong password, to compare with.
+  const ref = await b.interaction(web(), { prompt: "login" });
+  const wrongPw = await b.post(`/interaction/${ref.uid}/login`, { csrf: csrfOf(ref.page), org: org.slug, email: org.ownerEmail, password: "not-the-password-at-all" });
+  assert.equal(wrongPw.statusCode, 401);
+
+  const conditions: Array<[string, () => Promise<void>, () => Promise<void>]> = [
+    ["locked", () => rows(org.tenantId, "UPDATE users SET locked_until = now() + interval '1 day' WHERE id = $1", [userId]).then(() => {}),
+      () => rows(org.tenantId, "UPDATE users SET locked_until = NULL, failed_login_count = 0 WHERE id = $1", [userId]).then(() => {})],
+    ["blocked", () => rows(org.tenantId, "UPDATE users SET password_reset_required_at = now() WHERE id = $1", [userId]).then(() => {}),
+      () => rows(org.tenantId, "UPDATE users SET password_reset_required_at = NULL, failed_login_count = 0 WHERE id = $1", [userId]).then(() => {})],
+    ["disabled", () => rows(org.tenantId, "UPDATE users SET status = 'disabled' WHERE id = $1", [userId]).then(() => {}),
+      () => rows(org.tenantId, "UPDATE users SET status = 'active', failed_login_count = 0 WHERE id = $1", [userId]).then(() => {})],
+    ["suspended", () => asOwner("UPDATE tenants SET status = 'suspended' WHERE id = $1", [org.tenantId], org.tenantId),
+      () => asOwner("UPDATE tenants SET status = 'active' WHERE id = $1", [org.tenantId], org.tenantId)],
+  ];
+  for (const [name, apply, undo] of conditions) {
+    await apply();
+    assert.equal(errorOf(await b.authorize(web(), { prompt: "none" }), web()), "login_required", name);
+    const { uid, page } = await b.interaction(web());
+    assert.equal(titleOf(page), "Sign in", name);
+    assert.equal(page.statusCode, name === "locked" ? 401 : 200, name);
+    // The right password: the same answer as a wrong one.
+    const res = await b.post(`/interaction/${uid}/login`, { csrf: csrfOf(page), org: org.slug, email: org.ownerEmail, password: org.ownerPassword });
+    assert.equal(res.statusCode, 401, `${name}: ${res.body}`);
+    assert.equal(generic(res.body), generic(wrongPw.body), `${name}: as generic as a wrong password`);
+    await undo();
+    await b.silent(web()); // and with the condition gone, the session signs in again
+  }
+});
+
+test("14. stage 1 and 2 limits hold through the pages: five wrong passwords lock, ten wrong codes block, replayed codes are refused", async () => {
+  // Five wrong passwords lock (the default lockout).
+  const { app: L, sent: sentL } = await makeApp(shared, { ...ROOMY_OIDC, RL_LOGIN_FAILS_PER_ACCOUNT: "5" });
+  const org = await newOrg(L, sentL, "acc-lock");
+  const b = browser(L);
+  const { uid, page } = await b.interaction(web());
+  const csrf = csrfOf(page);
+  for (let i = 0; i < 5; i++) {
+    const res = await b.post(`/interaction/${uid}/login`, { csrf, org: org.slug, email: org.ownerEmail, password: `wrong-password-number-${i}` });
+    assert.equal(res.statusCode, 401);
+  }
+  const right = await b.post(`/interaction/${uid}/login`, { csrf, org: org.slug, email: org.ownerEmail, password: org.ownerPassword });
+  assert.equal(right.statusCode, 401, "locked: the right password gets the generic failure");
+  assert.match(right.body, new RegExp(LOGIN_FAILED));
+  assert.equal(b.jar.get("sid"), undefined);
+  const userId = await userIdByEmail(org.tenantId, org.ownerEmail);
+  assert.notEqual((await userRow(org.tenantId, userId)).locked_until, null);
+  assert.ok(hasAudit(await auditOf(org.tenantId), "auth.lockout", "failure"));
+
+  // Ten wrong codes block: ten wrong second factors at sign-in, over any number of challenges,
+  // mark the password as known to someone without the second factor (stage 2, finding 2). From
+  // then on the right password gets the generic failure and no code is compared.
+  const { app: M, sent: sentM } = await makeApp(shared, ROOMY_OIDC);
+  const { org: morg, owner: mo } = await orgWithEnrolledOwner(M, sentM, "acc-codes", { mfaRequired: false });
+  await enableAll(morg);
+  await grant(morg, mo.email, WEB.key, ["viewer"]);
+  const mb = browser(M);
+  let wrong = 0;
+  for (let round = 0; round < 2; round++) { // five wrong attempts end a challenge
+    const { uid: u, page: pg2 } = await mb.interaction(web());
+    const c = csrfOf(pg2);
+    assert.equal(titleOf(await mb.post(`/interaction/${u}/login`, { csrf: c, org: morg.slug, email: mo.email, password: mo.password })), "Second factor");
+    for (let i = 0; i < 5; i++, wrong++) {
+      const res = await mb.post(`/interaction/${u}/mfa`, { csrf: c, org: morg.slug, code: wrongCode(mo.secret) });
+      assert.equal(res.statusCode, 401, `wrong code ${wrong + 1}`);
+      assert.match(res.body, new RegExp(CODE_FAILED));
+    }
+  }
+  assert.equal(wrong, 10);
+  const blockedRow = (await rows<{ blocked: boolean }>(morg.tenantId,
+    "SELECT password_reset_required_at IS NOT NULL AS blocked FROM users WHERE id = $1", [mo.userId]))[0]!;
+  assert.equal(blockedRow.blocked, true, "the password is blocked");
+  const { uid: u3, page: p3 } = await mb.interaction(web());
+  const blocked = await mb.post(`/interaction/${u3}/login`, { csrf: csrfOf(p3), org: morg.slug, email: mo.email, password: mo.password });
+  assert.equal(blocked.statusCode, 401, blocked.body);
+  assert.equal(titleOf(blocked), "Sign in", "no second-factor page");
+  assert.match(blocked.body, new RegExp(LOGIN_FAILED));
+
+  // A code is accepted once: the same code in the same time step is refused.
+  const first = browser();
+  const used = freshCode(two.owner.secret);
+  const f = await first.interaction(web());
+  await first.post(`/interaction/${f.uid}/login`, { csrf: csrfOf(f.page), org: two.org.slug, email: two.owner.email, password: two.owner.password });
+  codeOf(await first.resume(await first.post(`/interaction/${f.uid}/mfa`, { csrf: csrfOf(f.page), org: two.org.slug, code: used })), web());
+  const replay = browser();
+  const r = await replay.interaction(web());
+  await replay.post(`/interaction/${r.uid}/login`, { csrf: csrfOf(r.page), org: two.org.slug, email: two.owner.email, password: two.owner.password });
+  assert.equal(codeFor(two.owner.secret), used, "still the same time step");
+  const replayed = await replay.post(`/interaction/${r.uid}/mfa`, { csrf: csrfOf(r.page), org: two.org.slug, code: used });
+  assert.equal(replayed.statusCode, 401);
+  assert.match(replayed.body, new RegExp(CODE_FAILED));
+});
+
+test("15. no entitlement or no role: access_denied, no token", async () => {
+  // A user of an organisation that has the application, with no role in it: no page, access_denied.
+  const b = browser();
+  const { uid, page } = await b.interaction(web());
+  const res = await b.post(`/interaction/${uid}/login`, { csrf: csrfOf(page), org: one.slug, email: oneMember.email, password: oneMember.password });
+  assert.equal(errorOf(await b.resume(res), web()), "access_denied");
+  // Signed in to another application: the next authorization, and prompt=none, are refused alike.
+  await b.silent(pub()); // the service session from the page above: no page
+  assert.equal(errorOf(await b.authorize(web(), { prompt: "none" }), web()), "access_denied");
+  const again = await b.authorize(web());
+  assert.equal(errorOf(await b.resume(await b.get(b.local(again.headers.location))), web()), "access_denied");
+
+  // The entitlement revoked after a code was issued: no token for that code, and no new code.
+  const org = await newOrg(P, sentP, "acc-revoked");
+  const r = browser();
+  const issued = await r.signIn(web(), who(org));
+  await runAppCommand(["revoke", "--slug", org.slug, "--app", WEB.key], cfg);
+  const exchange = await redeem(P as never, ISSUER, web(), issued);
+  assert.equal(exchange.statusCode, 400, exchange.body);
+  assert.equal(exchange.json().error, "invalid_grant");
+  assert.equal(errorOf(await r.authorize(web(), { prompt: "none" }), web()), "access_denied");
+
+  // The last role removed: the same.
+  const roleless = await newOrg(P, sentP, "acc-roleless");
+  const x = browser();
+  const before = await x.signIn(web(), who(roleless));
+  await rows(roleless.tenantId, "DELETE FROM user_application_roles WHERE tenant_id = $1 AND user_id = $2",
+    [roleless.tenantId, await userIdByEmail(roleless.tenantId, roleless.ownerEmail)]);
+  assert.equal((await redeem(P as never, ISSUER, web(), before)).json().error, "invalid_grant");
+  assert.equal(errorOf(await x.authorize(web(), { prompt: "none" }), web()), "access_denied");
+});
+
+test("16. roles holds only the requesting application's keys; nothing of organisation B reaches a user of A; org cannot change whose identity is issued", async () => {
+  const oneOwnerId = await userIdByEmail(one.tenantId, one.ownerEmail);
+  const activeKid = (await owner.query<{ kid: string }>("SELECT kid FROM signing_keys WHERE state = 'active'")).rows[0]!.kid;
+  const b = browser();
+  const { tokens, kid, claims } = await idOf(web(), await b.signIn(web(), who(one), { scope: "openid email profile" }));
+  assert.equal(kid, activeKid, "signed with the active key");
+  assert.equal(claims.iss, ISSUER);
+  assert.equal(claims.aud, WEB.key);
+  assert.equal(claims.nonce, "nonce-1");
+  assert.equal(Number(claims.exp) - Number(claims.iat), 600);
+  assert.equal(claims.sub, oneOwnerId);
+  assert.equal(claims.org_id, one.tenantId);
+  assert.equal(claims.org_slug, one.slug);
+  assert.deepEqual(claims.roles, ["editor", "viewer"], "this application's keys only, sorted");
+  assert.equal(typeof claims.auth_time, "number");
+  assert.equal(claims.sid, (await whoAmI(P, b.jar.get("sid")!)).sessionId, "the service session's id");
+  assert.equal(claims.email, undefined, "email is a userinfo claim");
+  assert.equal(claims.name, undefined);
+
+  const info = await userinfo(P as never, ISSUER, tokens.access_token);
+  assert.equal(info.statusCode, 200, info.body);
+  // No sid, acr, amr or auth_time in userinfo: those belong to the ID token.
+  assert.deepEqual(info.json(), {
+    sub: oneOwnerId, org_id: one.tenantId, org_slug: one.slug, roles: ["editor", "viewer"], email: one.ownerEmail, email_verified: true,
+  });
+
+  // Another application: its own keys only.
+  assert.deepEqual((await idOf(pub(), await b.silent(pub()))).claims.roles, ["member"]);
+
+  // A user of organisation B: B's identity and B's keys; nothing of A.
+  const bb = browser();
+  const fromB = (await idOf(web(), await bb.signIn(web(), who(bee)))).claims;
+  assert.equal(fromB.org_id, bee.tenantId);
+  assert.equal(fromB.org_slug, bee.slug);
+  assert.deepEqual(fromB.roles, ["viewer"]);
+  assert.notEqual(fromB.sub, oneOwnerId);
+
+  // The org parameter names B while A's user is signed in: still A's identity.
+  const named = (await idOf(web(), await b.silent(web(), { org: bee.slug }))).claims;
+  assert.equal(named.sub, oneOwnerId);
+  assert.equal(named.org_id, one.tenantId);
+  assert.deepEqual(named.roles, ["editor", "viewer"]);
+});
+
+test("21. a second product signs in without a password while the session is live, with the same auth_time", async () => {
+  const b = browser();
+  const first = (await idOf(web(), await b.signIn(web(), who(one)))).claims;
+  const second = (await idOf(pub(), await b.silent(pub()))).claims;
+  assert.equal(second.aud, PUB.key);
+  assert.equal(second.sub, first.sub);
+  assert.equal(second.auth_time, first.auth_time);
+  assert.equal(second.sid, first.sid);
 });
