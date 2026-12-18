@@ -58,6 +58,7 @@ export const AUDIT_CATALOGUE = {
   "application.roles.update": ["organisation"],
   "application.enable": ["organisation", "operator"],
   "application.revoke": ["organisation", "operator"],
+  "audit.export": ["organisation", "operator"],
   // Stage 3: the operator chain
   "platform.application.create": ["operator"],
   "platform.application.list": ["operator"],

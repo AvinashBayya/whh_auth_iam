@@ -68,6 +68,17 @@ export const usersQuerySchema = z.object({
   after: z.string().uuid("must be a UUID").optional(),
 });
 
+// Stage 3, section 7: GET /audit/events. Times are RFC 3339 with an offset (Z or +hh:mm).
+const rfc3339 = z.iso.datetime({ offset: true, message: "must be an RFC 3339 time with an offset" });
+export const auditEventsQuerySchema = z.object({
+  after_seq: z.coerce.number().int().min(0).max(Number.MAX_SAFE_INTEGER).default(0),
+  limit: z.coerce.number().int().min(1).max(500).default(100),
+  action: z.string().min(1).max(100).optional(),
+  actor: z.string().uuid("must be a UUID").optional(),
+  since: rfc3339.optional(),
+  until: rfc3339.optional(),
+});
+
 // ---- stage 2
 
 export const totpCodeSchema = z.string().regex(/^\d{6}$/, "must be 6 digits");

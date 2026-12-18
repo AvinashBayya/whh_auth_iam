@@ -14,14 +14,21 @@
 // and the refresh's effect on the service session's idle expiry.
 // Build item 9 (the event catalogue and the protocol's audit): 31 (with the audit event of 8),
 // and 28, which stays the last test of the file: it reads everything the run wrote.
+// Build item 10 (the audit read API and export): 29, 30.
 import { test, after, before } from "node:test";
 import assert from "node:assert/strict";
-import { readdir, readFile } from "node:fs/promises";
+import { spawnSync } from "node:child_process";
+import { mkdtemp, readdir, readFile, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 import pg from "pg";
 import type { AppConfig } from "../../../packages/core/src/config.ts";
 import { buildApp } from "../src/app.ts";
 import { runAppCommand } from "../src/cli/applications.ts";
 import { runKeysCommand } from "../src/cli/keys.ts";
+import { runAuditExport } from "../src/cli/audit.ts";
+import { LINE_FIELDS, verifyExport, verifyMessage } from "../src/audit/export-format.ts";
 import { AUDIT_CATALOGUE } from "../src/audit/catalogue.ts";
 import { pool } from "../src/db/tenant-db.ts";
 import { createDummyHash, loadBlocklist } from "../src/security/passwords.ts";
@@ -1358,6 +1365,225 @@ test("31. every protocol outcome is audited, failures included; every chain veri
   assert.equal((await owner.query("SELECT platform_audit_verify_chain() AS broken")).rows[0].broken, null);
 });
 
+// ------------------------------------------------------------------------------------------
+// Build item 10: the audit read API and the export
+// ------------------------------------------------------------------------------------------
+
+const EVENT_FIELDS = ["action", "actor_user_id", "ip", "metadata", "outcome", "reason", "resource_id", "resource_type", "seq", "time", "user_agent"];
+const MICRO_TIME = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{6}Z$/;
+type ReadEvent = { seq: number; time: string; action: string; outcome: string; reason: string | null; actor_user_id: string | null; metadata: Record<string, unknown> };
+
+test("29. GET /audit/events enforces permission and organisation, and pages in sequence order", async () => {
+  const org = await newOrg(P, sentP, "acc-read");
+  const os = await loginSession(P, org.slug, org.ownerEmail, org.ownerPassword);
+  const PW = "harbour-violet-compass-88";
+  const s: Record<string, Awaited<ReturnType<typeof loginSession>>> = { owner: os };
+  for (const role of ["admin", "auditor", "member"]) {
+    await addUser(P, sentP, os, org.slug, `${role}@acc-read.test`, role, PW);
+    s[role] = await loginSession(P, org.slug, `${role}@acc-read.test`, PW);
+  }
+  // A refused login, so that a failure with a reason is in the chain.
+  assert.equal((await P.inject({ method: "POST", url: `/t/${org.slug}/auth/login`, headers: json, payload: { email: "member@acc-read.test", password: "not-the-password-at-all" } })).statusCode, 401);
+  const read = (who: { cookie: string; csrf: string }, query = "", headers: Record<string, string> = {}) =>
+    P.inject({ method: "GET", url: `/audit/events${query}`, headers: { ...sess(who, false), ...headers } });
+  const chainLength = async () => (await auditOf(org.tenantId)).length;
+  const length = await chainLength();
+  assert.ok(length >= 10, `${length} events`);
+
+  // Permission audit:read: owner, admin and auditor; not a member; nobody without a session.
+  for (const role of ["owner", "admin", "auditor"]) assert.equal((await read(s[role]!)).statusCode, 200, role);
+  const refused = await read(s.member!);
+  assert.equal(refused.statusCode, 403);
+  assert.equal(refused.json().error.code, "forbidden");
+  assert.equal((await P.inject({ method: "GET", url: "/audit/events" })).statusCode, 401);
+
+  // The whole chain in one page: every event of this organisation, in sequence order, each field as documented.
+  const whole = (await read(s.auditor!, "?limit=500")).json() as { events: ReadEvent[]; next_after_seq: number | null };
+  assert.deepEqual(whole.events.map((e) => e.seq), Array.from({ length }, (_, i) => i + 1));
+  assert.equal(whole.next_after_seq, null, "not a full page");
+  assert.deepEqual(whole.events.map((e) => e.action), (await auditOf(org.tenantId)).map((e) => e.action));
+  for (const e of whole.events) {
+    assert.deepEqual(Object.keys(e).sort(), EVENT_FIELDS);
+    assert.match(e.time, MICRO_TIME);
+    assert.equal(e.reason, typeof e.metadata.reason === "string" ? e.metadata.reason : null);
+  }
+  const refusal = whole.events.find((e) => e.action === "auth.login.failure")!;
+  assert.equal(refusal.reason, "bad_password");
+  assert.ok(whole.events.some((e) => (e as Record<string, unknown>).ip === "127.0.0.1"), "the address as text");
+
+  // Keyset pages of 3: each page in order, next_after_seq the last seq of a full page and null after the last.
+  const paged: ReadEvent[] = [];
+  let after = 0;
+  for (let pages = 0; ; pages++) {
+    assert.ok(pages < 100);
+    const page = (await read(s.admin!, `?limit=3&after_seq=${after}`)).json() as { events: ReadEvent[]; next_after_seq: number | null };
+    assert.ok(page.events.length <= 3);
+    assert.equal(page.next_after_seq, page.events.length === 3 ? page.events.at(-1)!.seq : null);
+    paged.push(...page.events);
+    if (page.next_after_seq === null) break;
+    after = page.next_after_seq;
+  }
+  assert.deepEqual(paged, whole.events, "the pages together are the whole chain");
+
+  // The organisation is the session's: another organisation's reader sees only its own chain, and
+  // naming another organisation in the query or a header changes nothing.
+  const beeOwner = await loginSession(P, bee.slug, bee.ownerEmail, bee.ownerPassword);
+  const beeEvents = (await read(beeOwner, "?limit=500")).json().events as ReadEvent[];
+  assert.deepEqual(beeEvents.map((e) => e.action), (await auditOf(bee.tenantId)).map((e) => e.action));
+  const ours = new Set([...(await rows<{ id: string }>(org.tenantId, "SELECT id FROM users WHERE tenant_id = $1", [org.tenantId])).map((r) => r.id)]);
+  assert.ok(whole.events.every((e) => e.actor_user_id === null || ours.has(e.actor_user_id)));
+  const named = await read(s.auditor!, `?limit=500&org=${bee.slug}&tenant_id=${bee.tenantId}`, { "x-tenant-id": bee.tenantId, "x-org": bee.slug });
+  assert.equal(named.statusCode, 200);
+  assert.deepEqual(named.json().events.map((e: ReadEvent) => e.seq), whole.events.map((e) => e.seq));
+
+  // Filters: action, actor, and a time range (since inclusive, until exclusive).
+  const logins = (await read(s.owner!, "?limit=500&action=auth.login.success")).json().events as ReadEvent[];
+  assert.deepEqual(logins.map((e) => e.seq), whole.events.filter((e) => e.action === "auth.login.success").map((e) => e.seq));
+  assert.ok(logins.length >= 4);
+  const adminId = s.admin!.userId;
+  const byAdmin = (await read(s.owner!, `?limit=500&actor=${adminId}`)).json().events as ReadEvent[];
+  assert.ok(byAdmin.length > 0);
+  assert.deepEqual(byAdmin.map((e) => e.seq), whole.events.filter((e) => e.actor_user_id === adminId).map((e) => e.seq));
+  const middle = whole.events[Math.floor(length / 2)]!;
+  const since = (await read(s.owner!, `?limit=500&since=${encodeURIComponent(middle.time)}`)).json().events as ReadEvent[];
+  const until = (await read(s.owner!, `?limit=500&until=${encodeURIComponent(middle.time)}`)).json().events as ReadEvent[];
+  assert.equal(since[0]!.seq, middle.seq, "since is inclusive");
+  assert.ok(until.every((e) => e.seq < middle.seq), "until is exclusive");
+  assert.deepEqual([...until, ...since].map((e) => e.seq), whole.events.map((e) => e.seq));
+  // An offset other than Z means the same instant.
+  const shifted = new Date(Date.parse(middle.time)).toISOString().replace("Z", "+00:00");
+  assert.equal((await read(s.owner!, `?limit=1&since=${encodeURIComponent(shifted)}`)).statusCode, 200);
+
+  // Malformed queries.
+  for (const q of ["?limit=0", "?limit=501", "?after_seq=-1", "?after_seq=x", "?actor=nobody", "?since=2026-12-17", "?until=yesterday", "?action="]) {
+    const bad = await read(s.owner!, q);
+    assert.equal(bad.statusCode, 400, q);
+    assert.equal(bad.json().error.code, "invalid_request", q);
+  }
+
+  // Reading writes no audit event.
+  assert.equal(await chainLength(), length);
+});
+
+test("30. an export verifies with iam audit verify; a changed, removed or reordered line is reported at the right sequence", async () => {
+  const org = await newOrg(P, sentP, "acc-export");
+  assert.equal((await P.inject({ method: "POST", url: `/t/${org.slug}/auth/login`, headers: json, payload: { email: org.ownerEmail, password: "not-the-password-at-all" } })).statusCode, 401);
+  // Metadata that verifies only if the check writes PostgreSQL's jsonb text exactly: keys of
+  // different lengths and bytes, nesting, escapes, characters beyond ASCII, and numbers that
+  // the database keeps as written (1.50) or rewrites (1e2 is 100, -0.0 is 0.0).
+  await asOwner(`INSERT INTO audit_events (tenant_id, action, resource_type, outcome, metadata) VALUES ($1, 'auth.logout', 'session', 'success', $2::jsonb)`,
+    [org.tenantId, String.raw`{"zz": 1, "a": "x", "bb": [1.50, 1e2, -0.0, 12345678901234567890123, 0.000001, -7], "quote\"d": "tab\tnew\nline \u0001 \u001f é 😀 \\ / <", "nested": {"b": true, "a": null, "ä": {}, "aa": []}, "reason": "probe"}`],
+    org.tenantId);
+  // One more event after it, so that the tampering below is in the middle of the file. (A cut
+  // at the end leaves a valid shorter chain: the export's own event records how far it went.)
+  assert.equal((await P.inject({ method: "POST", url: `/t/${org.slug}/auth/login`, headers: json, payload: { email: org.ownerEmail, password: "still-not-the-password" } })).statusCode, 401);
+  const dir = await mkdtemp(join(tmpdir(), "iam-export-"));
+  const file = join(dir, "all.jsonl");
+  const before = (await auditOf(org.tenantId)).length;
+
+  const printed = await runAuditExport(["--slug", org.slug, "--out", file], cfg);
+  assert.match(printed.join("\n"), new RegExp(`Exported ${before} events`));
+  const text = await readFile(file, "utf8");
+  const lines = text.split("\n");
+  assert.equal(lines.pop(), "", "every line ends with a newline");
+  assert.equal(lines.length, before);
+  const parsed = lines.map((l) => JSON.parse(l) as Record<string, unknown>);
+  for (const [i, l] of parsed.entries()) {
+    assert.deepEqual(Object.keys(l), [...LINE_FIELDS], "the documented fields, in order; no address or user agent");
+    assert.equal(l.seq, i + 1);
+    assert.equal(l.org_id, org.tenantId);
+    assert.match(l.time as string, MICRO_TIME);
+  }
+  assert.equal(parsed[0]!.prev_hash, null);
+  const dbHashes = (await rows<{ h: string }>(org.tenantId, "SELECT encode(hash, 'hex') AS h FROM audit_events WHERE tenant_id = $1 ORDER BY chain_seq", [org.tenantId])).map((r) => r.h);
+  assert.deepEqual(parsed.map((l) => l.hash), dbHashes.slice(0, before), "the database's own hashes");
+  const probe = parsed.findIndex((l) => l.reason === "probe");
+  assert.ok(probe > 0 && probe < lines.length - 1, `${probe} of ${lines.length}`);
+  assert.ok(lines[probe]!.includes(`"bb": [1.50, 100, 0.0, 12345678901234567890123, 0.000001, -7]`), lines[probe]);
+  assert.equal(parsed.find((l) => l.action === "auth.login.failure")!.reason, "bad_password");
+
+  // Intact, by the function and by the command, which needs no database and no settings.
+  assert.equal(verifyMessage(verifyExport(text)), `intact: ${before} events, seq 1 to ${before}`);
+  const iam = fileURLToPath(new URL("../src/cli/iam.ts", import.meta.url));
+  const bare = { PATH: process.env.PATH ?? "", ...(process.env.SystemRoot ? { SystemRoot: process.env.SystemRoot } : {}) };
+  const cli = (path: string) => spawnSync(process.execPath, [iam, "audit", "verify", "--in", path], { env: bare, encoding: "utf8" });
+  const ok = cli(file);
+  assert.equal(ok.status, 0, ok.stderr);
+  assert.equal(ok.stdout.trim(), `intact: ${before} events, seq 1 to ${before}`);
+  // Line endings changed to CRLF by another tool: still intact.
+  assert.equal(verifyExport(lines.map((l) => `${l}\r\n`).join("")).intact, true);
+
+  // The export is audited, last, with no actor.
+  const exported = (await auditOf(org.tenantId)).at(-1)!;
+  assert.deepEqual([exported.action, exported.outcome, exported.actor_user_id, exported.resource_type, exported.resource_id],
+    ["audit.export", "success", null, "tenant", org.tenantId]);
+  assert.deepEqual(exported.metadata, { via: "operator", since_seq: 0, last_seq: before, count: before });
+
+  // Tampering, each reported at the first line that fails.
+  const k = probe + 1; // the probe's seq
+  const join_ = (ls: string[]) => `${ls.join("\n")}\n`;
+  const variants: Array<[string, string, string]> = [
+    ["a number written another way (1.50 as 1.5)", join_(lines.map((l, i) => (i === probe ? l.replace("[1.50, ", "[1.5, ") : l))), `broken at seq ${k}: hash`],
+    ["a changed action", join_(lines.map((l, i) => (i === 2 ? l.replace(/"action":"[^"]+"/, '"action":"auth.logout"') : l))), "broken at seq 3: hash"],
+    ["a changed time", join_(lines.map((l, i) => (i === 1 ? l.replace(/\.(\d{6})Z/, (_m, us: string) => `.${String((Number(us) + 1) % 1e6).padStart(6, "0")}Z`) : l))), "broken at seq 2: hash"],
+    ["a removed line", join_(lines.filter((_, i) => i !== probe)), `broken at seq ${k + 1}: sequence`],
+    ["two lines swapped", join_(lines.map((l, i) => (i === probe ? lines[probe + 1]! : i === probe + 1 ? lines[probe]! : l))), `broken at seq ${k + 1}: sequence`],
+    ["a changed prev_hash", join_(lines.map((l, i) => (i === probe ? l.replace(/"prev_hash":"[0-9a-f]+"/, `"prev_hash":"${"0".repeat(64)}"`) : l))), `broken at seq ${k}: prev_hash`],
+    ["a changed hash", join_(lines.map((l, i) => (i === probe ? l.replace(/"hash":"[0-9a-f]+"}$/, `"hash":"${"1".repeat(64)}"}`) : l))), `broken at seq ${k}: hash`],
+    ["a line that is not JSON", join_(lines.map((l, i) => (i === probe ? "not json" : l))), `broken at seq ${k}: unreadable line`],
+    ["a reason that disagrees with the metadata", join_(lines.map((l, i) => (i === probe ? l.replace('"reason":"probe"', '"reason":"other"') : l))), `broken at seq ${k}: unreadable line`],
+    ["an added field", join_(lines.map((l, i) => (i === probe ? l.replace(/}$/, ',"ip":"203.0.113.5"}') : l))), `broken at seq ${k}: unreadable line`],
+    ["the first line with a prev_hash", join_(lines.map((l, i) => (i === 0 ? l.replace('"prev_hash":null', `"prev_hash":"${"0".repeat(64)}"`) : l))), "broken at seq 1: prev_hash"],
+    ["a first line that is not JSON", join_(["{", ...lines.slice(1)]), "broken at line 1: unreadable line"],
+  ];
+  // A changed line whose hash is recomputed (by the database's own function): the next line's
+  // prev_hash no longer matches.
+  await owner.query("BEGIN");
+  await owner.query("SELECT set_config('app.tenant_id', $1, true)", [org.tenantId]);
+  const rehashed = (await owner.query<{ h: string }>(
+    `SELECT encode(audit_event_digest(prev_hash, tenant_id, chain_seq, actor_user_id, 'auth.logout', resource_type, resource_id,
+            outcome, metadata, created_at), 'hex') AS h FROM audit_events WHERE tenant_id = $1 AND chain_seq = 3`, [org.tenantId])).rows[0]!.h;
+  await owner.query("COMMIT");
+  variants.push(["a changed line with its hash recomputed", join_(lines.map((l, i) => (i === 2
+    ? l.replace(/"action":"[^"]+"/, '"action":"auth.logout"').replace(/"hash":"[0-9a-f]+"}$/, `"hash":"${rehashed}"}`) : l))), "broken at seq 4: prev_hash"]);
+  for (const [what, content, expected] of variants) assert.equal(verifyMessage(verifyExport(content)), expected, what);
+  const tampered = join(dir, "tampered.jsonl");
+  await writeFile(tampered, variants[3]![1]);
+  const broken = cli(tampered);
+  assert.equal(broken.status, 1, "exit 1");
+  assert.equal(broken.stdout.trim(), `broken at seq ${k + 1}: sequence`);
+
+  // A partial export: the events after seq m; its first line is trusted as the start, and links
+  // to the full export's line m.
+  const m = 3;
+  const part = join(dir, "part.jsonl");
+  await runAuditExport(["--slug", org.slug, "--since-seq", String(m), "--out", part], cfg);
+  const partText = await readFile(part, "utf8");
+  const partLines = partText.trimEnd().split("\n").map((l) => JSON.parse(l) as Record<string, unknown>);
+  assert.equal(partLines[0]!.seq, m + 1);
+  assert.equal(partLines[0]!.prev_hash, parsed[m - 1]!.hash);
+  assert.equal(partLines.length, before + 1 - m, "the first export's own event is in the second");
+  assert.equal(verifyMessage(verifyExport(partText)), `intact: ${before + 1 - m} events, seq ${m + 1} to ${before + 1}`);
+  assert.deepEqual((await auditOf(org.tenantId)).at(-1)!.metadata, { via: "operator", since_seq: m, last_seq: before + 1, count: before + 1 - m });
+
+  // Refusals: an existing file is never replaced; an unknown organisation; a bad --since-seq.
+  const sizeBefore = (await readFile(file, "utf8")).length;
+  await assert.rejects(runAuditExport(["--slug", org.slug, "--out", file], cfg), (e: Error & { reason?: string }) => e.reason === "exists");
+  assert.equal((await readFile(file, "utf8")).length, sizeBefore);
+  assert.deepEqual((await auditOf(org.tenantId)).at(-1)!.metadata, { via: "operator", since_seq: 0, reason: "exists" });
+  await assert.rejects(runAuditExport(["--slug", "no-such-org", "--out", join(dir, "x.jsonl")], cfg), (e: Error & { reason?: string }) => e.reason === "unknown_organisation");
+  const op = (await owner.query<{ action: string; outcome: string; metadata: Record<string, unknown> }>(
+    "SELECT action, outcome, metadata FROM platform_audit_events ORDER BY chain_seq DESC LIMIT 1")).rows[0]!;
+  assert.deepEqual([op.action, op.outcome, op.metadata.reason], ["audit.export", "failure", "unknown_organisation"]);
+  for (const bad of [["--since-seq", "-1"], ["--since-seq", "x"], ["--since-seq", "01"]]) {
+    await assert.rejects(runAuditExport(["--slug", org.slug, ...bad, "--out", join(dir, "y.jsonl")], cfg), (e: Error & { reason?: string }) => e.reason === "bad_arguments");
+  }
+  await assert.rejects(runAuditExport(["--slug", org.slug], cfg), (e: Error & { reason?: string }) => e.reason === "bad_arguments");
+
+  // The organisation's chain still verifies in the database.
+  assert.equal((await rows<{ broken: unknown }>(org.tenantId, "SELECT audit_verify_chain() AS broken"))[0]!.broken, null);
+});
+
 // Keep this test the last of the file: it reads everything the file's run wrote. Every other test
 // file's actions are checked by scripts/db-test.mjs after that file, before its database is reset:
 // together, the whole run.
@@ -1407,7 +1633,8 @@ test("28. every action written during the run is in the catalogue; the document 
   assert.ok(literals >= 11, `the scan found the code's log lines (${literals})`);
   // Every stage 3 protocol name was written somewhere in this run.
   for (const name of ["oidc.authorize", "oidc.token.issue", "oidc.token.refresh", "oidc.refresh.reuse", "oidc.userinfo", "oidc.logout",
-    "application.role.grant", "application.role.revoke", "application.roles.update", "application.enable", "application.revoke"]) {
+    "application.role.grant", "application.role.revoke", "application.roles.update", "application.enable", "application.revoke",
+    "audit.export"]) {
     assert.ok(written.has(name), `${name} was written in this run`);
   }
 });

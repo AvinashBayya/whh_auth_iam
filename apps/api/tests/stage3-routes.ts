@@ -41,8 +41,13 @@ export const TENANT_ROUTES: readonly string[] = [
   "PUT /users/:id/applications/:applicationId/roles",
 ];
 
+/** Build item 10: the audit read API (contract section 7). */
+export const AUDIT_ROUTES: readonly string[] = [
+  "GET /audit/events",
+];
+
 /** Every route added in stage 3. */
-export const STAGE3_ROUTES: readonly string[] = [...LIBRARY_ROUTES, ...PAGE_ROUTES, ...TENANT_ROUTES];
+export const STAGE3_ROUTES: readonly string[] = [...LIBRARY_ROUTES, ...PAGE_ROUTES, ...TENANT_ROUTES, ...AUDIT_ROUTES];
 
 /** Every route an app serves, as "METHOD /path", from Fastify's own table. HEAD is left out: it is GET. */
 export function routeTable(app: { printRoutes(opts: { commonPrefix: boolean }): string }): string[] {

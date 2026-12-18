@@ -87,6 +87,7 @@ Every event has an `outcome`, `success` or `failure`. A failure names its cause 
 | `application.roles.update` | organisation | failure | user | A change of a user's role keys was refused by the role rules | `role` | `application`, `target_role` |
 | `application.enable` | organisation, operator | success, failure | application | The operator enabled an application for an organisation (`iam app enable`); in the operator chain when the organisation is not known | operator command reasons | `via` (`operator`), `application`, `already_enabled` |
 | `application.revoke` | organisation, operator | success, failure | application | The operator removed an organisation's entitlement and its assignments (`iam app revoke`); in the operator chain when the organisation is not known | operator command reasons | `via` (`operator`), `application`, `assignments_removed`, `was_enabled` |
+| `audit.export` | organisation, operator | success, failure | tenant | The operator exported the organisation's chain (`iam audit export`); in the operator chain when the organisation is not known | operator command reasons | `via` (`operator`), `since_seq`; on success `last_seq` (null when nothing was exported), `count` |
 | `platform.application.create` | operator | success, failure | application | `iam app create` | operator command reasons | `application`, `type`, `require_mfa`, `redirect_uris`, `post_logout_uris` |
 | `platform.application.list` | operator | success, failure | application | `iam app list` | operator command reasons | `count` |
 | `platform.application.show` | operator | success, failure | application | `iam app show` | operator command reasons | `application` |
@@ -104,3 +105,87 @@ Every event has an `outcome`, `success` or `failure`. A failure names its cause 
 `exists`, `unknown_application`, `unknown_organisation`, `public_application`, `role_exists`,
 `unknown_role`, `keys_present`, `no_active_key`, and `error` for anything unexpected. (A command
 run without `MIGRATION_DATABASE_URL` is refused before it reaches the database and writes nothing.)
+
+## Reading the chain
+
+`GET /audit/events` (contract section 7) returns an organisation's events to its owner, admins
+and auditors, in sequence order, with the address and user agent. The organisation is the
+session's. Reading writes no event.
+
+## Export format
+
+`iam audit export --slug <slug> [--since-seq N] --out <file>` writes the organisation's events
+with `seq` greater than `N` (default 0), up to the end of the chain when the command started, as
+JSON Lines: UTF-8, one event per line, each line ending with a newline, in sequence order. It
+never replaces a file. The export itself is then written to the organisation's chain as
+`audit.export`, with `since_seq`, `last_seq` and `count`.
+
+Each line is one JSON object with exactly these fields, in this order:
+
+| Field | Value |
+|---|---|
+| `schema_version` | `1`. A new version would be a new number; version 1 never changes. |
+| `org_id` | The organisation's id (UUID). |
+| `seq` | The event's position in the organisation's chain: 1, 2, 3, … |
+| `time` | When the event was written, in UTC with microseconds: `2026-12-17T09:30:00.123456Z`. |
+| `action` | The catalogue name. |
+| `outcome` | `success` or `failure`. |
+| `reason` | `metadata.reason` when it is a string, otherwise null. A copy for the reader; not hashed. |
+| `actor_user_id` | The person who acted (UUID), or null (the operator, or nobody known). |
+| `resource_type` | What the event is about (the "Resource" column above). |
+| `resource_id` | Its id (UUID), or null. |
+| `metadata` | The event's metadata, exactly as the database stores it (below). |
+| `prev_hash` | The previous event's `hash`, 64 lowercase hex digits; null for `seq` 1. |
+| `hash` | This event's hash, 64 lowercase hex digits. |
+
+The address and the user agent are not exported: they are not covered by the hash.
+
+```json
+{"schema_version":1,"org_id":"6f0c…","seq":41,"time":"2026-12-17T09:30:00.123456Z","action":"auth.login.failure","outcome":"failure","reason":"bad_password","actor_user_id":"9d1e…","resource_type":"user","resource_id":"9d1e…","metadata":{"reason": "bad_password"},"prev_hash":"3a7b…","hash":"c04f…"}
+```
+
+### The hash
+
+```
+hash = SHA-256( prev_hash bytes (none for seq 1)
+              || UTF-8 of the text of the JSON array
+                 [org_id, seq, actor_user_id, action, resource_type, resource_id, outcome, metadata, t] )
+```
+
+where `t` is `time` in whole microseconds since 1970-01-01T00:00:00Z, and the array's text is
+PostgreSQL's `jsonb` text output (`audit_event_digest()` in `db/migrations/001_init.sql`):
+
+- `", "` between array items and object members, `": "` between a key and its value; `[]` and `{}` when empty;
+- object keys ordered by their length in UTF-8 bytes, then byte by byte;
+- strings with `"`, `\`, backspace, form feed, newline, carriage return and tab escaped as
+  `\"`, `\\`, `\b`, `\f`, `\n`, `\r`, `\t`, other characters below U+0020 as `\u00xx` (lowercase
+  hex), and every other character as itself;
+- ids as strings, `seq` and `t` as integers, absent values as `null`;
+- numbers exactly as the database writes them (`1.50` stays `1.50`; `1e2` is stored as `100`).
+
+`metadata` is written into the line as the database's own text, so its numbers can be hashed
+exactly. A tool that rewrites them (`1.50` as `1.5`) breaks the hash of that line.
+
+### Checking a file
+
+`iam audit verify --in <file>` needs no database and no settings: Node.js 22 or later and the
+file. It checks every line in order and stops at the first that fails:
+
+| Output | Exit | Meaning |
+|---|---|---|
+| `intact: {n} events, seq {first} to {last}` | 0 | Every line is readable, `seq` rises by one, each `prev_hash` is the previous line's `hash`, and every `hash` is right. (`intact: 0 events` for an empty file.) |
+| `broken at seq {seq}: unreadable line` | 1 | The line is not JSON, has other fields than the thirteen above, a field of the wrong type, or a `reason` that is not its metadata's. `{seq}` is the one the line should have. |
+| `broken at line 1: unreadable line` | 1 | The same, for the first line, whose `seq` cannot be known. |
+| `broken at seq {seq}: sequence` | 1 | The line's `seq` is not the previous line's plus one: a line was removed, added or moved before it. |
+| `broken at seq {seq}: prev_hash` | 1 | The line does not follow the previous one: the previous line was changed and its hash recomputed, or (for `seq` 1) the first event claims a predecessor. |
+| `broken at seq {seq}: hash` | 1 | The line was changed: its content does not give its hash. |
+
+The first line of a partial export (`--since-seq N`) is trusted as the start; its `prev_hash`
+is the `hash` of line `N` of an earlier export, which links the two.
+
+What a check can and cannot show. The hash has no key: someone who changes a line and
+recomputes the hashes of that line and of every line after it makes a file that checks as
+intact, and a file cut short at the end is a valid shorter chain. Compare the file with
+something kept apart from it: the organisation's own chain (`audit_verify_chain()` in the
+database, and the `audit.export` event, which records `last_seq` and `count`), or the last
+`hash` of an earlier export written down at the time.

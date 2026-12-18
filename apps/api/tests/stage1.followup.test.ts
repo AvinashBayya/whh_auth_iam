@@ -109,6 +109,8 @@ const FULL_ONLY: Record<string, { payload?: Record<string, unknown> }> = {
   "GET /applications": {},
   "GET /users/:id/applications": {},
   "PUT /users/:id/applications/:applicationId/roles": { payload: { roles: [] } },
+  // Stage 3, build item 10.
+  "GET /audit/events": {},
 };
 
 const urlOf = (route: string, slug = "no-such-org"): { method: string; url: string } => {

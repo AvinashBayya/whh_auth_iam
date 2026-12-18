@@ -801,6 +801,10 @@ the page is not full. `reason` is `metadata.reason` or null.
 Errors: `400 invalid_request`, `401`, `403 forbidden`, `403 mfa_enrollment_required`. No audit
 event.
 
+As built (decision 105): `time` is UTC with microseconds; `ip` is the address as text. `since`
+and `until` need an offset (`Z` or `+hh:mm`). `reason` is `metadata.reason` when that is a
+string. Query parameters other than these are ignored; none of them can name the organisation.
+
 ### iam audit export --slug {slug} [--since-seq N] --out {file}
 
 Writes the organisation's events with `seq > N` (default 0) as JSON Lines, one event per line,
@@ -816,6 +820,13 @@ exported: they are not covered by the hash. The format is documented in `docs/ev
 Audit: `audit.export` in the organisation's chain (success, no actor, `metadata` `via`
 `operator`, `since_seq`, `last_seq`, `count`).
 
+As built (decision 105): the export reads up to the end of the chain when the command started
+(the chain head), so it is one consistent piece of an append-only chain; `metadata` is written
+as the database's own text, so numbers stay exactly as they were hashed. A refusal is
+`audit.export` (failure) with `reason` `bad_arguments`, `unknown_organisation` or `exists` (the
+file exists), in the operator chain when the organisation is not known, as for
+`iam app enable`. A file the command created is removed if the export fails part way.
+
 ### iam audit verify --in {file}
 
 Works offline: no database, no settings. Recomputes every line's hash with the algorithm of
@@ -829,6 +840,16 @@ Output: `intact: {n} events, seq {first} to {last}` (exit 0) or
 reason is `hash`, `prev_hash`, `sequence` or `unreadable line`. A changed line, a removed line
 and two swapped lines are each reported at the right sequence (test 30). Not audited (it touches
 no database).
+
+As built (decision 105): a removed line is reported at the line after it, and two swapped lines
+at the first of them, whose `seq` is one too high: in each case the first line that fails, with
+its own `seq`. An unreadable line is reported with the `seq` it should have; an unreadable first
+line as `broken at line 1: unreadable line`, since its `seq` cannot be known. A line is
+unreadable when it has other fields than the thirteen of the format, a field of the wrong type,
+or a `reason` that is not its `metadata.reason` (`reason` is not hashed, so it must agree). A
+file whose line endings were changed to CRLF still checks. The hash has no key, and the end of
+a file is not marked: a file rewritten from a changed line onwards, or cut short at the end,
+checks as intact. `docs/events.md` says what to compare it with.
 
 ## 8. Operator commands
 
@@ -920,8 +941,8 @@ else.
   fresh database, so `scripts/db-test.mjs` reads every organisation's chain and the operator
   chain after each file and fails the run if an action is not in the catalogue on the chain it
   was written to; test 28 checks its own file's chains and log lines, the document, and the
-  event names of the code's log lines. `audit.export` joins the constant with the export
-  (section 7).
+  event names of the code's log lines. `audit.export` joined the constant with the export
+  (section 7, build item 10), on the organisation and operator chains.
 
 ## 10. Schema
 

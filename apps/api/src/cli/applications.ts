@@ -27,7 +27,7 @@ import {
 
 export const APP_KEY = /^[a-z][a-z0-9-]{2,62}$/;
 export const ROLE_KEY = /^[a-z][a-z0-9_-]{0,62}$/;
-const SLUG = /^[a-z0-9][a-z0-9-]{1,61}[a-z0-9]$/;
+export const SLUG = /^[a-z0-9][a-z0-9-]{1,61}[a-z0-9]$/;
 
 type AppRow = { id: string; key: string; name: string; type: "web" | "public"; require_mfa: boolean; status: "active" | "disabled" };
 
@@ -72,7 +72,7 @@ async function findApp(db: OperatorDb, key: string, ctx: FailureContext): Promis
   return a;
 }
 
-async function findTenant(db: OperatorDb, slug: string, ctx: FailureContext): Promise<{ id: string; slug: string }> {
+export async function findTenant(db: OperatorDb, slug: string, ctx: FailureContext): Promise<{ id: string; slug: string }> {
   const t = (await db.query<{ id: string; slug: string; status: string }>(
     "SELECT id, slug, status FROM tenants WHERE slug = $1", [slug])).rows[0];
   if (!t || t.status === "deleted") throw new OperatorError("unknown_organisation", `No organisation with the slug "${slug}".`);
