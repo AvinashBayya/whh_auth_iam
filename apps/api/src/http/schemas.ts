@@ -51,6 +51,18 @@ export const createInvitationBodySchema = z.strictObject({
   current_password: currentPasswordAgain,
 });
 
+// Stage 3, contract section 6. The role keys themselves (the application's, no repeats) are
+// checked by the route after the permission, freshness, target and role-rule checks.
+export const userApplicationParamsSchema = z.strictObject({
+  id: z.string().uuid("must be a UUID"),
+  applicationId: z.string().uuid("must be a UUID"),
+});
+
+export const setApplicationRolesBodySchema = z.strictObject({
+  roles: z.array(z.string().min(1).max(63)).max(50, "must have at most 50 keys"),
+  current_password: currentPasswordAgain,
+});
+
 export const usersQuerySchema = z.object({
   limit: z.coerce.number().int().min(1).max(100).default(50),
   after: z.string().uuid("must be a UUID").optional(),

@@ -716,8 +716,8 @@ my organisation). No audit event.
 ### PUT /users/{id}/applications/{applicationId}/roles
 
 Permission `user:update` (owner, admin). Body: `{ "roles": ["partner"] }`: 0 to 50 keys, each one
-of the application's role keys, no duplicates. Replaces the user's role keys for that
-application.
+of the application's role keys, no duplicates; and `current_password` when the service asked for
+it (stage 2 section 2.6). Replaces the user's role keys for that application.
 
 Order of checks: permission; the fresh check of stage 2 section 2.6 (fresh step-up, or for an
 actor without a second factor a recent password check: `403 step_up_required` /
@@ -726,12 +726,15 @@ in my organisation or the application is not enabled for it); the role rules, wh
 `POST /users/{id}/unlock` except that an owner may change their own product roles: an admin may
 change a member or an auditor; only an owner may change an admin or an owner, their own
 included; so an admin may not change their own (`403 forbidden`); then the keys
-(`400 invalid_request`, `fields.roles`).
+(`400 invalid_request`, `fields.roles`). As on every route, the body's shape (a list of at most 50
+strings) is checked before anything else, so a malformed body is `400` whoever sends it
+(decision 101).
 
 Response `200`: `{ "application_id": "…", "roles": ["partner"] }`. In one transaction: the
 assignment rows are replaced, then the audit events are written last.
 
-Errors: `400 invalid_request`, `401 unauthenticated`, `403 csrf_failed`, `403 forbidden`,
+Errors: `400 invalid_request`, `401 unauthenticated`, `401 invalid_credentials` (wrong
+`current_password`, or the account is locked), `403 csrf_failed`, `403 forbidden`,
 `403 mfa_enrollment_required`, `403 step_up_required`, `403 password_required`,
 `404 not_found`.
 

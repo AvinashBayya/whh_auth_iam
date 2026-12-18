@@ -12,6 +12,7 @@ import { mfaAuthRoutes } from "./routes/mfa-auth.ts";
 import { mfaRoutes } from "./routes/mfa.ts";
 import { isOidcPath, oidcRoutes } from "./routes/oidc.ts";
 import { signinRoutes } from "./routes/signin.ts";
+import { applicationRoutes } from "./routes/applications.ts";
 import { loadSigningKeys } from "./db/oidc-records.ts";
 import { createProvider, openSigningKeys } from "./oidc/provider.ts";
 import { passwordRoutes } from "./routes/password.ts";
@@ -170,6 +171,7 @@ export async function buildApp(opts: BuildAppOptions) {
   await app.register(passwordRoutes({ config: cfg, mailer, blocklist, dummyHash, clock }));
   await app.register(invitationRoutes({ config: cfg, mailer, blocklist, dummyHash, clock }));
   await app.register(userRoutes({ config: cfg, mailer, clock }));
+  await app.register(applicationRoutes({ config: cfg, mailer, dummyHash, clock }));
 
   // Product sign-in (stage 3). The signing keys are read once, here (contract section 2.7). Without
   // an active key the library's routes answer 503, and server.ts refuses to start.

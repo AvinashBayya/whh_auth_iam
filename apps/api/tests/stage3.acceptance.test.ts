@@ -8,6 +8,8 @@
 // 15, 16, 21. Their apps come from stage2.helpers.ts's makeApp(): a clock the tests move, and the
 // log of every request kept for the scans of tests 31 and 32. Where the library reads the system
 // clock, the tests move stored timestamps; nothing sleeps.
+// Build item 7 (the tenant API for product roles): 17, and 18 as far as the next authorization
+// (the refresh comes with item 8).
 import { test, after, before } from "node:test";
 import assert from "node:assert/strict";
 import pg from "pg";
@@ -19,8 +21,8 @@ import { pool } from "../src/db/tenant-db.ts";
 import { createDummyHash, loadBlocklist } from "../src/security/passwords.ts";
 import { addUser, createOrg, loginSession, testConfig, whoAmI, type Org, type SentMail } from "./helpers.ts";
 import {
-  auditOf, closeApps, codeFor, freshCode, hasAudit, makeApp, mfaLogin, orgWithEnrolledOwner, rows, userIdByEmail, userRow,
-  wrongCode, type Shared,
+  advance, auditOf, closeApps, codeFor, colleague, countAudit, expectError, freshCode, hasAudit, makeApp, mfaLogin,
+  orgWithEnrolledOwner, rows, sess, stepUp, userIdByEmail, userRow, wrongCode, type Shared,
 } from "./stage2.helpers.ts";
 import {
   Browser, CODE_FAILED, csrfOf, codeOf, errorOf, LOGIN_FAILED, readIdToken, redeem, sha256, titleOf, tokensFor, userinfo,
@@ -762,4 +764,167 @@ test("21. a second product signs in without a password while the session is live
   assert.equal(second.sub, first.sub);
   assert.equal(second.auth_time, first.auth_time);
   assert.equal(second.sid, first.sid);
+});
+
+// ------------------------------------------------------------------------------------------
+// Build item 7: the tenant API for product roles
+// ------------------------------------------------------------------------------------------
+
+test("17. the role API enforces its role rules and step-up; a cross-organisation call gets 404 and changes nothing", async () => {
+  // An organisation with an owner and an admin who have an authenticator app, a second admin, a
+  // member, an auditor, and an admin with no second factor. WEB and PUB enabled; STRICT is not.
+  const { org, owner: o } = await orgWithEnrolledOwner(P, sentP, "acc-roles", { mfaRequired: false });
+  for (const key of [WEB.key, PUB.key]) await runAppCommand(["enable", "--slug", org.slug, "--app", key], cfg);
+  const os = await mfaLogin(P, org.slug, o.email, o.password, o.secret);
+  const admin = await colleague(P, sentP, os, org, "admin@acc-roles.test", "admin");
+  const admin2 = await colleague(P, sentP, os, org, "admin2@acc-roles.test", "admin");
+  const plain = { email: "plain-admin@acc-roles.test", password: "quiet-harbour-lantern-41" };
+  await addUser(P, sentP, os, org.slug, plain.email, "admin", plain.password);
+  const member = { email: "member@acc-roles.test", password: "copper-meadow-violin-27" };
+  await addUser(P, sentP, os, org.slug, member.email, "member", member.password);
+  const auditor = { email: "auditor@acc-roles.test", password: "silver-orchard-pebble-63" };
+  await addUser(P, sentP, os, org.slug, auditor.email, "auditor", auditor.password);
+  const memberId = await userIdByEmail(org.tenantId, member.email);
+  const auditorId = await userIdByEmail(org.tenantId, auditor.email);
+  const plainId = await userIdByEmail(org.tenantId, plain.email);
+  const beeOwnerId = await userIdByEmail(bee.tenantId, bee.ownerEmail);
+  const appId = async (key: string) => (await owner.query<{ id: string }>("SELECT id FROM applications WHERE key = $1", [key])).rows[0]!.id;
+  const [webId, pubId, strictId] = [await appId(WEB.key), await appId(PUB.key), await appId(STRICT.key)];
+
+  type S = { cookie: string; csrf: string };
+  const put = (s: S, userId: string, applicationId: string, roles: unknown, extra: Record<string, unknown> = {}) =>
+    P.inject({ method: "PUT", url: `/users/${userId}/applications/${applicationId}/roles`, headers: sess(s), payload: { roles, ...extra } });
+  const get = (s: S, url: string) => P.inject({ method: "GET", url, headers: sess(s, false) });
+  const held = async (tenantId: string, userId: string) =>
+    (await rows<{ k: string }>(tenantId,
+      `SELECT a.key || ':' || r.role_key AS k FROM user_application_roles r JOIN applications a ON a.id = r.application_id
+        WHERE r.tenant_id = $1 AND r.user_id = $2 ORDER BY 1`, [tenantId, userId])).map((r) => r.k);
+  const events = async () => (await auditOf(org.tenantId)).filter((e) => e.action.startsWith("application.role"));
+
+  // GET /applications: the enabled applications, sorted by key, with their role keys; no address, no secret.
+  const list = await get(os, "/applications");
+  assert.equal(list.statusCode, 200, list.body);
+  const apps = list.json().applications as Array<Record<string, unknown>>;
+  assert.deepEqual(apps.map((a) => a.key), [WEB.key, PUB.key].sort());
+  for (const a of apps) assert.deepEqual(Object.keys(a).sort(), ["id", "key", "name", "require_mfa", "roles", "status", "type"]);
+  assert.deepEqual(apps.find((a) => a.key === WEB.key)!.roles, ["editor", "viewer"]);
+  assert.equal(apps.find((a) => a.key === WEB.key)!.id, webId);
+  assert.doesNotMatch(list.body, /https?:|secret/i);
+
+  // Reading: owner, admin and auditor; not a member. Every enabled application, roles or not.
+  const auditorS = await loginSession(P, org.slug, auditor.email, auditor.password);
+  const memberS = await loginSession(P, org.slug, member.email, member.password);
+  assert.equal((await get(auditorS, "/applications")).statusCode, 200);
+  expectError(await get(memberS, "/applications"), 403, "forbidden");
+  expectError(await get(memberS, `/users/${memberId}/applications`), 403, "forbidden");
+  const none = await get(auditorS, `/users/${memberId}/applications`);
+  assert.equal(none.statusCode, 200, none.body);
+  assert.deepEqual(none.json(), { applications: [WEB, PUB].map((a) => a.key).sort().map((key) => ({
+    id: key === WEB.key ? webId : pubId, key, name: apps.find((x) => x.key === key)!.name, roles: [],
+  })) });
+  // Another organisation's user, and nobody at all: 404.
+  expectError(await get(os, `/users/${beeOwnerId}/applications`), 404, "not_found");
+  expectError(await get(os, `/users/${crypto.randomUUID()}/applications`), 404, "not_found");
+
+  // Changing: owner and admin only.
+  expectError(await put(auditorS, memberId, webId, ["viewer"]), 403, "forbidden");
+  expectError(await put(memberS, memberId, webId, ["viewer"]), 403, "forbidden");
+  // The browser checks of every state-changing request.
+  const noCsrf = await P.inject({ method: "PUT", url: `/users/${memberId}/applications/${webId}/roles`,
+    headers: { ...sess(os), "x-csrf-token": "wrong" }, payload: { roles: ["viewer"] } });
+  expectError(noCsrf, 403, "csrf_failed");
+
+  // Fresh step-up first: checked before the target, so a user of another organisation gets the same answer.
+  advance(testConfig().session.stepUpSeconds + 61);
+  expectError(await put(os, memberId, webId, ["viewer"]), 403, "step_up_required");
+  expectError(await put(os, beeOwnerId, webId, ["viewer"]), 403, "step_up_required");
+  assert.equal((await stepUp(P, os, freshCode(o.secret))).statusCode, 200);
+
+  // An actor with no second factor: a recent password check on this session instead.
+  const plainS = await loginSession(P, org.slug, plain.email, plain.password);
+  advance(601);
+  expectError(await put(plainS, memberId, webId, ["viewer"]), 403, "password_required");
+  expectError(await put(plainS, memberId, webId, ["viewer"], { current_password: "not-the-password-at-all" }), 401, "invalid_credentials");
+  assert.equal((await put(plainS, memberId, webId, ["viewer"], { current_password: plain.password })).statusCode, 200);
+  assert.deepEqual(await held(org.tenantId, memberId), [`${WEB.key}:viewer`]);
+  assert.equal((await stepUp(P, os, freshCode(o.secret))).statusCode, 200);
+
+  // Another organisation's user, an application not enabled here, no such application: 404, nothing written.
+  const beeBefore = await held(bee.tenantId, beeOwnerId);
+  const eventsBefore = (await events()).length;
+  expectError(await put(os, beeOwnerId, webId, ["editor"]), 404, "not_found");
+  expectError(await put(os, memberId, strictId, ["member"]), 404, "not_found");
+  expectError(await put(os, memberId, crypto.randomUUID(), ["member"]), 404, "not_found");
+  assert.deepEqual(await held(bee.tenantId, beeOwnerId), beeBefore);
+  assert.deepEqual(await held(org.tenantId, memberId), [`${WEB.key}:viewer`]);
+  assert.equal((await events()).length, eventsBefore);
+  assert.equal(countAudit(await auditOf(bee.tenantId), "application.role.grant", "success"), 0);
+
+  // The role rules: an admin may change a member or an auditor, not an admin, an owner or themselves.
+  const adminS = await mfaLogin(P, org.slug, admin.email, admin.password, admin.secret);
+  assert.equal((await put(adminS, auditorId, pubId, ["member"])).statusCode, 200);
+  for (const target of [admin2.userId, o.userId, admin.userId]) {
+    // The role rules come before the keys: an unknown key changes nothing in the answer.
+    expectError(await put(adminS, target, webId, ["no-such-key"]), 403, "forbidden");
+  }
+  const refused = (await events()).filter((e) => e.action === "application.roles.update");
+  assert.equal(refused.length, 3);
+  for (const e of refused) {
+    assert.equal(e.outcome, "failure");
+    assert.equal(e.actor_user_id, admin.userId);
+    assert.deepEqual(e.metadata, { reason: "role", application: WEB.key, target_role: refused.indexOf(e) === 1 ? "owner" : "admin" });
+  }
+  assert.deepEqual(await held(org.tenantId, admin2.userId), []);
+  // An owner may change an admin, and their own.
+  assert.equal((await put(os, admin2.userId, webId, ["editor"])).statusCode, 200);
+  assert.equal((await put(os, o.userId, webId, ["viewer"])).statusCode, 200);
+  assert.deepEqual(await held(org.tenantId, o.userId), [`${WEB.key}:viewer`]);
+
+  // The keys: the application's own, no repeats, at most 50.
+  for (const roles of [["no-such-key"], ["member"], ["viewer", "viewer"], Array.from({ length: 51 }, (_, i) => `k${i}`), "viewer"]) {
+    const res = await put(os, memberId, webId, roles);
+    expectError(res, 400, "invalid_request");
+    assert.ok(res.json().error.fields?.roles, res.body);
+  }
+  assert.deepEqual(await held(org.tenantId, memberId), [`${WEB.key}:viewer`]);
+
+  // The audit: what was added, what was removed, nothing when nothing changed.
+  const at = (await events()).length;
+  const first = await put(os, memberId, webId, ["viewer", "editor"]);
+  assert.equal(first.statusCode, 200, first.body);
+  assert.deepEqual(first.json(), { application_id: webId, roles: ["editor", "viewer"] });
+  assert.equal((await put(os, memberId, webId, ["editor", "viewer"])).statusCode, 200);
+  assert.equal((await put(os, memberId, webId, ["editor"])).statusCode, 200);
+  assert.deepEqual((await put(os, memberId, webId, [])).json(), { application_id: webId, roles: [] });
+  const written = (await events()).slice(at);
+  assert.deepEqual(written.map((e) => [e.action, e.outcome, e.actor_user_id, e.resource_type, e.resource_id, e.metadata]), [
+    ["application.role.grant", "success", o.userId, "user", memberId, { application: WEB.key, keys: ["editor"] }],
+    ["application.role.revoke", "success", o.userId, "user", memberId, { application: WEB.key, keys: ["viewer"] }],
+    ["application.role.revoke", "success", o.userId, "user", memberId, { application: WEB.key, keys: ["editor"] }],
+  ]);
+  assert.ok(hasAudit(await auditOf(org.tenantId), "application.role.grant", "success", { application: PUB.key }));
+  assert.deepEqual(await held(org.tenantId, memberId), []);
+});
+
+test("18 (build item 7). a role change reaches the product at its next authorization; with the last role removed it is refused", async () => {
+  const { org, owner: o } = await orgWithEnrolledOwner(P, sentP, "acc-roles-next", { mfaRequired: false });
+  await runAppCommand(["enable", "--slug", org.slug, "--app", WEB.key], cfg);
+  const os = await mfaLogin(P, org.slug, o.email, o.password, o.secret);
+  const member = { org: org.slug, email: "member@acc-roles-next.test", password: "copper-meadow-violin-27" };
+  await addUser(P, sentP, os, org.slug, member.email, "member", member.password);
+  const memberId = await userIdByEmail(org.tenantId, member.email);
+  const webId = (await owner.query<{ id: string }>("SELECT id FROM applications WHERE key = $1", [WEB.key])).rows[0]!.id;
+  const put = (roles: string[]) =>
+    P.inject({ method: "PUT", url: `/users/${memberId}/applications/${webId}/roles`, headers: sess(os), payload: { roles } });
+
+  const b = browser();
+  assert.equal((await put(["viewer"])).statusCode, 200);
+  assert.deepEqual((await idOf(web(), await b.signIn(web(), member))).claims.roles, ["viewer"]);
+  assert.equal((await put(["editor", "viewer"])).statusCode, 200);
+  assert.deepEqual((await idOf(web(), await b.silent(web()))).claims.roles, ["editor", "viewer"]);
+  // A code issued before the last role was removed gives no token; the next authorization is refused.
+  const issued = await b.silent(web());
+  assert.equal((await put([])).statusCode, 200);
+  assert.equal((await redeem(P as never, ISSUER, web(), issued)).json().error, "invalid_grant");
+  assert.equal(errorOf(await b.authorize(web(), { prompt: "none" }), web()), "access_denied");
 });

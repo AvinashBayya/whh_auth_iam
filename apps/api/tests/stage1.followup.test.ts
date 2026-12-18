@@ -105,11 +105,15 @@ const FULL_ONLY: Record<string, { payload?: Record<string, unknown> }> = {
   "POST /users/:id/mfa/reset": {},
   // Added with the endpoint (third review of stage 2, R3-2).
   "POST /users/:id/unlock": {},
+  // Stage 3, build item 7 (the owner's decision on M-2).
+  "GET /applications": {},
+  "GET /users/:id/applications": {},
+  "PUT /users/:id/applications/:applicationId/roles": { payload: { roles: [] } },
 };
 
 const urlOf = (route: string, slug = "no-such-org"): { method: string; url: string } => {
   const [method, pattern] = route.split(" ");
-  return { method, url: pattern.replace(":slug", slug).replace(":id", randomUUID()) };
+  return { method, url: pattern.replace(":slug", slug).replace(":applicationId", randomUUID()).replace(":id", randomUUID()) };
 };
 
 const as = (app: App, s: Signed, route: string, payload?: Record<string, unknown>): Promise<Res> =>

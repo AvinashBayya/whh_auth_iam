@@ -34,8 +34,15 @@ export const PAGE_ROUTES: readonly string[] = [
   "POST /interaction/:uid/continue",
 ];
 
+/** Build item 7: the tenant API for product roles (contract section 6). */
+export const TENANT_ROUTES: readonly string[] = [
+  "GET /applications",
+  "GET /users/:id/applications",
+  "PUT /users/:id/applications/:applicationId/roles",
+];
+
 /** Every route added in stage 3. */
-export const STAGE3_ROUTES: readonly string[] = [...LIBRARY_ROUTES, ...PAGE_ROUTES];
+export const STAGE3_ROUTES: readonly string[] = [...LIBRARY_ROUTES, ...PAGE_ROUTES, ...TENANT_ROUTES];
 
 /** Every route an app serves, as "METHOD /path", from Fastify's own table. HEAD is left out: it is GET. */
 export function routeTable(app: { printRoutes(opts: { commonPrefix: boolean }): string }): string[] {
