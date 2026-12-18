@@ -23,8 +23,7 @@ import { httpLoopbackAllowed, MAX_ADDRESSES_PER_KIND, redirectUriProblem } from 
 import { sealFor } from "../../../../packages/core/src/secret-box.ts";
 import {
   forEachTenant, OperatorError, parseFlags, runOperatorCommand,
-  type FailureContext, type Flags, type OperatorDb, type OperatorResult,
-} from "./operator.ts";
+  type FailureContext, type Flags, type OperatorDb, type OperatorResult, type OperatorEventAction } from "./operator.ts";
 
 export const APP_KEY = /^[a-z][a-z0-9-]{2,62}$/;
 export const ROLE_KEY = /^[a-z][a-z0-9_-]{0,62}$/;
@@ -114,7 +113,7 @@ async function countAssignments(db: OperatorDb, applicationId: string, roleKey?:
 // ---------- the commands ----------
 
 type Command = {
-  action: string;
+  action: OperatorEventAction;
   chain?: "platform" | "organisation";
   flags: Record<string, "one" | "many" | "switch">;
   run: (db: OperatorDb, f: Flags, ctx: FailureContext, cfg: AppConfig) => Promise<OperatorResult>;

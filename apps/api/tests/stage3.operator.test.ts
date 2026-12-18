@@ -418,7 +418,7 @@ test("iam prune: deletes what section 8.1 lists, one hour after it stopped being
   await q("SELECT oidc_record_upsert('Interaction', $1, '{}', 600, NULL, NULL, NULL)", [hash(`${tag}-live`)]);
   await q("SELECT oidc_record_upsert('Interaction', $1, '{}', -1800, NULL, NULL, NULL)", [hash(`${tag}-30m`)]);
   await q("SELECT oidc_record_upsert('Interaction', $1, '{}', -7200, NULL, NULL, NULL)", [hash(`${tag}-2h`)]);
-  await q("INSERT INTO audit_events (tenant_id, action, resource_type, outcome) VALUES ($1, 'test.prune.probe', 'test', 'success')", [org.id], org.id);
+  await q("INSERT INTO audit_events (tenant_id, action, resource_type, outcome) VALUES ($1, 'auth.logout', 'test', 'success')", [org.id], org.id);
   const auditBefore = (await q("SELECT 1 FROM audit_events", [], org.id)).length;
   const platformBefore = (await platformEvents()).length;
 

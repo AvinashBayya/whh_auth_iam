@@ -23,6 +23,7 @@
 //    it once more; a second time is answered 503 (http/errors.ts), never 500.
 import pg from "pg";
 import type { PoolClient } from "pg";
+import type { OrganisationAction } from "../audit/catalogue.ts";
 
 export const pool = new pg.Pool({
   connectionString: process.env.DATABASE_URL, // the iam_app role only
@@ -33,7 +34,8 @@ export const pool = new pg.Pool({
 
 export type AuditEvent = {
   actorUserId?: string | null;
-  action: string;
+  /** A name from the audit catalogue (audit/catalogue.ts) that is written to an organisation's chain. */
+  action: OrganisationAction;
   resourceType: string;
   resourceId?: string | null;
   outcome: "success" | "failure";

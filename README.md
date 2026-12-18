@@ -96,7 +96,8 @@ docs/              decisions, API contracts, stage reports, runbooks, original r
    by a hashed code, token or cookie before any organisation is known and goes only through the
    table's own functions (`oidcRecordUpsert()`, `oidcRecordFind()`, `oidcRecordFindByUid()`,
    `oidcRecordConsume()`, `oidcRecordDestroy()`, `oidcRecordRevokeGrant()`, and
-   `oidcGrantOwner()`, which says whose grant a code or token belongs to), and two reads of
+   `oidcGrantOwner()`, which says whose grant a code or token belongs to, and `oidcSourceOwner()`,
+   which says whose a code or token is, for the audit of a refused request), and two reads of
    platform-wide tables that hold no organisation's data (`findApplicationByKey()`,
    `loadSigningKeys()`). The operator commands for
    applications, signing keys and prune (stage 3) connect as the database owner role with

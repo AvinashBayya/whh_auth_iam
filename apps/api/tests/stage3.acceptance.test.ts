@@ -12,18 +12,22 @@
 // (the refresh comes with item 8).
 // Build item 8 (refresh and logout): 8 (its audit event comes with item 9), 18 completed, 22, 23,
 // and the refresh's effect on the service session's idle expiry.
+// Build item 9 (the event catalogue and the protocol's audit): 31 (with the audit event of 8),
+// and 28, which stays the last test of the file: it reads everything the run wrote.
 import { test, after, before } from "node:test";
 import assert from "node:assert/strict";
+import { readdir, readFile } from "node:fs/promises";
 import pg from "pg";
 import type { AppConfig } from "../../../packages/core/src/config.ts";
 import { buildApp } from "../src/app.ts";
 import { runAppCommand } from "../src/cli/applications.ts";
 import { runKeysCommand } from "../src/cli/keys.ts";
+import { AUDIT_CATALOGUE } from "../src/audit/catalogue.ts";
 import { pool } from "../src/db/tenant-db.ts";
 import { createDummyHash, loadBlocklist } from "../src/security/passwords.ts";
 import { addUser, createOrg, json, loginSession, testConfig, whoAmI, type Org, type SentMail } from "./helpers.ts";
 import {
-  advance, auditOf, closeApps, codeFor, colleague, countAudit, expectError, freshCode, hasAudit, makeApp, mfaLogin,
+  advance, auditOf, capturedLogs, clock, closeApps, codeFor, colleague, countAudit, expectError, freshCode, hasAudit, makeApp, mfaLogin,
   orgWithEnrolledOwner, rows, sess, stepUp, userIdByEmail, userRow, wrongCode, type Shared,
 } from "./stage2.helpers.ts";
 import {
@@ -1184,4 +1188,226 @@ test("another person signing in on the pages of a browser where someone is signe
   assert.equal((await idOf(web(), code)).claims.sub, await userIdByEmail(second.tenantId, second.ownerEmail));
   // The second person's service session was not ended by the first one's sign-out.
   assert.equal((await whoAmI(P, b.jar.get("sid")!)).sessionId, secondSession);
+});
+
+// ------------------------------------------------------------------------------------------
+// Build item 9: the protocol's audit and the event catalogue
+// ------------------------------------------------------------------------------------------
+
+type LogLine = { msg?: string; event?: string; outcome?: string; reason?: string; client_id?: string | null };
+const logLines = (): LogLine[] => capturedLogs().split("\n").filter(Boolean).map((l) => JSON.parse(l) as LogLine);
+const protocolLogged = (event: string, outcome: string, reason: string, clientId?: string): boolean =>
+  logLines().some((l) => l.msg === "protocol event" && l.event === event && l.outcome === outcome && l.reason === reason
+    && (clientId === undefined || l.client_id === clientId));
+const same = (a: unknown, b: unknown): boolean => JSON.stringify(a) === JSON.stringify(b);
+/** The organisation's events of one action, newest last. */
+const eventsOf = async (org: Org, action: string) => (await auditOf(org.tenantId)).filter((e) => e.action === action);
+async function audited(org: Org, action: string, outcome: "success" | "failure", meta: Record<string, unknown>): Promise<void> {
+  const list = await eventsOf(org, action);
+  assert.ok(list.some((e) => e.outcome === outcome && Object.entries(meta).every(([k, v]) => same(e.metadata?.[k], v))),
+    `${action} ${outcome} ${JSON.stringify(meta)} in ${JSON.stringify(list.map((e) => [e.outcome, e.metadata]))}`);
+}
+
+test("31. every protocol outcome is audited, failures included; every chain verifies afterwards, the operator chain included", async () => {
+  const org = await newOrg(P, sentP, "acc-audit");
+  const ownerId = await userIdByEmail(org.tenantId, org.ownerEmail);
+  const sessionOf = async (b: Browser) => (await whoAmI(P, b.jar.get("sid")!)).sessionId;
+  const roles = (keys: string[]) => (async () => {
+    await rows(org.tenantId, `DELETE FROM user_application_roles WHERE tenant_id = $1 AND user_id = $2
+      AND application_id = (SELECT id FROM applications WHERE key = $3)`, [org.tenantId, ownerId, WEB.key]);
+    await grant(org, org.ownerEmail, WEB.key, keys);
+  })();
+  const expire = (kind: string, value: string) =>
+    asOwner("UPDATE oidc_records SET expires_at = now() - interval '1 second' WHERE kind = $1 AND id_hash = $2", [kind, sha256(value)], org.tenantId);
+
+  // ---- authorization: issued, on the pages and without a page
+  const b = browser();
+  const viaPages = await b.signIn(web(), who(org));
+  const sid = await sessionOf(b);
+  await audited(org, "oidc.authorize", "success", { application: WEB.key, scopes: ["openid"], acr: "urn:whh:acr:pwd", amr: ["pwd"], sso: false });
+  const silentCode = await b.silent(pub());
+  await audited(org, "oidc.authorize", "success", { application: PUB.key, sso: true });
+  const issued = (await eventsOf(org, "oidc.authorize")).at(-1)!;
+  assert.equal(issued.actor_user_id, ownerId);
+  assert.equal(issued.resource_type, "application");
+
+  // ---- code exchange
+  assert.equal((await redeem(P as never, ISSUER, web(), viaPages)).statusCode, 200);
+  await audited(org, "oidc.token.issue", "success", { application: WEB.key, scopes: ["openid"], refresh_token: false, roles: ["viewer"] });
+  const exchange = (await eventsOf(org, "oidc.token.issue")).at(-1)!;
+  assert.deepEqual([exchange.actor_user_id, exchange.resource_type, exchange.resource_id], [ownerId, "session", sid]);
+  assert.equal((await redeem(P as never, ISSUER, web(), viaPages)).statusCode, 400);
+  await audited(org, "oidc.token.issue", "failure", { application: WEB.key, reason: "code_reused" });
+  assert.equal((await redeem(P as never, ISSUER, pub(), silentCode)).statusCode, 200);
+
+  const c3 = await b.silent(web());
+  assert.equal((await redeem(P as never, ISSUER, pub(), c3)).statusCode, 400);
+  await audited(org, "oidc.token.issue", "failure", { application: WEB.key, reason: "wrong_client" });
+  const otherAddress = await clientTokenRequest(P as never, ISSUER, web(), { grant_type: "authorization_code", code: c3, redirect_uri: `${WEB.redirect}/other`, code_verifier: VERIFIER });
+  assert.equal(otherAddress.statusCode, 400, otherAddress.body);
+  await audited(org, "oidc.token.issue", "failure", { reason: "wrong_redirect_uri" });
+  assert.equal((await redeem(P as never, ISSUER, web(), c3, "b".repeat(43))).statusCode, 400);
+  await audited(org, "oidc.token.issue", "failure", { reason: "pkce_failed" });
+  const c4 = await b.silent(web());
+  await expire("AuthorizationCode", c4);
+  assert.equal((await redeem(P as never, ISSUER, web(), c4)).statusCode, 400);
+  await audited(org, "oidc.token.issue", "failure", { reason: "code_expired" });
+  const c5 = await b.silent(web());
+  await roles([]);
+  assert.equal((await redeem(P as never, ISSUER, web(), c5)).statusCode, 400);
+  await audited(org, "oidc.token.issue", "failure", { reason: "no_role" });
+  await roles(["viewer"]);
+  // Nobody's code, and a client that cannot authenticate: the log only.
+  assert.equal((await redeem(P as never, ISSUER, web(), "no-such-code")).statusCode, 400);
+  assert.ok(protocolLogged("oidc.token.issue", "failure", "unknown_code", WEB.key));
+  assert.equal((await redeem(P as never, ISSUER, web(), await b.silent(web()), VERIFIER, `Basic ${Buffer.from(`${WEB.key}:wrong`).toString("base64")}`)).statusCode, 401);
+  assert.ok(protocolLogged("oidc.client_auth", "failure", "invalid_client", WEB.key));
+
+  // ---- refresh
+  let tokens = await tokensFor(P as never, ISSUER, web(), await b.silent(web(), OFFLINE));
+  await audited(org, "oidc.token.issue", "success", { refresh_token: true, scopes: ["openid", "offline_access"] });
+  const first = tokens.refresh_token!;
+  tokens = await refreshed(web(), first);
+  await audited(org, "oidc.token.refresh", "success", { application: WEB.key, roles: ["viewer"], roles_changed: false });
+  await grant(org, org.ownerEmail, WEB.key, ["editor"]);
+  tokens = await refreshed(web(), tokens.refresh_token!);
+  await audited(org, "oidc.token.refresh", "success", { roles: ["editor", "viewer"], roles_changed: true });
+  await refreshRefused(pub(), tokens.refresh_token!, "another client");
+  await audited(org, "oidc.token.refresh", "failure", { application: WEB.key, reason: "wrong_client" });
+  await roles([]);
+  await refreshRefused(web(), tokens.refresh_token!, "no role");
+  await audited(org, "oidc.token.refresh", "failure", { reason: "no_role" });
+
+  // ---- userinfo
+  await roles(["viewer"]);
+  assert.equal((await userinfo(P as never, ISSUER, tokens.access_token)).statusCode, 200);
+  await audited(org, "oidc.userinfo", "success", { application: WEB.key, scopes: ["openid", "offline_access"] });
+  await roles([]);
+  assert.equal((await userinfo(P as never, ISSUER, tokens.access_token)).statusCode, 401);
+  await audited(org, "oidc.userinfo", "failure", { application: WEB.key, reason: "no_role" });
+  await roles(["viewer"]);
+  assert.equal((await userinfo(P as never, ISSUER, "no-such-token")).statusCode, 401);
+  assert.ok(protocolLogged("oidc.userinfo", "failure", "unknown_token"));
+
+  // ---- refresh: an expired one, a reused one (test 8's audit event), nobody's
+  const live = await refreshed(web(), tokens.refresh_token!);
+  await expire("RefreshToken", live.refresh_token!);
+  await refreshRefused(web(), live.refresh_token!, "expired");
+  await audited(org, "oidc.token.refresh", "failure", { reason: "expired" });
+  const again = await tokensFor(P as never, ISSUER, web(), await b.silent(web(), OFFLINE));
+  const rotated = await refreshed(web(), again.refresh_token!);
+  await refreshRefused(web(), again.refresh_token!, "reused");
+  await audited(org, "oidc.refresh.reuse", "failure", { application: WEB.key });
+  await refreshRefused(web(), rotated.refresh_token!, "the revoked grant's newest");
+  await refreshRefused(web(), "no-such-refresh-token", "nobody's");
+  assert.ok(protocolLogged("oidc.token.refresh", "failure", "unknown_token", WEB.key));
+
+  // ---- authorization refused
+  await roles([]);
+  assert.equal(errorOf(await b.authorize(web(), { prompt: "none" }), web()), "access_denied");
+  await audited(org, "oidc.authorize", "failure", { application: WEB.key, reason: "no_role" });
+  await roles(["viewer"]);
+  assert.equal(errorOf(await b.authorize(strict(), { prompt: "none" }), strict()), "interaction_required");
+  await audited(org, "oidc.authorize", "failure", { application: STRICT.key, reason: "interaction_required" });
+  const ownerRow = { lock: new Date(clock().getTime() + 3600_000) };
+  await asOwner("UPDATE users SET locked_until = $1 WHERE id = $2", [ownerRow.lock, ownerId], org.tenantId);
+  assert.equal(errorOf(await b.authorize(web(), { prompt: "none" }), web()), "login_required");
+  await audited(org, "oidc.authorize", "failure", { application: WEB.key, reason: "locked" });
+  const lockedPage = await b.interaction(web());
+  assert.equal(lockedPage.page.statusCode, 401);
+  assert.equal((await eventsOf(org, "oidc.authorize")).filter((e) => e.metadata.reason === "locked").length, 2, "the prompt=none refusal and the page");
+  await asOwner("UPDATE users SET locked_until = NULL WHERE id = $1", [ownerId], org.tenantId);
+  await runAppCommand(["revoke", "--slug", org.slug, "--app", PUB.key], cfg);
+  assert.equal(errorOf(await b.authorize(pub(), { prompt: "none" }), pub()), "access_denied");
+  await audited(org, "oidc.authorize", "failure", { application: PUB.key, reason: "no_entitlement" });
+  // No organisation known: the log only.
+  assert.equal(errorOf(await browser().authorize(web(), { prompt: "none" }), web()), "login_required");
+  assert.ok(protocolLogged("oidc.authorize", "failure", "login_required", WEB.key));
+  assert.equal((await browser().authorize({ key: "no-such-app", redirect: WEB.redirect })).statusCode, 400);
+  assert.ok(protocolLogged("oidc.authorize", "failure", "invalid_client"));
+
+  // ---- the session ends: a code, a refresh token and an access token of it are refused as such
+  const x = browser();
+  const xTokens = await tokensFor(P as never, ISSUER, web(), await x.signIn(web(), who(org), OFFLINE));
+  const pending = await x.silent(web());
+  const xs = await whoAmI(P, x.jar.get("sid")!);
+  assert.equal((await P.inject({ method: "POST", url: "/auth/logout", headers: sess(xs, false) })).statusCode, 204);
+  assert.equal((await redeem(P as never, ISSUER, web(), pending)).statusCode, 400);
+  await audited(org, "oidc.token.issue", "failure", { reason: "session_ended" });
+  await refreshRefused(web(), xTokens.refresh_token!, "session ended");
+  await audited(org, "oidc.token.refresh", "failure", { reason: "session_ended" });
+  assert.equal((await userinfo(P as never, ISSUER, xTokens.access_token)).statusCode, 401);
+  assert.ok(protocolLogged("oidc.userinfo", "failure", "session_ended", WEB.key));
+
+  // ---- logout with nobody to sign out: the log only
+  const nobody = browser();
+  const ask = await nobody.get(endSession({ client_id: WEB.key, post_logout_redirect_uri: WEB.postLogout, state: "s-31" }));
+  assert.equal((await nobody.post("/oidc/session/end/confirm", { xsrf: xsrfOf(ask), logout: "yes" })).statusCode, 303);
+  assert.ok(protocolLogged("oidc.logout", "success", "no_session", WEB.key));
+
+  // Nothing secret in any of it: no code, token or verifier in the metadata of these events.
+  const all = JSON.stringify(await auditOf(org.tenantId));
+  for (const secret of [viaPages, silentCode, c3, c4, c5, first, tokens.access_token, xTokens.refresh_token!, VERIFIER]) {
+    assert.ok(!all.includes(secret), "no code, token or verifier in audit metadata");
+  }
+
+  // Every chain of the run verifies: each organisation's, and the operator chain.
+  for (const { id } of (await pool.query<{ id: string }>("SELECT id FROM tenants")).rows) {
+    assert.equal((await rows<{ broken: unknown }>(id, "SELECT audit_verify_chain() AS broken"))[0]!.broken, null, `chain of ${id}`);
+  }
+  assert.equal((await owner.query("SELECT platform_audit_verify_chain() AS broken")).rows[0].broken, null);
+});
+
+// Keep this test the last of the file: it reads everything the file's run wrote. Every other test
+// file's actions are checked by scripts/db-test.mjs after that file, before its database is reset:
+// together, the whole run.
+test("28. every action written during the run is in the catalogue; the document matches the constant", async () => {
+  // The document: the catalogue table of docs/events.md, one row per name, with its chains.
+  const doc = await readFile(new URL("../../../docs/events.md", import.meta.url), "utf8");
+  const table = doc.slice(doc.indexOf("## Catalogue"));
+  const documented = new Map<string, string[]>();
+  for (const m of table.matchAll(/^\| `([a-z_.]+)` \| ([a-z, ]+) \|/gm)) {
+    assert.ok(!documented.has(m[1]!), `${m[1]} is documented once`);
+    documented.set(m[1]!, m[2]!.split(",").map((c) => c.trim()));
+  }
+  const constant = new Map(Object.entries(AUDIT_CATALOGUE).map(([name, chains]) => [name, [...chains]]));
+  assert.deepEqual([...documented.keys()].sort(), [...constant.keys()].sort(), "the same names");
+  for (const [name, chains] of constant) assert.deepEqual(documented.get(name), chains, `the same chains for ${name}`);
+
+  const on = (chain: string) => new Set([...constant].filter(([, chains]) => chains.includes(chain as never)).map(([name]) => name));
+  // Every organisation's chain.
+  const tenants = (await pool.query<{ id: string }>("SELECT id FROM tenants")).rows;
+  assert.ok(tenants.length > 10);
+  const written = new Set<string>();
+  for (const { id } of tenants) {
+    for (const r of await rows<{ action: string }>(id, "SELECT DISTINCT action FROM audit_events")) written.add(r.action);
+  }
+  for (const action of written) assert.ok(on("organisation").has(action), `${action} (an organisation's chain) is in the catalogue`);
+  // The operator chain.
+  const operator = (await owner.query<{ action: string }>("SELECT DISTINCT action FROM platform_audit_events")).rows.map((r) => r.action);
+  assert.ok(operator.length > 0);
+  for (const action of operator) assert.ok(on("operator").has(action), `${action} (the operator chain) is in the catalogue`);
+  // The log: every line that names an event is an audit name written to the log, or one of the
+  // service's own operational events, which are not audit events.
+  const OPERATIONAL = new Set(["audit.write_failed", "background.failed", "config.warning", "db.deadlock", "mail.not_implemented",
+    "mail.send_failed", "notice.settle_failed", "page.error"]);
+  const logged = new Set(logLines().map((l) => l.event).filter((e): e is string => typeof e === "string"));
+  assert.ok(logged.has("oidc.client_auth"));
+  for (const event of logged) assert.ok(on("log").has(event) || OPERATIONAL.has(event), `${event} (the log) is in the catalogue`);
+  // The type checker holds the audit writers and protocolLog() to the catalogue, but not a log
+  // line written as an object literal: every event name in the code's log lines is checked here.
+  const src = new URL("../src/", import.meta.url);
+  let literals = 0;
+  for (const file of (await readdir(src, { recursive: true })).filter((f) => f.endsWith(".ts"))) {
+    for (const m of (await readFile(new URL(file.replaceAll("\\", "/"), src), "utf8")).matchAll(/\bevent: "([a-z_.]+)"/g)) {
+      literals += 1;
+      assert.ok(on("log").has(m[1]!) || OPERATIONAL.has(m[1]!), `${m[1]} (logged in ${file}) is in the catalogue`);
+    }
+  }
+  assert.ok(literals >= 11, `the scan found the code's log lines (${literals})`);
+  // Every stage 3 protocol name was written somewhere in this run.
+  for (const name of ["oidc.authorize", "oidc.token.issue", "oidc.token.refresh", "oidc.refresh.reuse", "oidc.userinfo", "oidc.logout",
+    "application.role.grant", "application.role.revoke", "application.roles.update", "application.enable", "application.revoke"]) {
+    assert.ok(written.has(name), `${name} was written in this run`);
+  }
 });

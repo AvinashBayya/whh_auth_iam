@@ -59,6 +59,27 @@ export async function oidcGrantOwner(grantHash: Buffer): Promise<{ tenantId: str
     : undefined;
 }
 
+export type SourceOwner = {
+  tenantId: string; userId: string; sessionId: string | null; clientId: string | null;
+  /** Its own lifetime has passed. */
+  expired: boolean;
+  /** It would still be found (oidc_record_live): unexpired, its grant and service session usable. */
+  live: boolean;
+};
+
+/**
+ * Whose code, access token or refresh token this is, whether or not it still works, for the audit
+ * of a refused request (decision 104). Undefined for one that was never issued or is gone.
+ */
+export async function oidcSourceOwner(kind: "AuthorizationCode" | "AccessToken" | "RefreshToken", idHash: Buffer): Promise<SourceOwner | undefined> {
+  const r = await pool.query<{ tenant_id: string | null; user_id: string | null; session_id: string | null; client_id: string | null; expired: boolean; live: boolean }>(
+    "SELECT tenant_id, user_id, session_id, client_id, expired, live FROM oidc_source_owner($1, $2)", [kind, idHash]);
+  const row = r.rows[0];
+  return row?.tenant_id && row.user_id
+    ? { tenantId: row.tenant_id, userId: row.user_id, sessionId: row.session_id, clientId: row.client_id, expired: row.expired, live: row.live }
+    : undefined;
+}
+
 export type ApplicationRecord = {
   id: string; key: string; name: string; type: "web" | "public"; require_mfa: boolean; status: "active" | "disabled";
   redirect_uris: string[]; post_logout_redirect_uris: string[];

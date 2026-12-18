@@ -18,12 +18,12 @@ import { rateLimitHit, rateLimitReached } from "../db/tenant-db.ts";
 import { sha256Hex } from "../http/guards.ts";
 import { errorPage, PAGE_HEADERS } from "../oidc/pages.ts";
 import { DISCOVERY_PATH, OIDC_PATHS } from "../oidc/provider.ts";
-import { runWithOidcContext, type OidcRequestContext } from "../oidc/request-context.ts";
+import { currentOidcContext, runWithOidcContext, type OidcRequestContext } from "../oidc/request-context.ts";
 import { endServiceSession, productSession } from "../oidc/service-session.ts";
 import { clearSessionCookieHeader, parseCookie } from "../http/cookies.ts";
-import { slideIdleExpiry } from "../db/auth-context.ts";
-import { oidcGrantOwner } from "../db/oidc-records.ts";
+import { oidcSourceOwner, type SourceOwner } from "../db/oidc-records.ts";
 import { sha256 } from "../oidc/adapter.ts";
+import { installProtocolAudit, protocolLog } from "../oidc/protocol-audit.ts";
 import type { Clock } from "../security/clock.ts";
 
 /** The routes that reach the library, as "METHOD /path". */
@@ -94,6 +94,34 @@ function tokenClientId(req: FastifyRequest): string | undefined {
   return undefined;
 }
 
+/** One field of a form body, as the library will read it (the first value). */
+function formField(req: FastifyRequest, name: string): string | undefined {
+  if (!Buffer.isBuffer(req.body)) return undefined;
+  const value = new URLSearchParams(req.body.toString("utf8")).get(name);
+  return value ? value : undefined;
+}
+
+/**
+ * Whose the code or refresh token of a token request is, for the audit of its outcome (decision
+ * 104). Looked up before the library runs: a refused one may be gone afterwards (a reused refresh
+ * token takes its grant with it). The value is hashed as the storage adapter hashes it; nothing
+ * else is read from it.
+ */
+async function tokenSource(req: FastifyRequest): Promise<SourceOwner | null> {
+  const grantType = formField(req, "grant_type");
+  const value = formField(req, grantType === "refresh_token" ? "refresh_token" : "code");
+  if (!value || (grantType !== "refresh_token" && grantType !== "authorization_code")) return null;
+  return (await oidcSourceOwner(grantType === "refresh_token" ? "RefreshToken" : "AuthorizationCode", sha256(value))) ?? null;
+}
+
+/** The same for the access token of a userinfo request: the Bearer header, or the form body. */
+async function accessTokenSource(req: FastifyRequest): Promise<SourceOwner | null> {
+  const auth = req.headers.authorization;
+  const value = typeof auth === "string" && /^bearer /i.test(auth) ? auth.slice(7).trim() : formField(req, "access_token");
+  if (!value) return null;
+  return (await oidcSourceOwner("AccessToken", sha256(value))) ?? null;
+}
+
 const clientIdOfQuery = (req: FastifyRequest): string | undefined => {
   const id = (req.query as Record<string, unknown> | undefined)?.client_id;
   return typeof id === "string" && id ? id : undefined;
@@ -119,28 +147,25 @@ export function oidcRoutes({ config: cfg, provider, clock }: OidcRoutesOptions) 
     if (ctx.method === "POST" && ctx.path === OIDC_PATHS.token && ctx.status === 401) {
       await rateLimitHit(`oidc:client_auth_fail:ip:${sha256Hex(ctx.ip || "unknown")}`, CLIENT_AUTH_WINDOW_SECONDS, rl.oidcClientAuthFailsPerIp);
     }
-    // Section 2.4: a successful refresh counts as activity on the service session its grant
-    // belongs to. The grant is the one the library loaded for this request.
-    if (ctx.method === "POST" && ctx.path === OIDC_PATHS.token && ctx.status === 200 && ctx.oidc?.params?.grant_type === "refresh_token") {
-      const grantId = ctx.oidc.entities.RefreshToken?.grantId;
-      const owner = grantId ? await oidcGrantOwner(sha256(grantId)) : undefined;
-      if (owner?.sessionId) await slideIdleExpiry(owner.tenantId, owner.sessionId);
-    }
     // Section 4: a confirmed RP-initiated logout ends this browser's service session too, before
     // the browser is sent on. Confirmed means the library accepted the form (its own form token)
     // and ended its session: logout=yes and a redirect. Only a session of the person the library
     // signed out is ended (decision 103): when someone else has just signed in on the pages, the
     // library signs the earlier person out, and the new person's session stays.
     const accountId = ctx.oidc?.session?.accountId;
-    if (ctx.method === "POST" && ctx.path === `${OIDC_PATHS.end_session}/confirm` && ctx.status === 303 && ctx.oidc?.params?.logout && accountId) {
-      const ended = await endServiceSession(parseCookie(ctx.get("cookie") || undefined, cfg.session.cookieName), accountId, {
-        application: ctx.oidc.client?.clientId ?? null,
+    if (ctx.method === "POST" && ctx.path === `${OIDC_PATHS.end_session}/confirm` && ctx.status === 303 && ctx.oidc?.params?.logout) {
+      const application = ctx.oidc.client?.clientId ?? null;
+      const ended = accountId !== undefined && await endServiceSession(parseCookie(ctx.get("cookie") || undefined, cfg.session.cookieName), accountId, {
+        application,
         ip: ctx.ip || null,
         userAgent: ctx.get("user-agent").slice(0, 512) || null,
       });
       if (ended) ctx.append("Set-Cookie", clearSessionCookieHeader(cfg.session.cookieName));
+      // Section 4: logging out with no session of that person is written to the log only.
+      else protocolLog(currentOidcContext()?.log, "oidc.logout", "success", "no_session", application, ctx.ip || null);
     }
   });
+  if (provider) installProtocolAudit(provider);
   const callback = provider?.callback();
 
   /** 429 at the authorization endpoint: the plain error page; the request was not validated. */
@@ -151,27 +176,31 @@ export function oidcRoutes({ config: cfg, provider, clock }: OidcRoutesOptions) 
     reply.code(429).header("Retry-After", String(retryAfter))
       .send({ error: "rate_limited", error_description: "Too many requests." });
 
-  /** Section 2.10. Returns true when the request was refused. */
+  /** Section 2.10. Returns true when the request was refused (written to the log: no organisation is known yet). */
   async function limited(req: FastifyRequest, reply: FastifyReply, route: string): Promise<boolean> {
     const ip = sha256Hex(req.ip ?? "unknown");
     if (route === `GET ${OIDC_PATHS.authorization}`) {
-      if (!(await rateLimitHit(`oidc:authorize:ip:${ip}`, 60, rl.oidcAuthorizePerIpPerMin))) { pageTooMany(reply); return true; }
       const clientId = clientIdOfQuery(req);
+      const refused = () => { protocolLog(req.log, "oidc.authorize", "failure", "rate_limited", clientId, req.ip); pageTooMany(reply); return true; };
+      if (!(await rateLimitHit(`oidc:authorize:ip:${ip}`, 60, rl.oidcAuthorizePerIpPerMin))) return refused();
       if (clientId && !(await rateLimitHit(`oidc:authorize:client:${sha256Hex(clientId)}`, 60, rl.oidcAuthorizePerClientPerMin))) {
-        pageTooMany(reply);
-        return true;
+        return refused();
       }
     }
     if (route === `POST ${OIDC_PATHS.token}`) {
-      if (await rateLimitReached(`oidc:client_auth_fail:ip:${ip}`, CLIENT_AUTH_WINDOW_SECONDS, rl.oidcClientAuthFailsPerIp)) {
-        tokenTooMany(reply, CLIENT_AUTH_WINDOW_SECONDS);
-        return true;
-      }
-      if (!(await rateLimitHit(`oidc:token:ip:${ip}`, 60, rl.oidcTokenPerIpPerMin))) { tokenTooMany(reply, 60); return true; }
       const clientId = tokenClientId(req);
-      if (clientId && !(await rateLimitHit(`oidc:token:client:${sha256Hex(clientId)}`, 60, rl.oidcTokenPerClientPerMin))) {
-        tokenTooMany(reply, 60);
+      const action = formField(req, "grant_type") === "refresh_token" ? "oidc.token.refresh" : "oidc.token.issue";
+      const refused = (retryAfter: number) => {
+        protocolLog(req.log, action, "failure", "rate_limited", clientId, req.ip);
+        tokenTooMany(reply, retryAfter);
         return true;
+      };
+      if (await rateLimitReached(`oidc:client_auth_fail:ip:${ip}`, CLIENT_AUTH_WINDOW_SECONDS, rl.oidcClientAuthFailsPerIp)) {
+        return refused(CLIENT_AUTH_WINDOW_SECONDS);
+      }
+      if (!(await rateLimitHit(`oidc:token:ip:${ip}`, 60, rl.oidcTokenPerIpPerMin))) return refused(60);
+      if (clientId && !(await rateLimitHit(`oidc:token:client:${sha256Hex(clientId)}`, 60, rl.oidcTokenPerClientPerMin))) {
+        return refused(60);
       }
     }
     return false;
@@ -201,7 +230,14 @@ export function oidcRoutes({ config: cfg, provider, clock }: OidcRoutesOptions) 
           }
           // The service session named by the session cookie: the interaction policy checks it, and
           // a library session or grant saved in this request belongs to it while it is usable.
-          const context: OidcRequestContext = {};
+          const context: OidcRequestContext = { log: req.log };
+          if (route === `GET ${OIDC_PATHS.authorization}`) context.clientId = clientIdOfQuery(req);
+          if (route === `POST ${OIDC_PATHS.token}`) {
+            context.clientId = tokenClientId(req);
+            context.grantType = formField(req, "grant_type");
+            context.source = await tokenSource(req);
+          }
+          if (route === `GET ${OIDC_PATHS.userinfo}` || route === `POST ${OIDC_PATHS.userinfo}`) context.source = await accessTokenSource(req);
           if (BROWSER_ROUTES.has(route)) {
             const session = await productSession(parseCookie(req.headers.cookie, cfg.session.cookieName), clock);
             context.productSession = session;

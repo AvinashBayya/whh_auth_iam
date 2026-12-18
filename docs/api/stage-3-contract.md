@@ -401,6 +401,11 @@ Sign-in pages and the new JSON routes use the stage 1 conventions. JSON codes ad
   token, `login_required` before anyone signed in) is written to the application log only, as in
   stage 1 section 2.10, with the action, the outcome, the reason, the client id and the
   address.
+- As built (decision 104): a protocol event is written after the library has answered, in a
+  transaction of its own, since the library's work is done in its own statements and there is
+  no request transaction for the event to be the last statement of. A failed write is logged
+  (`audit.write_failed`) and the answer is unchanged. The log line is the message
+  `protocol event` with `event`, `outcome`, `reason`, `client_id` and `ip`.
 - Event `metadata` never contains a code, token, cookie, secret, private key, PKCE verifier,
   `state` or `nonce`.
 - **Logs (decision A-3).** Every request is logged with its path only, never the query string,
@@ -525,6 +530,12 @@ Audit: `oidc.authorize` (success; actor the user, resource `application`, `metad
 flow)); `oidc.authorize` (failure, `metadata.reason` `no_entitlement`, `no_role`, `locked`,
 `interaction_required`) when the organisation is known; application log otherwise.
 
+As built (decision 104): `scopes` are the granted OpenID scopes. `sso` is also true when the
+sign-in pages ended the interaction without asking for the password (the browser already had a
+usable service session). A locked person refused by the sign-in pages is written by the pages
+(`locked`), since the library never decides that request. In the log, the reason is the
+library's error code (for example `login_required`, `invalid_client`) or `rate_limited`.
+
 ### POST /oidc/token
 
 `grant_type=authorization_code` (with `code`, `redirect_uri`, `code_verifier`) or
@@ -553,6 +564,16 @@ Audit: `oidc.token.issue` (success, `metadata` `application`, `scopes`, `refresh
 revoked). Failed client authentication: `oidc.client_auth` (failure, application log only,
 since the client is not trusted). An unknown code or refresh token: application log only.
 
+As built (decision 104): both success events also carry `metadata.roles`, the role keys the ID
+token carries; `roles_changed` compares them with the last successful `oidc.token.issue` or
+`oidc.token.refresh` of the same service session and application. The resource of every token
+event is the service session (`resource_type` `session`), the actor its person. The reason of a
+refusal is read from the library's own detail of it (its `grant.error` event; the client is told
+only `invalid_grant`), and when that does not name it, from the code or token's record: who it
+belongs to is looked up by its hash before the library runs (`oidc_source_owner()`, section 10),
+since a refused code or token may be gone afterwards. In the log: `unknown_code`,
+`unknown_token`, the library's error code, or `rate_limited`.
+
 ### GET or POST /oidc/userinfo
 
 `Authorization: Bearer {access_token}`. Answer `200` with the claims of section 2.5 for the
@@ -562,6 +583,11 @@ Errors: section 2.11.
 
 Audit: `oidc.userinfo` (success, `metadata` `application`, `scopes`). An unknown or dead token:
 application log only.
+
+As built (decision 104): a live token whose person may no longer use the application (the
+entitlement was revoked or the last role removed) is refused by the library and written as
+`oidc.userinfo` (failure, `metadata.reason` `no_entitlement` or `no_role`) to the organisation's
+chain. In the log: `unknown_token`, `expired`, `session_ended`, `invalid_token`.
 
 ### Logout: GET /oidc/session/end
 
@@ -582,7 +608,8 @@ page to a request that accepts HTML, as a browser's does, and the library's JSON
 the browser goes nowhere.
 
 Audit: `oidc.logout` (success; actor the user, resource `session`, `metadata.application` or
-null). Logging out with no session: application log only.
+null). Logging out with no session: application log only (`oidc.logout`, success, reason
+`no_session`).
 
 ## 5. Sign-in pages
 
@@ -888,6 +915,13 @@ else.
   `application.enable`, `application.revoke`, `audit.export`, and the `platform.*` names of
   section 8.
 - Pushing events to another system needs outbound calls. Not built; open.
+- As built (decision 104): the constant names each action with its chains (`organisation`,
+  `operator`, `log`), and `docs/events.md` has one table row per name. Each test file runs on a
+  fresh database, so `scripts/db-test.mjs` reads every organisation's chain and the operator
+  chain after each file and fails the run if an action is not in the catalogue on the chain it
+  was written to; test 28 checks its own file's chains and log lines, the document, and the
+  event names of the code's log lines. `audit.export` joins the constant with the export
+  (section 7).
 
 ## 10. Schema
 
@@ -899,6 +933,7 @@ New migrations only. No applied migration is edited.
 | `010_signing_keys.sql` | `signing_keys` |
 | `011_oidc_records.sql` | `oidc_records` and its functions |
 | `012_platform_audit.sql` | `platform_audit_events`, `platform_audit_chain_head`, triggers, `platform_audit_verify_chain()` |
+| `013_oidc_source_owner.sql` | `oidc_source_owner()`: whose a code or token is, by its hash, whether or not it still works, for the audit of a refused request (decision 104); `EXECUTE` for the runtime role |
 
 | Table | Tenant data | Row level security | Runtime role |
 |---|---|---|---|

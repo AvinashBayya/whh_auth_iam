@@ -13,6 +13,7 @@
 import type { Client } from "pg";
 import type { AppConfig } from "../../../../packages/core/src/config.ts";
 import { connectAsOwner } from "../db/tenant-db.ts";
+import type { OperatorAction, OrganisationAction } from "../audit/catalogue.ts";
 
 /** A refusal the operator can act on. `reason` goes into the failure event's metadata. */
 export class OperatorError extends Error {
@@ -26,8 +27,11 @@ export class OperatorError extends Error {
 
 export type OperatorDb = Client;
 
+/** A catalogue name (audit/catalogue.ts) written to the operator chain or an organisation's. */
+export type OperatorEventAction = OperatorAction | OrganisationAction;
+
 export type OperatorEvent = {
-  action: string;
+  action: OperatorEventAction;
   resourceType: string;
   resourceId?: string | null;
   metadata?: Record<string, unknown>;
@@ -49,7 +53,7 @@ export type FailureContext = {
 };
 
 export type CommandSpec = {
-  action: string;
+  action: OperatorEventAction;
   resourceType: string;
   /** "organisation": the event goes to the chain of the organisation the command names, if it exists. */
   chain: "platform" | "organisation";

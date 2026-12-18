@@ -14,13 +14,14 @@ import { renderSVG } from "uqr";
 import { z } from "zod";
 import type { AppConfig } from "../../../../packages/core/src/config.ts";
 import { findApplicationByKey } from "../db/oidc-records.ts";
+import { recordAudit } from "../db/tenant-db.ts";
 import type { FullMailer } from "../email/mailer.ts";
 import { confirmTotpEnrollment, startTotpEnrollment } from "../flows/enroll.ts";
 import { passwordLogin } from "../flows/login.ts";
 import { secondFactorLogin } from "../flows/mfa-login.ts";
 import { clearMfaCookieHeader, computeCsrfToken, mfaCookieHeader, parseCookie, sessionCookieHeader, verifyCsrfToken } from "../http/cookies.ts";
 import { HttpError } from "../http/errors.ts";
-import { requireAllowedOrigin, type FormCsrf } from "../http/guards.ts";
+import { auditWriteFailed, clientIp, clientUserAgent, requireAllowedOrigin, type FormCsrf } from "../http/guards.ts";
 import { emailSchema, mfaVerifyBodySchema, totpCodeSchema } from "../http/schemas.ts";
 import {
   enrollCodePage, enrollStartPage, errorPage, PAGE_HEADERS, recoveryCodesPage, secondFactorPage, signInPage, STYLESHEET,
@@ -109,7 +110,15 @@ export function signinRoutes(deps: SigninDeps) {
       return page(reply, 200, enrollStartPage({ uid, csrf, appName, askPassword: !session.passwordFresh }), cookies);
     }
     if (!session.usable) return signIn();
-    if (session.locked) return signIn(401, LOGIN_FAILED);
+    if (session.locked) {
+      // Condition 5: the generic failure on the sign-in page, and the organisation's event
+      // (section 4: oidc.authorize, reason locked).
+      await recordAudit(session.tenantId, {
+        actorUserId: session.userId, action: "oidc.authorize", resourceType: "application", resourceId: application.id,
+        outcome: "failure", ip: clientIp(req), userAgent: clientUserAgent(req), metadata: { application: clientId, reason: "locked" },
+      }).catch((err: unknown) => auditWriteFailed(req.log, "oidc.authorize", err));
+      return signIn(401, LOGIN_FAILED);
+    }
 
     // prompt=login, or max_age exceeded by the service session's sign-in (section 2.4: the
     // existing session is ignored). The library's own max_age reason is not used: it is also given
@@ -126,7 +135,8 @@ export function signinRoutes(deps: SigninDeps) {
       // The application or the request wants a second factor, and this user has none.
       return page(reply, 200, enrollStartPage({ uid, csrf, appName, askPassword: !session.passwordFresh }), cookies);
     }
-    return finish(req, reply, interaction, session, cookies);
+    // No password was asked in this flow unless the person signed in on these pages for it.
+    return finish(req, reply, interaction, session, cookies, !fresh);
   }
 
   /** Ends the interaction with an error, which the library sends to the application. */
@@ -137,7 +147,7 @@ export function signinRoutes(deps: SigninDeps) {
   }
 
   /** Ends the interaction: the person is signed in, and a first-party application is granted at once. */
-  async function finish(req: FastifyRequest, reply: FastifyReply, interaction: Interaction, session: ProductSession, cookies: string[]) {
+  async function finish(req: FastifyRequest, reply: FastifyReply, interaction: Interaction, session: ProductSession, cookies: string[], sso: boolean) {
     const clientId = String(interaction.params.client_id);
     const returnTo = await runWithOidcContext({ serviceSessionId: session.sessionId, productSession: session }, async () => {
       const existing = interaction.grantId ? await provider!.Grant.find(interaction.grantId) : undefined;
@@ -151,6 +161,8 @@ export function signinRoutes(deps: SigninDeps) {
       return provider!.interactionResult(req.raw, reply.raw, {
         login: { accountId: session.userId, ts: Math.floor(session.authTime.getTime() / 1000), amr, acr },
         consent: { grantId },
+        // Read back by the audit of the authorization (protocol-audit.ts); the library ignores it.
+        sso,
       }, { mergeWithLastSubmission: false });
     });
     if (cookies.length) reply.header("Set-Cookie", cookies);
