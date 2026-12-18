@@ -72,15 +72,18 @@ export function methodsOf(session: Pick<ProductSession, "authMethods">): { amr: 
 
 /**
  * RP-initiated logout (contract section 4): end the service session named by `rawToken`, whatever
- * its scope, with revoked_reason rp_logout. Every library record of that session stops working
- * with it (section 2.4). The audit event is written last, in the same transaction. Returns false
- * when there was no live session to end (application log only).
+ * its scope, with revoked_reason rp_logout, when it is a session of `userId` (the person the
+ * library signed out). Every library record of that session stops working with it (section 2.4).
+ * The audit event is written last, in the same transaction. Returns false when there was no such
+ * live session to end (application log only).
  */
 export async function endServiceSession(
   rawToken: string | undefined,
+  userId: string,
   details: { application: string | null; ip: string | null; userAgent: string | null },
 ): Promise<boolean> {
   const ended = await withAuth(rawToken, async (ctx, db) => {
+    if (ctx.userId !== userId) return false;
     const r = await db.query(
       "UPDATE sessions SET revoked_at = now(), revoked_reason = 'rp_logout' WHERE id = $1 AND tenant_id = $2 AND revoked_at IS NULL",
       [ctx.sessionId, ctx.tenantId],

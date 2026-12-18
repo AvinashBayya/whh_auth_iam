@@ -1158,3 +1158,30 @@ test("23. RP-initiated logout ends the service session; an unregistered post-log
   assert.equal(back.headers.location, `${WEB.postLogout}?state=s-none`);
   assert.doesNotMatch(String(back.headers["set-cookie"] ?? ""), new RegExp(`${cfg.session.cookieName}=;`));
 });
+
+test("another person signing in on the pages of a browser where someone is signed in: the first is signed out after a question, the second goes on", async () => {
+  const first = await newOrg(P, sentP, "acc-switch-a");
+  const second = await newOrg(P, sentP, "acc-switch-b");
+  const b = browser();
+  const firstSession = (await (async () => { await b.signIn(web(), who(first)); return whoAmI(P, b.jar.get("sid")!); })()).sessionId;
+
+  // prompt=login: the sign-in page; the second person signs in.
+  const { uid, page } = await b.interaction(web(), { prompt: "login" });
+  assert.equal(titleOf(page), "Sign in");
+  const signedIn = await b.post(`/interaction/${uid}/login`, { csrf: csrfOf(page), org: second.slug, email: second.ownerEmail, password: second.ownerPassword });
+  const secondSession = (await whoAmI(P, b.jar.get("sid")!)).sessionId;
+  assert.notEqual(secondSession, firstSession);
+
+  // The library asks for the first person's sign-out: a page with a button, no script.
+  const ask = await b.resume(signedIn);
+  assert.equal(ask.statusCode, 200, ask.body);
+  assert.equal(titleOf(ask), "Sign out");
+  assert.doesNotMatch(ask.body, /<script/i);
+  const confirmed = await b.post("/oidc/session/end/confirm", { xsrf: xsrfOf(ask), logout: "yes" });
+  assert.equal(confirmed.statusCode, 303, confirmed.body);
+  // Back to the authorization, which ends with a code for the second person.
+  const code = codeOf(await b.resume(confirmed), web());
+  assert.equal((await idOf(web(), code)).claims.sub, await userIdByEmail(second.tenantId, second.ownerEmail));
+  // The second person's service session was not ended by the first one's sign-out.
+  assert.equal((await whoAmI(P, b.jar.get("sid")!)).sessionId, secondSession);
+});

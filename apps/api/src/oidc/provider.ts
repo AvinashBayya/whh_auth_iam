@@ -250,17 +250,29 @@ export function createProvider({ config, signingKeys }: CreateProviderOptions): 
     }
   });
 
-  // Logout with no library session (decision 102): the library answers with a page that posts its
-  // own confirmation form by an inline script, which the pages' policy blocks (section 5.1), so the
-  // browser would stop on an empty page. It gets the sign-out confirmation page instead, with the
-  // library's own form, form token and address.
+  // Decisions 102 and 103. In two cases the library answers with a page that posts its sign-out
+  // form by an inline script, which the pages' policy blocks (section 5.1), so the browser would
+  // stop on an empty page: logout with no library session, and the end of a sign-in on the pages
+  // by someone other than the person the library session belongs to (it signs that person out
+  // first, then comes back). Each gets a page with the library's own form, form token and address
+  // and a button instead.
   provider.use(async (ctx, next) => {
     await next();
-    if (ctx.method !== "GET" || ctx.path !== OIDC_PATHS.end_session || ctx.status !== 200 || ctx.oidc?.session?.accountId) return;
+    if (ctx.method !== "GET" || ctx.status !== 200 || typeof ctx.body !== "string") return;
+    const logout = ctx.path === OIDC_PATHS.end_session && !ctx.oidc?.session?.accountId;
+    const otherPerson = ctx.path.startsWith(`${OIDC_PATHS.authorization}/`);
+    if (!logout && !otherPerson) return;
     const secret = (ctx.oidc?.session?.state as { secret?: unknown } | undefined)?.secret;
-    if (typeof secret !== "string") return;
-    const action = escapeHtml(ctx.oidc!.urlFor("end_session_confirm"));
-    await logoutSource(ctx as KoaContextWithOIDC, `<form id="op.logoutForm" method="post" action="${action}"><input type="hidden" name="xsrf" value="${escapeHtml(secret)}"/></form>`);
+    const action = ctx.oidc!.urlFor("end_session_confirm");
+    if (typeof secret !== "string" || !ctx.body.includes(`action="${action}"`)) return;
+    const form = `<form id="op.logoutForm" method="post" action="${escapeHtml(action)}"><input type="hidden" name="xsrf" value="${escapeHtml(secret)}"/></form>`;
+    if (logout) {
+      await logoutSource(ctx as KoaContextWithOIDC, form);
+      return;
+    }
+    pageHeaders(ctx as KoaContextWithOIDC);
+    ctx.type = "html";
+    ctx.body = renderPage("Sign out", `<p>Someone else is signed in to this browser. Sign them out to go on?</p>\n${form}\n<button type="submit" form="op.logoutForm" name="logout" value="yes">Sign out</button>`);
   });
   return provider;
 }

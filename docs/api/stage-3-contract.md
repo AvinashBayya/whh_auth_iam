@@ -570,10 +570,12 @@ RP-initiated logout. Parameters: `id_token_hint` (recommended), `client_id`,
 
 The library shows the sign-out confirmation page (section 5.6), also when this browser has no
 library session (decision 102). Confirming (`POST /oidc/session/end/confirm`, with the library's
-own form token) ends the library session and the service session of this browser's session
-cookie (`revoked_reason` `rp_logout`; the cookie is cleared), and with it every grant of that
-session (section 2.4), before the browser is sent to `post_logout_redirect_uri` with `state`, or
-to `/oidc/session/end/success` (the plain "you are signed out" page).
+own form token) ends the library session and, when this browser's session cookie names a
+service session of the person the library signed out, that service session
+(`revoked_reason` `rp_logout`; the cookie is cleared), and with it every grant of that session
+(section 2.4), before the browser is sent to `post_logout_redirect_uri` with `state`, or to
+`/oidc/session/end/success` (the plain "you are signed out" page). With no library session,
+nothing more ends (decision 103).
 
 Errors: an unregistered `post_logout_redirect_uri` or a bad `id_token_hint` is the plain error
 page to a request that accepts HTML, as a browser's does, and the library's JSON error otherwise;

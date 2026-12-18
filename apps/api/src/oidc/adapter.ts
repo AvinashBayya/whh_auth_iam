@@ -70,6 +70,9 @@ export function clientMetadata(app: NonNullable<Awaited<ReturnType<typeof findAp
 }
 
 /** The adapter class the library is given (`adapter` setting): `new Adapter(name)` per model. */
+/** The records issued from a grant. */
+const GRANT_ISSUED: ReadonlySet<string> = new Set(["AuthorizationCode", "AccessToken", "RefreshToken"]);
+
 export function makeAdapter(deps: AdapterDeps) {
   return class PgAdapter {
     readonly name: string;
@@ -98,7 +101,10 @@ export function makeAdapter(deps: AdapterDeps) {
       await oidcRecordUpsert({
         kind, idHash: sha256(id), payload: stored, expiresIn,
         uidHash: uid ? sha256(uid) : null,
-        grantHash: kind === "Grant" ? null : grantId ? sha256(grantId) : null,
+        // Only codes and tokens are a grant's: revoking it ends them (revokeByGrantId). An
+        // interaction also names a grant, the one it may add to, and must outlive its revocation
+        // (decision 103).
+        grantHash: GRANT_ISSUED.has(kind) && grantId ? sha256(grantId) : null,
         serviceSessionId: linksToSession ? deps.serviceSessionId() ?? null : null,
       });
     }

@@ -126,11 +126,14 @@ export function oidcRoutes({ config: cfg, provider, clock }: OidcRoutesOptions) 
       const owner = grantId ? await oidcGrantOwner(sha256(grantId)) : undefined;
       if (owner?.sessionId) await slideIdleExpiry(owner.tenantId, owner.sessionId);
     }
-    // Section 4: a confirmed RP-initiated logout ends the service session of this browser too,
-    // before the browser is sent on. Confirmed means the library accepted the form (its own form
-    // token) and ended its session: logout=yes and a redirect.
-    if (ctx.method === "POST" && ctx.path === `${OIDC_PATHS.end_session}/confirm` && ctx.status === 303 && ctx.oidc?.params?.logout) {
-      const ended = await endServiceSession(parseCookie(ctx.get("cookie") || undefined, cfg.session.cookieName), {
+    // Section 4: a confirmed RP-initiated logout ends this browser's service session too, before
+    // the browser is sent on. Confirmed means the library accepted the form (its own form token)
+    // and ended its session: logout=yes and a redirect. Only a session of the person the library
+    // signed out is ended (decision 103): when someone else has just signed in on the pages, the
+    // library signs the earlier person out, and the new person's session stays.
+    const accountId = ctx.oidc?.session?.accountId;
+    if (ctx.method === "POST" && ctx.path === `${OIDC_PATHS.end_session}/confirm` && ctx.status === 303 && ctx.oidc?.params?.logout && accountId) {
+      const ended = await endServiceSession(parseCookie(ctx.get("cookie") || undefined, cfg.session.cookieName), accountId, {
         application: ctx.oidc.client?.clientId ?? null,
         ip: ctx.ip || null,
         userAgent: ctx.get("user-agent").slice(0, 512) || null,
