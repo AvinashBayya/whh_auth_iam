@@ -3,6 +3,7 @@
 // follow it. Read through withAuth() and the guards' own rule (effectiveSession()), so a session
 // means the same here as on every JSON route.
 import { UNAUTHENTICATED, withAuth } from "../db/auth-context.ts";
+import { auditInTx } from "../db/tenant-db.ts";
 import { effectiveSession, isPasswordFresh } from "../http/guards.ts";
 import type { Clock } from "../security/clock.ts";
 
@@ -67,4 +68,29 @@ export function methodsOf(session: Pick<ProductSession, "authMethods">): { amr: 
   if (m.has("otp")) return { amr: ["pwd", "otp", "mfa"], acr: "urn:whh:acr:mfa" };
   if (m.has("recovery")) return { amr: ["pwd", "mfa"], acr: "urn:whh:acr:mfa" };
   return { amr: ["pwd"], acr: "urn:whh:acr:pwd" };
+}
+
+/**
+ * RP-initiated logout (contract section 4): end the service session named by `rawToken`, whatever
+ * its scope, with revoked_reason rp_logout. Every library record of that session stops working
+ * with it (section 2.4). The audit event is written last, in the same transaction. Returns false
+ * when there was no live session to end (application log only).
+ */
+export async function endServiceSession(
+  rawToken: string | undefined,
+  details: { application: string | null; ip: string | null; userAgent: string | null },
+): Promise<boolean> {
+  const ended = await withAuth(rawToken, async (ctx, db) => {
+    const r = await db.query(
+      "UPDATE sessions SET revoked_at = now(), revoked_reason = 'rp_logout' WHERE id = $1 AND tenant_id = $2 AND revoked_at IS NULL",
+      [ctx.sessionId, ctx.tenantId],
+    );
+    if (r.rowCount !== 1) return false;
+    await auditInTx(db, ctx.tenantId, {
+      actorUserId: ctx.userId, action: "oidc.logout", resourceType: "session", resourceId: ctx.sessionId,
+      outcome: "success", ip: details.ip, userAgent: details.userAgent, metadata: { application: details.application },
+    });
+    return true;
+  });
+  return ended === true;
 }

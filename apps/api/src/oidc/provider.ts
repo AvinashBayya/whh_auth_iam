@@ -249,5 +249,18 @@ export function createProvider({ config, signingKeys }: CreateProviderOptions): 
       (ctx.body as Record<string, unknown>).response_modes_supported = ["query"];
     }
   });
+
+  // Logout with no library session (decision 102): the library answers with a page that posts its
+  // own confirmation form by an inline script, which the pages' policy blocks (section 5.1), so the
+  // browser would stop on an empty page. It gets the sign-out confirmation page instead, with the
+  // library's own form, form token and address.
+  provider.use(async (ctx, next) => {
+    await next();
+    if (ctx.method !== "GET" || ctx.path !== OIDC_PATHS.end_session || ctx.status !== 200 || ctx.oidc?.session?.accountId) return;
+    const secret = (ctx.oidc?.session?.state as { secret?: unknown } | undefined)?.secret;
+    if (typeof secret !== "string") return;
+    const action = escapeHtml(ctx.oidc!.urlFor("end_session_confirm"));
+    await logoutSource(ctx as KoaContextWithOIDC, `<form id="op.logoutForm" method="post" action="${action}"><input type="hidden" name="xsrf" value="${escapeHtml(secret)}"/></form>`);
+  });
   return provider;
 }

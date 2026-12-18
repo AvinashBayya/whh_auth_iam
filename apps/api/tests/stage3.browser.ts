@@ -70,8 +70,10 @@ export class Browser {
     assert.equal(u.origin, this.issuer, `stays on the service: ${String(location)}`);
     return u.pathname + u.search;
   }
-  async get(url: string): Promise<Res> {
-    const res = await call(this.app, { method: "GET", url, headers: { host: new URL(this.issuer).host, cookie: this.jar.header(new URL(url, this.issuer).pathname) } });
+  async get(url: string, headers: Record<string, string> = {}): Promise<Res> {
+    const res = await call(this.app, {
+      method: "GET", url, headers: { host: new URL(this.issuer).host, cookie: this.jar.header(new URL(url, this.issuer).pathname), ...headers },
+    });
     this.jar.take(res);
     return res;
   }
@@ -126,6 +128,9 @@ export class Browser {
     return codeOf(res, c);
   }
 }
+
+/** What a browser sends when it follows a link: the library shows its error page only to a request that accepts HTML. */
+export const BROWSER_ACCEPT = { accept: "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8" };
 
 export const titleOf = (res: Res): string => /<title>([^<]*)<\/title>/.exec(res.body)?.[1] ?? "";
 export function csrfOf(res: Res): string {

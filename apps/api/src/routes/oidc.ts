@@ -19,8 +19,11 @@ import { sha256Hex } from "../http/guards.ts";
 import { errorPage, PAGE_HEADERS } from "../oidc/pages.ts";
 import { DISCOVERY_PATH, OIDC_PATHS } from "../oidc/provider.ts";
 import { runWithOidcContext, type OidcRequestContext } from "../oidc/request-context.ts";
-import { productSession } from "../oidc/service-session.ts";
-import { parseCookie } from "../http/cookies.ts";
+import { endServiceSession, productSession } from "../oidc/service-session.ts";
+import { clearSessionCookieHeader, parseCookie } from "../http/cookies.ts";
+import { slideIdleExpiry } from "../db/auth-context.ts";
+import { oidcGrantOwner } from "../db/oidc-records.ts";
+import { sha256 } from "../oidc/adapter.ts";
 import type { Clock } from "../security/clock.ts";
 
 /** The routes that reach the library, as "METHOD /path". */
@@ -115,6 +118,24 @@ export function oidcRoutes({ config: cfg, provider, clock }: OidcRoutesOptions) 
     await next();
     if (ctx.method === "POST" && ctx.path === OIDC_PATHS.token && ctx.status === 401) {
       await rateLimitHit(`oidc:client_auth_fail:ip:${sha256Hex(ctx.ip || "unknown")}`, CLIENT_AUTH_WINDOW_SECONDS, rl.oidcClientAuthFailsPerIp);
+    }
+    // Section 2.4: a successful refresh counts as activity on the service session its grant
+    // belongs to. The grant is the one the library loaded for this request.
+    if (ctx.method === "POST" && ctx.path === OIDC_PATHS.token && ctx.status === 200 && ctx.oidc?.params?.grant_type === "refresh_token") {
+      const grantId = ctx.oidc.entities.RefreshToken?.grantId;
+      const owner = grantId ? await oidcGrantOwner(sha256(grantId)) : undefined;
+      if (owner?.sessionId) await slideIdleExpiry(owner.tenantId, owner.sessionId);
+    }
+    // Section 4: a confirmed RP-initiated logout ends the service session of this browser too,
+    // before the browser is sent on. Confirmed means the library accepted the form (its own form
+    // token) and ended its session: logout=yes and a redirect.
+    if (ctx.method === "POST" && ctx.path === `${OIDC_PATHS.end_session}/confirm` && ctx.status === 303 && ctx.oidc?.params?.logout) {
+      const ended = await endServiceSession(parseCookie(ctx.get("cookie") || undefined, cfg.session.cookieName), {
+        application: ctx.oidc.client?.clientId ?? null,
+        ip: ctx.ip || null,
+        userAgent: ctx.get("user-agent").slice(0, 512) || null,
+      });
+      if (ended) ctx.append("Set-Cookie", clearSessionCookieHeader(cfg.session.cookieName));
     }
   });
   const callback = provider?.callback();

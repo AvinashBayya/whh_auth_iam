@@ -10,6 +10,8 @@
 // clock, the tests move stored timestamps; nothing sleeps.
 // Build item 7 (the tenant API for product roles): 17, and 18 as far as the next authorization
 // (the refresh comes with item 8).
+// Build item 8 (refresh and logout): 8 (its audit event comes with item 9), 18 completed, 22, 23,
+// and the refresh's effect on the service session's idle expiry.
 import { test, after, before } from "node:test";
 import assert from "node:assert/strict";
 import pg from "pg";
@@ -19,14 +21,14 @@ import { runAppCommand } from "../src/cli/applications.ts";
 import { runKeysCommand } from "../src/cli/keys.ts";
 import { pool } from "../src/db/tenant-db.ts";
 import { createDummyHash, loadBlocklist } from "../src/security/passwords.ts";
-import { addUser, createOrg, loginSession, testConfig, whoAmI, type Org, type SentMail } from "./helpers.ts";
+import { addUser, createOrg, json, loginSession, testConfig, whoAmI, type Org, type SentMail } from "./helpers.ts";
 import {
   advance, auditOf, closeApps, codeFor, colleague, countAudit, expectError, freshCode, hasAudit, makeApp, mfaLogin,
   orgWithEnrolledOwner, rows, sess, stepUp, userIdByEmail, userRow, wrongCode, type Shared,
 } from "./stage2.helpers.ts";
 import {
-  Browser, CODE_FAILED, csrfOf, codeOf, errorOf, LOGIN_FAILED, readIdToken, redeem, sha256, titleOf, tokensFor, userinfo,
-  VERIFIER, type Client, type Person,
+  Browser, BROWSER_ACCEPT, CODE_FAILED, csrfOf, codeOf, errorOf, LOGIN_FAILED, readIdToken, redeem, sha256, titleOf, tokenRequest as clientTokenRequest, tokensFor,
+  userinfo, VERIFIER, type Client, type Person, type Tokens,
 } from "./stage3.browser.ts";
 
 // The owner role on the test database: the operator commands' MIGRATION_DATABASE_URL.
@@ -927,4 +929,232 @@ test("18 (build item 7). a role change reaches the product at its next authoriza
   assert.equal((await put([])).statusCode, 200);
   assert.equal((await redeem(P as never, ISSUER, web(), issued)).json().error, "invalid_grant");
   assert.equal(errorOf(await b.authorize(web(), { prompt: "none" }), web()), "access_denied");
+});
+
+// ------------------------------------------------------------------------------------------
+// Build item 8: refresh and logout
+// ------------------------------------------------------------------------------------------
+
+/** offline_access needs prompt=consent (owner's decision before the build); no page for these applications. */
+const OFFLINE = { scope: "openid offline_access", prompt: "consent" };
+const refresh = (c: Client, refreshToken: string) =>
+  clientTokenRequest(P as never, ISSUER, c, { grant_type: "refresh_token", refresh_token: refreshToken });
+async function refreshed(c: Client, refreshToken: string): Promise<Tokens> {
+  const res = await refresh(c, refreshToken);
+  assert.equal(res.statusCode, 200, res.body);
+  return res.json() as Tokens;
+}
+async function refreshRefused(c: Client, refreshToken: string, what: string): Promise<void> {
+  const res = await refresh(c, refreshToken);
+  assert.equal(res.statusCode, 400, `${what}: ${res.body}`);
+  assert.equal(res.json().error, "invalid_grant", what);
+}
+const endSession = (params: Record<string, string>) => `/oidc/session/end?${new URLSearchParams(params)}`;
+const xsrfOf = (res: Awaited<ReturnType<Browser["get"]>>): string => {
+  const m = /<input type="hidden" name="xsrf" value="([^"]+)"\/>/.exec(res.body);
+  assert.ok(m, res.body);
+  return m[1]!;
+};
+
+test("8. refresh rotates; reuse of an old refresh token revokes the grant", async () => {
+  const b = browser();
+  // offline_access without prompt=consent: no refresh token.
+  const plain = await tokensFor(P as never, ISSUER, web(), await b.signIn(web(), who(one), { scope: "openid offline_access" }));
+  assert.equal(plain.refresh_token, undefined);
+  assert.doesNotMatch(plain.scope, /offline_access/);
+  // With prompt=consent: a refresh token, and no consent page (silent() fails on any page).
+  const first = await tokensFor(P as never, ISSUER, web(), await b.silent(web(), OFFLINE));
+  assert.ok(first.refresh_token);
+  assert.match(first.scope, /offline_access/);
+
+  // Another client cannot use it.
+  await refreshRefused(pub(), first.refresh_token, "another client");
+  // Each use gives a new refresh token, a new access token and a new ID token.
+  const second = await refreshed(web(), first.refresh_token);
+  assert.ok(second.refresh_token);
+  assert.notEqual(second.refresh_token, first.refresh_token);
+  assert.notEqual(second.access_token, first.access_token);
+  assert.equal((await readIdToken(P as never, ISSUER, second.id_token)).claims.sub, await userIdByEmail(one.tenantId, one.ownerEmail));
+  assert.equal((await userinfo(P as never, ISSUER, second.access_token)).statusCode, 200);
+
+  // The first one again: refused, and the whole grant with it.
+  await refreshRefused(web(), first.refresh_token, "reused");
+  await refreshRefused(web(), second.refresh_token!, "the newest refresh token of the revoked grant");
+  assert.equal((await userinfo(P as never, ISSUER, second.access_token)).statusCode, 401);
+  // The sign-in itself is not ended: the next authorization gets a new grant without a page.
+  const again = await tokensFor(P as never, ISSUER, web(), await b.silent(web(), OFFLINE));
+  assert.ok((await refreshed(web(), again.refresh_token!)).refresh_token);
+});
+
+test("18 (build item 8). a role change reaches the product at its next refresh; removing the last role makes the next refresh fail", async () => {
+  const { org, owner: o } = await orgWithEnrolledOwner(P, sentP, "acc-roles-refresh", { mfaRequired: false });
+  await runAppCommand(["enable", "--slug", org.slug, "--app", WEB.key], cfg);
+  const os = await mfaLogin(P, org.slug, o.email, o.password, o.secret);
+  const member = { org: org.slug, email: "member@acc-roles-refresh.test", password: "copper-meadow-violin-27" };
+  await addUser(P, sentP, os, org.slug, member.email, "member", member.password);
+  const memberId = await userIdByEmail(org.tenantId, member.email);
+  const webId = (await owner.query<{ id: string }>("SELECT id FROM applications WHERE key = $1", [WEB.key])).rows[0]!.id;
+  const put = async (roles: string[]) => assert.equal((await P.inject({
+    method: "PUT", url: `/users/${memberId}/applications/${webId}/roles`, headers: sess(os), payload: { roles },
+  })).statusCode, 200);
+
+  await put(["viewer"]);
+  const b = browser();
+  const tokens = await tokensFor(P as never, ISSUER, web(), await b.signIn(web(), member, OFFLINE));
+  assert.deepEqual((await readIdToken(P as never, ISSUER, tokens.id_token)).claims.roles, ["viewer"]);
+
+  await put(["editor", "viewer"]);
+  const next = await refreshed(web(), tokens.refresh_token!);
+  assert.deepEqual((await readIdToken(P as never, ISSUER, next.id_token)).claims.roles, ["editor", "viewer"]);
+  assert.deepEqual((await userinfo(P as never, ISSUER, next.access_token)).json().roles, ["editor", "viewer"]);
+
+  await put([]);
+  await refreshRefused(web(), next.refresh_token!, "no role left");
+  assert.equal((await userinfo(P as never, ISSUER, next.access_token)).statusCode, 401);
+});
+
+test("refresh (build item 8): the service session's idle expiry moves, at most once a minute, never beyond its absolute expiry", async () => {
+  const org = await newOrg(P, sentP, "acc-idle");
+  const b = browser();
+  let tokens = await tokensFor(P as never, ISSUER, web(), await b.signIn(web(), who(org), OFFLINE));
+  const sessionId = (await whoAmI(P, b.jar.get("sid")!)).sessionId;
+  type Times = { idle: Date; absolute: Date };
+  const times = async (): Promise<Times> => (await rows<Times>(org.tenantId,
+    "SELECT idle_expires_at AS idle, absolute_expires_at AS absolute FROM sessions WHERE id = $1", [sessionId]))[0]!;
+  // The library reads the system clock, so the session's stored times are moved.
+  const set = (sql: string) => asOwner(`UPDATE sessions SET ${sql} WHERE id = $1`, [sessionId], org.tenantId);
+
+  // Idle for five minutes, two minutes left: a refresh moves the idle expiry.
+  await set("last_seen_at = now() - interval '5 minutes', idle_expires_at = now() + interval '2 minutes'");
+  const before = await times();
+  tokens = await refreshed(web(), tokens.refresh_token!);
+  const moved = await times();
+  assert.ok(moved.idle.getTime() - before.idle.getTime() > 30 * 60_000, `${before.idle.toISOString()} -> ${moved.idle.toISOString()}`);
+
+  // At most once a minute: right after, another refresh moves nothing.
+  await set("idle_expires_at = now() + interval '2 minutes'");
+  const held = await times();
+  tokens = await refreshed(web(), tokens.refresh_token!);
+  assert.equal((await times()).idle.getTime(), held.idle.getTime());
+
+  // Never beyond the absolute expiry.
+  await set("last_seen_at = now() - interval '5 minutes', idle_expires_at = now() + interval '10 seconds', absolute_expires_at = now() + interval '40 seconds'");
+  tokens = await refreshed(web(), tokens.refresh_token!);
+  const capped = await times();
+  assert.equal(capped.idle.getTime(), capped.absolute.getTime());
+
+  // Past the absolute expiry the refresh token stops working with its session, whatever its own lifetime.
+  await set("idle_expires_at = now() - interval '1 second', absolute_expires_at = now() - interval '1 second'");
+  await refreshRefused(web(), tokens.refresh_token!, "past the session's absolute expiry");
+});
+
+test("22. logout, session revocation, password reset, an administrator's reset and a suspended organisation each end single sign-on at once and make the next refresh fail", async () => {
+  const { org, owner: o } = await orgWithEnrolledOwner(P, sentP, "acc-end", { mfaRequired: false });
+  await runAppCommand(["enable", "--slug", org.slug, "--app", WEB.key], cfg);
+  const os = await mfaLogin(P, org.slug, o.email, o.password, o.secret);
+  let n = 0;
+  /** A member signed in to WEB in a browser, with a refresh token. */
+  async function signedIn() {
+    n++;
+    const person = { org: org.slug, email: `p${n}@acc-end.test`, password: `river-stone-candle-${n}0${n}-lantern` };
+    await addUser(P, sentP, os, org.slug, person.email, "member", person.password);
+    await grant(org, person.email, WEB.key, ["viewer"]);
+    const b = browser();
+    const tokens = await tokensFor(P as never, ISSUER, web(), await b.signIn(web(), person, OFFLINE));
+    assert.ok(tokens.refresh_token);
+    return { person, b, tokens, s: await whoAmI(P, b.jar.get("sid")!), userId: await userIdByEmail(org.tenantId, person.email) };
+  }
+  async function ended(x: Awaited<ReturnType<typeof signedIn>>, what: string) {
+    await refreshRefused(web(), x.tokens.refresh_token!, what);
+    assert.equal((await userinfo(P as never, ISSUER, x.tokens.access_token)).statusCode, 401, what);
+    assert.equal(errorOf(await x.b.authorize(web(), { prompt: "none" }), web()), "login_required", what);
+  }
+
+  const a = await signedIn();
+  assert.equal((await P.inject({ method: "POST", url: "/auth/logout", headers: sess(a.s, false) })).statusCode, 204);
+  await ended(a, "logout");
+
+  const r = await signedIn();
+  const elsewhere = await loginSession(P, org.slug, r.person.email, r.person.password);
+  assert.equal((await P.inject({ method: "DELETE", url: `/me/sessions/${r.s.sessionId}`, headers: sess(elsewhere, false) })).statusCode, 204);
+  await ended(r, "session revoked");
+
+  const p = await signedIn();
+  assert.equal((await P.inject({ method: "POST", url: `/t/${org.slug}/auth/password/forgot`, headers: json, payload: { email: p.person.email } })).statusCode, 202);
+  const token = sentP.findLast((m) => m.kind === "password_reset" && m.to === p.person.email)?.token;
+  assert.ok(token);
+  const reset = await P.inject({ method: "POST", url: `/t/${org.slug}/auth/password/reset`, headers: json, payload: { token, password: "harbour-violet-compass-88" } });
+  assert.equal(reset.statusCode, 200, reset.body);
+  await ended(p, "password reset");
+
+  const m = await signedIn();
+  assert.equal((await stepUp(P, os, freshCode(o.secret))).statusCode, 200);
+  assert.equal((await P.inject({ method: "POST", url: `/users/${m.userId}/mfa/reset`, headers: sess(os, false) })).statusCode, 204);
+  await ended(m, "administrator's reset");
+
+  const z = await signedIn();
+  await asOwner("UPDATE tenants SET status = 'suspended' WHERE id = $1", [org.tenantId], org.tenantId);
+  await ended(z, "suspended organisation");
+});
+
+test("23. RP-initiated logout ends the service session; an unregistered post-logout address is refused", async () => {
+  const org = await newOrg(P, sentP, "acc-rp");
+  const b = browser();
+  let webTokens = await tokensFor(P as never, ISSUER, web(), await b.signIn(web(), who(org), OFFLINE));
+  const pubTokens = await tokensFor(P as never, ISSUER, pub(), await b.silent(pub(), OFFLINE));
+  const sessionId = (await whoAmI(P, b.jar.get("sid")!)).sessionId;
+
+  // An address not registered as a post-logout address of the application: the plain error page
+  // (to a request that accepts HTML; the library's JSON error otherwise), the browser goes nowhere,
+  // nothing ends.
+  for (const uri of [`${WEB.postLogout}/x`, "https://evil.example.test/bye", WEB.redirect, PUB.redirect]) {
+    const url = endSession({ id_token_hint: webTokens.id_token, post_logout_redirect_uri: uri, state: "s-bad" });
+    const bad = await b.get(url, BROWSER_ACCEPT);
+    assert.equal(bad.statusCode, 400, `${uri}: ${bad.body}`);
+    assert.equal(bad.headers.location, undefined);
+    assert.equal(titleOf(bad), "Sign-in error", `${String(bad.headers["content-type"])} ${bad.body}`);
+    assert.doesNotMatch(bad.body, /<form|evil/);
+    const asJson = await b.get(url);
+    assert.equal(asJson.statusCode, 400);
+    assert.equal(asJson.headers.location, undefined);
+    assert.equal(asJson.json().error, "invalid_request");
+  }
+  webTokens = await refreshed(web(), webTokens.refresh_token!);
+
+  // A confirmation without the library's form token: refused, nothing ends.
+  const page = await b.get(endSession({ id_token_hint: webTokens.id_token, post_logout_redirect_uri: WEB.postLogout, state: "s-23" }));
+  assert.equal(page.statusCode, 200, page.body);
+  assert.equal(titleOf(page), "Sign out");
+  assert.doesNotMatch(page.body, /<script/i);
+  assert.equal(page.headers["content-security-policy"], "default-src 'none'; style-src 'self'; img-src 'self'; base-uri 'none'; frame-ancestors 'none'");
+  const forged = await b.post("/oidc/session/end/confirm", { xsrf: "not-the-token", logout: "yes" });
+  assert.equal(forged.headers.location, undefined, forged.body);
+  webTokens = await refreshed(web(), webTokens.refresh_token!);
+
+  // Confirmed: the library session and the service session end, then the browser is sent back with state.
+  const done = await b.post("/oidc/session/end/confirm", { xsrf: xsrfOf(page), logout: "yes" });
+  assert.equal(done.statusCode, 303, done.body);
+  assert.equal(done.headers.location, `${WEB.postLogout}?state=s-23`);
+  assert.match(String(done.headers["set-cookie"]), new RegExp(`(^|,)\\s*${cfg.session.cookieName}=;`));
+  const row = (await rows<{ revoked_reason: string | null }>(org.tenantId, "SELECT revoked_reason FROM sessions WHERE id = $1", [sessionId]))[0]!;
+  assert.equal(row.revoked_reason, "rp_logout");
+  assert.ok(hasAudit(await auditOf(org.tenantId), "oidc.logout", "success", { application: WEB.key }));
+  // Every product of that session: no refresh, no userinfo, no single sign-on.
+  await refreshRefused(web(), webTokens.refresh_token!, "web after logout");
+  await refreshRefused(pub(), pubTokens.refresh_token!, "the other product after logout");
+  assert.equal((await userinfo(P as never, ISSUER, pubTokens.access_token)).statusCode, 401);
+  assert.equal(errorOf(await b.authorize(web(), { prompt: "none" }), web()), "login_required");
+
+  // No session in this browser: the same confirmation page, no script (the library's own would
+  // need one); confirming sends the browser back, and nothing else happens.
+  const fresh = browser();
+  const none = await fresh.get(endSession({ client_id: WEB.key, post_logout_redirect_uri: WEB.postLogout, state: "s-none" }));
+  assert.equal(none.statusCode, 200, none.body);
+  assert.equal(titleOf(none), "Sign out");
+  assert.doesNotMatch(none.body, /<script/i);
+  assert.equal(none.headers["content-security-policy"], page.headers["content-security-policy"]);
+  const back = await fresh.post("/oidc/session/end/confirm", { xsrf: xsrfOf(none), logout: "yes" });
+  assert.equal(back.statusCode, 303, back.body);
+  assert.equal(back.headers.location, `${WEB.postLogout}?state=s-none`);
+  assert.doesNotMatch(String(back.headers["set-cookie"] ?? ""), new RegExp(`${cfg.session.cookieName}=;`));
 });
