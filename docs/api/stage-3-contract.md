@@ -994,6 +994,11 @@ New migrations only. No applied migration is edited.
   with certified client libraries, reading `roles`, refreshing (`offline_access` with
   `prompt=consent`), signing out, and the mistakes to avoid (validating tokens by hand, trusting
   claims without checking the signature, keeping tokens in browser storage).
+  As built (decision 107): Node with `openid-client` 6 (the demo product's calls) and Python with
+  `pyoidc` (`oic` 1.7.0). Both code blocks were run once, unchanged, against the service on a real
+  port; they are not part of CI (CI has no Python; the demo product covers the Node calls). The
+  guide also covers `prompt=none` and its limit G-5 (section 16), the second-factor options, the
+  errors a product sees, and the rate limit on failed client authentication.
 
 ## 12. Acceptance tests
 
