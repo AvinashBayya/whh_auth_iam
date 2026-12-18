@@ -223,7 +223,10 @@ every product grant at once.
 | `email`, `email_verified` | with scope `email`; `email_verified` is `email_verified_at IS NOT NULL` | userinfo |
 | `name` | with scope `profile`, only if the data exists. Users have no name today, so it is never sent in stage 3 | userinfo |
 
-Plus the library's standard ID token claims (`iss`, `aud`, `exp`, `iat`, `nonce`, `at_hash`).
+Plus the library's standard ID token claims (`iss`, `aud`, `exp`, `iat`, `nonce`). As built
+(test 2): no `at_hash`. The library adds it only to an ID token sent from the authorization
+endpoint (implicit and hybrid responses, which are off); an ID token from the token endpoint
+does not need it (OpenID Connect Core 3.1.3.6). The section said `at_hash` and was corrected.
 Whether `email` and `email_verified` also appear in the ID token follows the library's default
 (`conformIdTokenClaims` on: they do not). **Verified at install.**
 
@@ -983,6 +986,9 @@ New migrations only. No applied migration is edited.
   `openid-client` (a development dependency only), validates the ID token, shows `sub`, the
   organisation, `roles`, `amr` and `acr`, refreshes, and signs out. The acceptance tests drive it
   end to end over HTTP with a cookie jar; no browser, because the pages have no JavaScript.
+  As built (decision 106): `openid-client` 6.9.1, pinned. By default it does not check an ID
+  token's signature when the token came straight from the token endpoint (it relies on TLS); the
+  demo turns that check on, and test 2 proves it runs.
 - `docs/integration/connect-a-product.md`, for a product developer new to OpenID Connect: what
   to ask the operator for, the settings, worked examples for a Node server and a Python server
   with certified client libraries, reading `roles`, refreshing (`offline_access` with
@@ -1038,6 +1044,14 @@ with the sections they check:
 Also: unit tests for the new sealing function (section 2.9), for redirect-address validation and
 for the export format; a test that no request is logged with its query string (decision A-3);
 `iam prune` deletes what section 8.1 lists and nothing else.
+
+As built (decision 106): tests 2 and 24, and the owner's Phase 1 decision on `offline_access`
+(a first-party product gets a refresh token with `prompt=consent` and sees no consent page), are
+in `apps/api/tests/stage3.demo.test.ts`. They need the service listening on a real port, which
+is its issuer, because the demo product's library talks to it over HTTP as any product does; the
+acceptance file reaches its service in-process at the fixed issuer `http://localhost:3000`. The
+export format's unit test (`apps/api/tests/unit/export-format.test.ts`, in `npm test`) checks
+lines that PostgreSQL wrote and hashed, with no database.
 
 ## 13. Choices made while writing this contract
 
