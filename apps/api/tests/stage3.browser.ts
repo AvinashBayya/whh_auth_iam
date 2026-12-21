@@ -2,12 +2,13 @@
 //
 // The browser is a cookie jar that keeps each cookie's path: the library's interaction cookies are
 // scoped to /interaction/{uid} and /oidc/auth/{uid}. The product redeems codes and reads ID
-// tokens. Reading an ID token here checks its signature against the published keys with Node's
-// own crypto: this is the test's view of a token, never the service's (rule 13). The demo product
-// (test 2) uses a certified client library instead.
+// tokens. Reading an ID token here checks it against the published keys with `jose`, a library,
+// never by hand (CLAUDE.md rule 3): this is the test's view of a token, never the service's. The
+// demo product (test 2) uses a certified client library.
 import assert from "node:assert/strict";
-import { createHash, createPublicKey, verify } from "node:crypto";
+import { createHash } from "node:crypto";
 import type { LightMyRequestResponse } from "fastify";
+import { createLocalJWKSet, jwtVerify, type JSONWebKeySet } from "jose";
 
 export type Res = LightMyRequestResponse;
 type App = { inject: (opts: never) => unknown };
@@ -204,16 +205,14 @@ export function userinfo(app: App, issuer: string, accessToken: string): Promise
   return call(app, { method: "GET", url: "/oidc/userinfo", headers: { host: new URL(issuer).host, authorization: `Bearer ${accessToken}` } });
 }
 
-/** The ID token's header and claims, after checking its signature against the published keys. */
+/**
+ * The ID token's key id and claims, checked by `jose` (CLAUDE.md rule 3: no token is checked by
+ * hand, in tests either): RS256 only, signed by a key the service publishes, from this issuer,
+ * not expired.
+ */
 export async function readIdToken(app: App, issuer: string, idToken: string): Promise<{ kid: string; claims: Record<string, unknown> }> {
-  const [h, p, s] = idToken.split(".");
-  assert.ok(h && p && s, "three parts");
-  const header = JSON.parse(Buffer.from(h, "base64url").toString("utf8")) as { alg: string; kid: string };
-  assert.equal(header.alg, "RS256");
-  const keys = ((await call(app, { method: "GET", url: "/oidc/jwks", headers: { host: new URL(issuer).host } })).json() as { keys: Array<Record<string, unknown>> }).keys;
-  const jwk = keys.find((k) => k.kid === header.kid);
-  assert.ok(jwk, "signed with a published key");
-  const key = createPublicKey({ key: jwk as never, format: "jwk" });
-  assert.ok(verify("RSA-SHA256", Buffer.from(`${h}.${p}`), key, Buffer.from(s, "base64url")), "the signature verifies");
-  return { kid: header.kid, claims: JSON.parse(Buffer.from(p, "base64url").toString("utf8")) as Record<string, unknown> };
+  const published = (await call(app, { method: "GET", url: "/oidc/jwks", headers: { host: new URL(issuer).host } })).json() as JSONWebKeySet;
+  const { payload, protectedHeader } = await jwtVerify(idToken, createLocalJWKSet(published), { algorithms: ["RS256"], issuer });
+  assert.ok(protectedHeader.kid, "signed with a named key");
+  return { kid: protectedHeader.kid, claims: payload as Record<string, unknown> };
 }

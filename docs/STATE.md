@@ -15,9 +15,9 @@ Last updated: 2026-12-21, Claude Opus 5.5 in Claude Code (VS Code extension).
 | Brief | `docs/prompts/stage-3-prompt.md` |
 | Phase | 2 (build) |
 | Branch | `stage-3` |
-| Last commit | The commit that adds this file: "docs: working state (docs/STATE.md) and AGENTS.md". Before it: `d0d8c78` docs: standing rules for every session (CLAUDE.md) and the roadmap |
+| Last commit | The commit that adds this version: "test(stage-3): readIdToken checks ID tokens with jose, pinned as a devDependency". Before it: `a1509b2` docs(CLAUDE.md): rule 7, where a new tenant table's isolation is tested |
 | Pushed? | No. `stage-3` has never been pushed; it is pushed after the commits listed under "Next step" |
-| Tests on last commit | `npm test` exit 0 (7 unit suites, no-outside-calls check on 55 files, type check). `npm run test:db` exit 0: 19 files, 226 of 226 tests, 5 SQL tests passed, catalogue check: 55 chain/action pairs, all in the catalogue |
+| Tests on last commit | `npm test` exit 0 (7 unit suites, no-outside-calls check on 55 files, type check). `npm run test:db` exit 0: 19 files, 227 of 227 tests, 5 SQL tests passed, catalogue check: 55 chain/action pairs, all in the catalogue |
 
 ## Phase 2 items
 
@@ -42,14 +42,11 @@ Acceptance tests passing: 36 of 36, none missing. Tests 2 and 24 are in `apps/ap
 
 Phase 2 is done. In order, each commit after both suites pass in full:
 
-1. CLAUDE.md rule 7: the owner's one-line wording (structural check in `rls_isolation.sql` plus
-   cross-organisation data checks in a SQL test file), committed on its own.
-2. `readIdToken` in `apps/api/tests/stage3.browser.ts` switched to `jose`, pinned as an exact
-   devDependency; a new test shows a token with a tampered signature is refused by the helper;
-   CLAUDE.md rule 3 gains "This applies to tests and test helpers too."
-3. `docs/STAGE-3-REPORT.md`, including which build items were not written test-first.
-4. Push `stage-3`, read the whole CI log.
-5. Phase 3: one independent reviewer agent with a fresh context, given only the repository and
+Done: CLAUDE.md rule 7 (`a1509b2`); `readIdToken` with `jose` and CLAUDE.md rule 3 (decision 110).
+
+1. `docs/STAGE-3-REPORT.md`, including which build items were not written test-first.
+2. Push `stage-3`, read the whole CI log.
+3. Phase 3: one independent reviewer agent with a fresh context, given only the repository and
    the instruction in the brief (`docs/prompts/stage-3-prompt.md`, "Phase 3: one independent
    review"). Fix Critical and High with a test each; record the rest with a proposal.
 
@@ -101,7 +98,9 @@ Given by the owner for Stage 3. They end when Stage 3 merges unless the owner sa
 - `stage3.browser.ts`: a form post sends the `Origin` a browser sends, `null` after a page with
   `Referrer-Policy: no-referrer` (decision 108).
 - `stage3.browser.ts`: `readIdToken` checks ID tokens with `jose`, pinned as an exact
-  devDependency (approved 2026-12-21; to be done as the next step).
+  devDependency (decision 110).
+- CLAUDE.md rule 7 wording, and rule 3's "This applies to tests and test helpers too": the
+  owner's own text.
 - Phase 1 decisions D-1 and D-2, and the M-3 option A, are listed under the conditions above.
 
 ## Known open items for this stage

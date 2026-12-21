@@ -21,7 +21,8 @@
 import { test, after, before } from "node:test";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { createPrivateKey } from "node:crypto";
+import { createPrivateKey, generateKeyPairSync } from "node:crypto";
+import { SignJWT } from "jose";
 import { createServer, type AddressInfo } from "node:net";
 import { mkdtemp, readdir, readFile, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -1684,6 +1685,27 @@ function refusedForm(res: Res, what: string): void {
 }
 const serviceSessionAlive = async (sid: string): Promise<boolean> =>
   (await P.inject({ method: "GET", url: "/me", headers: { cookie: `sid=${sid}` } })).statusCode === 200;
+
+test("the tests' ID token reader (readIdToken) accepts the service's ID token and refuses a changed signature or payload, another key's signature, and alg none", async () => {
+  const org = await newOrg(P, sentP, "acc-reader");
+  const tokens = await tokensFor(P as never, ISSUER, web(), await browser().signIn(web(), who(org)));
+  const good = await readIdToken(P as never, ISSUER, tokens.id_token);
+  assert.equal(good.claims.iss, ISSUER);
+  assert.equal(good.claims.aud, WEB.key);
+  const [h, p, s] = tokens.id_token.split(".") as [string, string, string];
+  // The signature changed on the way.
+  await assert.rejects(readIdToken(P as never, ISSUER, `${h}.${p}.${s.slice(0, -2)}${s.endsWith("AA") ? "BB" : "AA"}`), /signature/i);
+  // The claims changed under the service's signature.
+  const otherClaims = Buffer.from(JSON.stringify({ ...good.claims, sub: "someone-else" })).toString("base64url");
+  await assert.rejects(readIdToken(P as never, ISSUER, `${h}.${otherClaims}.${s}`), /signature/i);
+  // Signed with a key the service does not publish, under a key id it does.
+  const { privateKey } = generateKeyPairSync("rsa", { modulusLength: 2048 });
+  const forged = await new SignJWT(good.claims).setProtectedHeader({ alg: "RS256", kid: good.kid }).sign(privateKey);
+  await assert.rejects(readIdToken(P as never, ISSUER, forged), /signature/i);
+  // No signature at all.
+  const none = `${Buffer.from(JSON.stringify({ alg: "none", kid: good.kid })).toString("base64url")}.${p}.`;
+  await assert.rejects(readIdToken(P as never, ISSUER, none));
+});
 
 test("25. no page contains a script; every page has the page headers; every form post without a valid Origin or CSRF token is refused", async () => {
   const pages: Array<[string, Res]> = [];

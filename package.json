@@ -40,6 +40,7 @@
     "@types/nodemailer": "8.0.2",
     "@types/oidc-provider": "9.16.1",
     "@types/pg": "^8.11.10",
+    "jose": "6.3.1",
     "openid-client": "6.9.1",
     "typescript": "^5.7.0"
   }

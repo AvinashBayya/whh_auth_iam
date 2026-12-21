@@ -39,7 +39,8 @@ an earlier choice, look in `docs/DECISIONS.md`.
 2. Nothing secret is ever logged, returned (except where a contract says "shown once") or stored
    in audit metadata: passwords, codes, recovery codes, tokens, cookies, secrets, keys.
 3. No hand-written cryptography or protocol code. Use `packages/core`, `node:crypto`, and
-   certified libraries (`oidc-provider`). Never sign, parse or validate tokens by hand.
+   certified libraries (`oidc-provider`). Never sign, parse or validate tokens by hand. This
+   applies to tests and test helpers too.
 4. No switch, flag or setting that turns a security check off.
 5. No outbound network calls except SMTP through nodemailer. The no-outside-calls check must pass.
 6. Audit writes: success last in the transaction, failures after it. Counters outside the
