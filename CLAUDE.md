@@ -49,7 +49,8 @@ an earlier choice, look in `docs/DECISIONS.md`.
 
 7. Schema changes go in a new migration. Never edit an applied migration. Every new tenant table
    gets `tenant_id`, composite foreign keys, forced row level security, and coverage in
-   `db/tests/rls_isolation.sql`.
+   `db/tests/rls_isolation.sql`'s structural check plus cross-organisation data checks in a SQL
+   test file (`rls_isolation.sql` or the stage's own file, such as `stage3_tables.sql`).
 8. Write the test first and see it fail. Prove a test catches the fault by breaking the code
    once, then restore it.
 9. Never weaken, skip or delete an existing test. Before changing one, stop and ask the owner,
