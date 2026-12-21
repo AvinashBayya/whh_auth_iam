@@ -13,10 +13,10 @@ Last updated: 2026-12-21, Claude Opus 5.5 in Claude Code (VS Code extension).
 |---|---|
 | Stage | 3 — product sign-in, products and roles, event catalogue and export |
 | Brief | `docs/prompts/stage-3-prompt.md` |
-| Phase | 3 (independent review): done, no Critical or High; findings recorded (decision 112). The owner's check of owner-role code against row level security: done (decision 113) |
+| Phase | 3: done. Review: no Critical or High; findings recorded (decision 112). Owner-role code checked against row level security (decision 113). Pull request #3 open, waiting for the owner's review and merge |
 | Branch | `stage-3` |
-| Last commit | The commit that adds this version: "test(stage-3): operator test reads name the organisation; owner-role code checked against row level security". Before it: `07cab03` docs: Stage 3 phase 3, the independent review's findings recorded |
-| Pushed? | Up to `b47062b` when this version was written (CI run 50778974211: failed in the step "Same suite with a superuser owner", decision 111). `27d5cc9`, `07cab03` and this commit are pushed next |
+| Last commit | The commit that adds this version: "docs: Stage 3, CI and the pull request". Before it: `cbab9a1` test(stage-3): operator test reads name the organisation; owner-role code checked against row level security |
+| Pushed? | Up to `cbab9a1` when this version was written: CI run 50802567853 (push) and 50803396884 (the pull request, merged with `main`) passed every step, the superuser-owner step included. This commit is pushed next. Pull request: https://github.com/AvinashBayya/whh_auth_iam/pull/3 (`stage-3` to `main`) |
 | Tests on last commit | `npm test` exit 0 (7 unit suites, no-outside-calls check on 55 files, type check). `npm run test:db` exit 0: 19 files, 227 of 227 tests, 5 SQL tests passed, catalogue check: 55 chain/action pairs, all in the catalogue. The same with a superuser owner (as CI's step): exit 0, 227 of 227, 5 SQL tests, catalogue clean |
 
 ## Phase 2 items
@@ -40,14 +40,14 @@ Acceptance tests passing: 36 of 36, none missing. Tests 2 and 24 are in `apps/ap
 
 ## Next step
 
-Phase 3's review is done: no Critical or High, nothing to fix; the findings are recorded as G-6 to
-G-10 (decision 112, `docs/STAGE-3-REPORT.md`). The approved changes to `stage3.operator.test.ts`
-are made, and the owner-role check is recorded (decision 113).
+Stage 3 is complete and waits for the owner: pull request #3, `stage-3` to `main`. The agent
+never merges it. The report is `docs/STAGE-3-REPORT.md`.
 
-1. Push, and read the whole CI log of the pushed commit. Every step must pass, the superuser-owner
-   step included.
-2. Open the pull request from `stage-3` to `main` (never merged by the agent). Read the whole CI
-   log of its final commit, and add both to `docs/STAGE-3-REPORT.md` and this file.
+1. If CI fails on the pull request's latest commit, read the whole log, fix the cause with a test,
+   and tell the owner.
+2. If the owner asks for changes, make them on `stage-3`, under the rules and the approvals below.
+3. After the owner merges, the next work is the internal trial and stage 4a (`docs/ROADMAP.md`),
+   each under its own brief.
 
 ## Uncommitted work
 

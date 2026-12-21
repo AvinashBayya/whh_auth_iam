@@ -4,9 +4,9 @@ Date: 21 December 2026. Branch `stage-3`, from `main` at `174720d`. Run locally 
 Node 24.18.0, PostgreSQL 16.16 (`postgres:16` in Docker, port 5433). CI runs Node 22 and
 PostgreSQL 16 on Ubuntu.
 
-This report is written at the end of Phase 2 (the build). The Phase 3 review, its fixes, the CI
-run and the pull request are added to it as they happen; until then their sections say
-"pending".
+This report was written at the end of Phase 2 (the build). The Phase 3 review, the CI runs and
+the pull request were added as they happened. Pull request:
+https://github.com/AvinashBayya/whh_auth_iam/pull/3 (to `main`; not merged by the agent).
 
 ## Result
 
@@ -31,7 +31,7 @@ decisions 72 to 113. It is not merged.
 | `npm run test:db` with a superuser owner (as CI's step "Same suite with a superuser owner") | 227 of 227 pass, 19 files, five SQL tests, catalogue clean |
 | Real browser (headless Chrome, locally, not in CI) | Sign-in through the demo product and sign-out through the service's confirmation complete |
 | Phase 3 independent review | No Critical or High finding; 2 Medium, 3 Low, 2 informational, recorded (G-6 to G-10) |
-| CI on GitHub | Run 50778974211 on `b47062b`: failed in the superuser-owner step only (decision 111); see "CI" |
+| CI on GitHub | Run 50802567853 on `cbab9a1`: every step passed, the superuser-owner step included. The earlier run 50778974211 on `b47062b` failed in that step only (decisions 111, 113). See "CI" |
 
 Every number above is from runs made on 21 December 2026, on the commit that adds this line,
 which has all the code and tests. Nothing is reported as passing that was not run.
@@ -272,14 +272,43 @@ function was checked for the same pattern (decision 113):
 
 ## CI
 
-Run 50778974211 on `b47062b` (pushed 21 December 2026). Read in full. Every step passed except
-"Same suite with a superuser owner", which failed on two tests of `stage3.operator.test.ts`:
+**Run 50802567853 on `cbab9a1`** (pushed 21 December 2026; Node 22.24.0, `postgres:16`, Ubuntu
+26.04). Read in full. **Every step passed:**
+
+- Unit tests (7 suites), the no-outside-calls check (55 files, 8 runtime dependencies), and the
+  type check.
+- All 19 files with the non-superuser owner: 227 of 227, the five SQL tests, catalogue check
+  clean (55 pairs).
+- The Stage 1 and Stage 2 acceptance files on their own: 23 and 28 pass.
+- "Same suite with a superuser owner": 227 of 227, the five SQL tests, catalogue check clean.
+- The migration by an owner that did not create the runtime role: warns and applies `001` to
+  `013`.
+- `npm ci` and `npm audit`: 0 vulnerabilities.
+
+The only warning in the test steps is `NODE_TLS_REJECT_UNAUTHORIZED`, set on purpose by a Stage 2
+test to prove that a bad certificate is still refused. The database's own log has no FATAL or
+PANIC line. Its errors are the ones the tests cause on purpose:
+
+- deadlocks that a test raises itself;
+- a malformed id, and a division by zero injected into the owner-recovery runbook tests;
+- the runtime role refused on `platform_audit_events`, `signing_keys` and `applications`;
+- the Stage 1 "slug already taken" signup;
+- the migration warning above.
+
+**Run 50803396884, the pull request's run**, on `d74f963`: GitHub's merge of `cbab9a1` into
+`main` at `174720d`. Read in full; every step passed, with the same results as above (227 of
+227 under each owner role) and the same deliberate database errors. The CI of the commit that
+adds this paragraph is shown on the pull request.
+
+**Earlier: run 50778974211 on `b47062b`.** Read in full. Every step passed except "Same suite
+with a superuser owner", which failed on two tests of `stage3.operator.test.ts`:
 
 - `iam app role remove` counted removed assignments by relying on row level security, which a
   superuser owner bypasses (metadata said 4 where 2 were removed). Fixed in `27d5cc9`
   (decision 111).
-- The same test's own counts, and a call of `audit_verify_chain()` made as the owner, rely on row
-  level security too. Changing them needs the owner's approval; until then that step fails.
+- The same test's own counts, and a call of `audit_verify_chain()` made as the owner, relied on
+  row level security too. They were changed with the owner's approval in `cbab9a1`
+  (decision 113).
 
 The other steps: unit tests, the no-outside-calls check and the type check; all 19 files with the
 non-superuser owner (227 of 227) and the five SQL tests; the Stage 1 and Stage 2 acceptance files
