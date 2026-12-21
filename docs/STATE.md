@@ -13,10 +13,10 @@ Last updated: 2026-12-21, Claude Opus 5.5 in Claude Code (VS Code extension).
 |---|---|
 | Stage | 3 — product sign-in, products and roles, event catalogue and export |
 | Brief | `docs/prompts/stage-3-prompt.md` |
-| Phase | 2 (build) |
+| Phase | 3 (independent review), started; the reviewer is running |
 | Branch | `stage-3` |
-| Last commit | The commit that adds this version: "docs: Stage 3 report at the end of phase 2". Before it: `2a61537` test(stage-3): readIdToken checks ID tokens with jose, pinned as a devDependency |
-| Pushed? | No. `stage-3` has never been pushed; it is pushed after the commits listed under "Next step" |
+| Last commit | The commit that adds this version: "fix(stage-3): iam app role remove counts each organisation's assignments by tenant_id". Before it: `b47062b` docs: Stage 3 report at the end of phase 2 |
+| Pushed? | Yes, up to `b47062b` (CI run 50778974211: failed in the step "Same suite with a superuser owner", decision 111). Later commits not yet pushed |
 | Tests on last commit | `npm test` exit 0 (7 unit suites, no-outside-calls check on 55 files, type check). `npm run test:db` exit 0: 19 files, 227 of 227 tests, 5 SQL tests passed, catalogue check: 55 chain/action pairs, all in the catalogue |
 
 ## Phase 2 items
@@ -40,16 +40,18 @@ Acceptance tests passing: 36 of 36, none missing. Tests 2 and 24 are in `apps/ap
 
 ## Next step
 
-Phase 2 is done. In order, each commit after both suites pass in full:
+Phase 2 is done and reported (`docs/STAGE-3-REPORT.md`). Phase 3 has started: one independent
+reviewer, fresh context, its own git worktree, given only the repository and the brief's
+instruction. While it runs, do not run tests on the local database `iam_test` (it uses it); use
+`TEST_DB=<another name>` for local runs.
 
-Done: CLAUDE.md rule 7 (`a1509b2`); `readIdToken` with `jose` and CLAUDE.md rule 3 (`2a61537`,
-decision 110); `docs/STAGE-3-REPORT.md` at the end of phase 2 (its phase 3, CI and pull request
-sections say "pending").
-
-1. Push `stage-3`, read the whole CI log, and add the result to the report.
-2. Phase 3: one independent reviewer agent with a fresh context, given only the repository and
-   the instruction in the brief (`docs/prompts/stage-3-prompt.md`, "Phase 3: one independent
-   review"). Fix Critical and High with a test each; record the rest with a proposal.
+1. When the owner answers the question below: make the two test changes in
+   `stage3.operator.test.ts` (or not), run both suites in full, commit, push, read the whole CI
+   log.
+2. When the reviewer reports: fix Critical and High with a test each; record every other finding
+   with a proposal and do not fix it. Add the review to `docs/STAGE-3-REPORT.md`.
+3. Then the pull request from `stage-3` to `main` (never merged by the agent), and the whole CI
+   log of its final commit.
 
 ## Uncommitted work
 
@@ -57,7 +59,11 @@ None. `docs/prompts/` is the owner's brief folder and is never committed.
 
 ## Waiting for the owner
 
-None.
+- CI's superuser-owner step fails on two tests in `stage3.operator.test.ts` that read
+  organisation tables as the owner role and rely on row level security (decision 111). Proposed:
+  name the organisation (`tenant_id = $n`) in the role test's counts, and call
+  `audit_verify_chain()` through the runtime role, as earlier stages' tests do. Not done: changing
+  an existing test needs the owner's approval.
 
 ## Approvals in force
 

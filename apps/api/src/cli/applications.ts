@@ -101,10 +101,12 @@ async function storeAddresses(db: OperatorDb, applicationId: string, kind: "logi
 /** Assignments of `applicationId` (optionally one role key), counted in every organisation. */
 async function countAssignments(db: OperatorDb, applicationId: string, roleKey?: string): Promise<number> {
   let n = 0;
-  await forEachTenant(db, async () => {
+  // Each organisation's rows, named by tenant_id: row level security does not limit an owner role
+  // that bypasses it (a superuser), and then every organisation would be counted every time.
+  await forEachTenant(db, async (tenantId) => {
     const r = await db.query<{ n: number }>(
-      `SELECT count(*)::int AS n FROM user_application_roles WHERE application_id = $1 ${roleKey ? "AND role_key = $2" : ""}`,
-      roleKey ? [applicationId, roleKey] : [applicationId]);
+      `SELECT count(*)::int AS n FROM user_application_roles WHERE tenant_id = $1 AND application_id = $2 ${roleKey ? "AND role_key = $3" : ""}`,
+      roleKey ? [tenantId, applicationId, roleKey] : [tenantId, applicationId]);
     n += r.rows[0]!.n;
   });
   return n;
