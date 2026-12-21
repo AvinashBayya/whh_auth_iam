@@ -9,7 +9,10 @@ export const PAGE_HEADERS: Readonly<Record<string, string>> = Object.freeze({
   "Content-Security-Policy": "default-src 'none'; style-src 'self'; img-src 'self'; base-uri 'none'; frame-ancestors 'none'",
   "Cache-Control": "no-store",
   "X-Content-Type-Options": "nosniff",
-  "Referrer-Policy": "no-referrer",
+  // Not no-referrer: under it a browser sends `Origin: null` with every form post (Fetch standard,
+  // "append a request `Origin` header"), and every page post must carry the service's origin.
+  // same-origin still sends nothing to any other site (decision 108).
+  "Referrer-Policy": "same-origin",
 });
 
 const ESCAPES: Readonly<Record<string, string>> = { "&": "&amp;", "<": "&lt;", ">": "&gt;", "\"": "&quot;", "'": "&#39;" };

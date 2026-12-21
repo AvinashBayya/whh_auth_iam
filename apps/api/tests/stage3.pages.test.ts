@@ -156,7 +156,7 @@ function isPage(res: Res, status: number, title: string): void {
   assert.equal(res.headers["content-security-policy"], PAGE_CSP);
   assert.equal(res.headers["cache-control"], "no-store");
   assert.equal(res.headers["x-content-type-options"], "nosniff");
-  assert.equal(res.headers["referrer-policy"], "no-referrer");
+  assert.equal(res.headers["referrer-policy"], "same-origin");
   assert.equal(titleOf(res), title);
   assert.doesNotMatch(res.body, /<script|javascript:|\son[a-z]+=/i);
   assert.match(res.body, /<link rel="stylesheet" href="\/signin\/style.css">/);

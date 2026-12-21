@@ -622,9 +622,13 @@ null). Logging out with no session: application log only (`oidc.logout`, success
   `GET /signin/style.css`.
 - Headers: `Content-Security-Policy: default-src 'none'; style-src 'self'; img-src 'self';
   base-uri 'none'; frame-ancestors 'none'`, `Cache-Control: no-store`,
-  `X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer`. There is no `form-action`
+  `X-Content-Type-Options: nosniff`, `Referrer-Policy: same-origin`. There is no `form-action`
   directive: browsers apply it to the redirect that follows a form post, which would stop the
   return to the product.
+  Corrected (decision 108): this section said `no-referrer`. Under that policy a browser sends
+  `Origin: null` with every form post (Fetch standard), so the `Origin` check below refused every
+  page post from a real browser; seen in headless Chrome. `same-origin` sends the service's own
+  origin on its own forms and still sends nothing to any other site.
 - Every value shown is HTML-escaped by one function: organisation and application names, email
   addresses, error text, and every request parameter.
 - **CSRF (decision A-6).** Every form carries a hidden field `csrf`. Its value is the stage 1 CSRF

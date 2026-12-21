@@ -59,6 +59,8 @@ export class Browser {
   readonly jar = new Jar();
   private readonly app: App;
   private readonly issuer: string;
+  /** The Referrer-Policy of the page the browser is on: the last answer that was not a redirect. */
+  private pagePolicy: string | undefined;
   constructor(app: App, issuer: string) {
     this.app = app;
     this.issuer = issuer;
@@ -74,20 +76,34 @@ export class Browser {
     const res = await call(this.app, {
       method: "GET", url, headers: { host: new URL(this.issuer).host, cookie: this.jar.header(new URL(url, this.issuer).pathname), ...headers },
     });
-    this.jar.take(res);
+    this.seen(res);
     return res;
   }
+  /**
+   * A form posted from the page the browser is on. Its Origin header is what a browser sends
+   * (Fetch standard, "append a request `Origin` header", as Chrome does): `null` when that page
+   * said `Referrer-Policy: no-referrer`, the page's own origin otherwise (every form here posts
+   * to the service itself, over the same scheme).
+   */
   async post(url: string, form: Record<string, string>, headers: Record<string, string> = {}): Promise<Res> {
+    const origin = this.pagePolicy?.split(",").map((p) => p.trim().toLowerCase()).at(-1) === "no-referrer" ? "null" : this.issuer;
     const res = await call(this.app, {
       method: "POST", url,
       headers: {
-        host: new URL(this.issuer).host, origin: this.issuer, "content-type": "application/x-www-form-urlencoded",
+        host: new URL(this.issuer).host, origin, "content-type": "application/x-www-form-urlencoded",
         cookie: this.jar.header(url), ...headers,
       },
       payload: new URLSearchParams(form).toString(),
     });
-    this.jar.take(res);
+    this.seen(res);
     return res;
+  }
+  private seen(res: Res): void {
+    this.jar.take(res);
+    if (res.statusCode < 300 || res.statusCode >= 400) {
+      const policy = res.headers["referrer-policy"];
+      this.pagePolicy = policy === undefined ? undefined : String(policy);
+    }
   }
 
   authUrl(c: Client, over: Record<string, string> = {}): string {

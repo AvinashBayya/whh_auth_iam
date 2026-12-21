@@ -139,7 +139,7 @@ test("every library address answers with the service's headers; the library's pa
   const page = await A.inject({ method: "GET", url: authUrl({ client_id: "no-such-app" }), headers: HOST });
   assert.equal(page.statusCode, 400);
   assert.equal(page.headers["content-security-policy"], "default-src 'none'; style-src 'self'; img-src 'self'; base-uri 'none'; frame-ancestors 'none'");
-  assert.equal(page.headers["referrer-policy"], "no-referrer");
+  assert.equal(page.headers["referrer-policy"], "same-origin");
   assert.equal(page.headers["cache-control"], "no-store");
   assert.doesNotMatch(page.body, /<script|https?:\/\//i, "no script and no outside resource");
 });
