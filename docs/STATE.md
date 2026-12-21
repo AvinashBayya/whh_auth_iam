@@ -13,11 +13,11 @@ Last updated: 2026-12-21, Claude Opus 5.5 in Claude Code (VS Code extension).
 |---|---|
 | Stage | 3 — product sign-in, products and roles, event catalogue and export |
 | Brief | `docs/prompts/stage-3-prompt.md` |
-| Phase | 3 (independent review): done, no Critical or High; findings recorded (decision 112) |
+| Phase | 3 (independent review): done, no Critical or High; findings recorded (decision 112). The owner's check of owner-role code against row level security: done (decision 113) |
 | Branch | `stage-3` |
-| Last commit | The commit that adds this version: "docs: Stage 3 phase 3, the independent review's findings recorded". Before it: `27d5cc9` fix(stage-3): iam app role remove counts each organisation's assignments by tenant_id |
-| Pushed? | Yes, up to `b47062b` (CI run 50778974211: failed in the step "Same suite with a superuser owner", decision 111). Later commits not yet pushed |
-| Tests on last commit | `npm test` exit 0 (7 unit suites, no-outside-calls check on 55 files, type check). `npm run test:db` exit 0: 19 files, 227 of 227 tests, 5 SQL tests passed, catalogue check: 55 chain/action pairs, all in the catalogue |
+| Last commit | The commit that adds this version: "test(stage-3): operator test reads name the organisation; owner-role code checked against row level security". Before it: `07cab03` docs: Stage 3 phase 3, the independent review's findings recorded |
+| Pushed? | Up to `b47062b` when this version was written (CI run 50778974211: failed in the step "Same suite with a superuser owner", decision 111). `27d5cc9`, `07cab03` and this commit are pushed next |
+| Tests on last commit | `npm test` exit 0 (7 unit suites, no-outside-calls check on 55 files, type check). `npm run test:db` exit 0: 19 files, 227 of 227 tests, 5 SQL tests passed, catalogue check: 55 chain/action pairs, all in the catalogue. The same with a superuser owner (as CI's step): exit 0, 227 of 227, 5 SQL tests, catalogue clean |
 
 ## Phase 2 items
 
@@ -41,13 +41,13 @@ Acceptance tests passing: 36 of 36, none missing. Tests 2 and 24 are in `apps/ap
 ## Next step
 
 Phase 3's review is done: no Critical or High, nothing to fix; the findings are recorded as G-6 to
-G-10 (decision 112, `docs/STAGE-3-REPORT.md`).
+G-10 (decision 112, `docs/STAGE-3-REPORT.md`). The approved changes to `stage3.operator.test.ts`
+are made, and the owner-role check is recorded (decision 113).
 
-1. When the owner answers the question below: make the two test changes in
-   `stage3.operator.test.ts` (or not), run both suites in full, commit, push, and read the whole
-   CI log of the pushed commit.
-2. Then the pull request from `stage-3` to `main` (never merged by the agent), and the whole CI
-   log of its final commit; add both to `docs/STAGE-3-REPORT.md`.
+1. Push, and read the whole CI log of the pushed commit. Every step must pass, the superuser-owner
+   step included.
+2. Open the pull request from `stage-3` to `main` (never merged by the agent). Read the whole CI
+   log of its final commit, and add both to `docs/STAGE-3-REPORT.md` and this file.
 
 ## Uncommitted work
 
@@ -55,11 +55,7 @@ None. `docs/prompts/` is the owner's brief folder and is never committed. `.clau
 
 ## Waiting for the owner
 
-- CI's superuser-owner step fails on two tests in `stage3.operator.test.ts` that read
-  organisation tables as the owner role and rely on row level security (decision 111). Proposed:
-  name the organisation (`tenant_id = $n`) in the role test's counts, and call
-  `audit_verify_chain()` through the runtime role, as earlier stages' tests do. Not done: changing
-  an existing test needs the owner's approval.
+Nothing.
 
 ## Approvals in force
 
@@ -73,7 +69,11 @@ Given by the owner for Stage 3. They end when Stage 3 merges unless the owner sa
 2. Where an existing test writes a made-up audit action name only to have a row, it may be
    replaced with a real catalogue name, provided the assertions are unchanged. Name each such
    change in the report. Never exempt a file from the catalogue check.
-3. Any other change to an existing test needs the owner's approval first.
+3. An existing test's database read may be changed to name the organisation explicitly
+   (`tenant_id = $n`) instead of relying on row level security, provided every assertion stays
+   the same or becomes stricter. Name each such change in the report. (Given after decision 113;
+   for the rest of Stage 3.)
+4. Any other change to an existing test needs the owner's approval first.
 
 **Conditions attached to earlier approvals (must stay true)**
 
@@ -104,6 +104,11 @@ Given by the owner for Stage 3. They end when Stage 3 merges unless the owner sa
   devDependency (decision 110).
 - CLAUDE.md rule 7 wording, and rule 3's "This applies to tests and test helpers too": the
   owner's own text.
+- `stage3.operator.test.ts`: the role test's counts (`user_application_roles`,
+  `application_entitlements`) name the organisation, and the chain test calls
+  `audit_verify_chain()` through the runtime role (decisions 111, 113).
+- `stage3.operator.test.ts`: `orgEvents()` and the prune test's audit and remaining-row counts
+  name the organisation (decision 113).
 - Phase 1 decisions D-1 and D-2, and the M-3 option A, are listed under the conditions above.
 
 ## Known open items for this stage
@@ -112,6 +117,8 @@ Given by the owner for Stage 3. They end when Stage 3 merges unless the owner sa
 - G-6 to G-10, the independent review's findings F1 to F5 (two Medium, three Low): contract
   section 16, decision 112.
 - G-5 is also explained to product developers in `docs/integration/connect-a-product.md`.
+- A production install must never run the service or the operator commands as a database
+  superuser: the owner's decision, for stage 6, with a proposal (decision 113).
 - The library keeps the sign-out form token in its session record (`state.secret`) while the
   question is open: decision 109.
 - The audit export's hash has no key, so a file rewritten from a line onwards, or cut short at

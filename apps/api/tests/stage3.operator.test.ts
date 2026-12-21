@@ -14,7 +14,7 @@ import { runAppCommand } from "../src/cli/applications.ts";
 import { runKeysCommand } from "../src/cli/keys.ts";
 import { OperatorError } from "../src/cli/operator.ts";
 import { runPruneCommand } from "../src/cli/prune.ts";
-import { pool } from "../src/db/tenant-db.ts";
+import { pool, withTenant } from "../src/db/tenant-db.ts";
 import { makeTestEnv, testConfig } from "./helpers.ts";
 
 const ROOT = path.join(path.dirname(fileURLToPath(import.meta.url)), "..", "..", "..");
@@ -50,8 +50,11 @@ async function q<T extends pg.QueryResultRow = Record<string, unknown>>(sql: str
 type PEvent = { chain_seq: string; action: string; outcome: string; resource_id: string | null; metadata: Record<string, unknown> };
 const platformEvents = () => q<PEvent>("SELECT chain_seq, action, outcome, resource_id, metadata FROM platform_audit_events ORDER BY chain_seq");
 const lastPlatformEvent = async () => (await platformEvents()).at(-1)!;
+// Names the organisation: an owner role that bypasses row level security (a superuser) would
+// otherwise read every organisation's events.
 const orgEvents = (tenantId: string) =>
-  q<PEvent & { actor_user_id: string | null }>("SELECT chain_seq, action, outcome, resource_id, metadata, actor_user_id FROM audit_events ORDER BY chain_seq", [], tenantId);
+  q<PEvent & { actor_user_id: string | null }>(
+    "SELECT chain_seq, action, outcome, resource_id, metadata, actor_user_id FROM audit_events WHERE tenant_id = $1 ORDER BY chain_seq", [tenantId], tenantId);
 
 const app = (...argv: string[]) => runAppCommand(argv, cfg);
 const keys = (...argv: string[]) => runKeysCommand(argv, cfg);
@@ -275,8 +278,11 @@ test("app role add/remove and enable/revoke: removing a key or revoking an entit
         [org.id, u, crm!.id, i === 0 ? "staff" : "partner"], org.id);
     }
   }
+  // Each count names the organisation: an owner role that bypasses row level security (a
+  // superuser) would otherwise see every organisation's rows.
   const count = async (org: { id: string }, role?: string) => (await q(
-    `SELECT 1 FROM user_application_roles WHERE application_id = $1 ${role ? "AND role_key = $2" : ""}`, role ? [crm!.id, role] : [crm!.id], org.id)).length;
+    `SELECT 1 FROM user_application_roles WHERE tenant_id = $1 AND application_id = $2 ${role ? "AND role_key = $3" : ""}`,
+    role ? [org.id, crm!.id, role] : [org.id, crm!.id], org.id)).length;
 
   const { event: removed } = await oneEvent(() => app("role", "remove", "--app", "crm", "--role", "staff"));
   assert.deepEqual(removed.metadata, { application: "crm", role: "staff", assignments_removed: 2 });
@@ -286,8 +292,8 @@ test("app role add/remove and enable/revoke: removing a key or revoking an entit
   assert.equal(revoked.action, "application.revoke");
   assert.deepEqual(revoked.metadata, { via: "operator", application: "crm", assignments_removed: 1, was_enabled: true });
   assert.deepEqual([await count(orgA), await count(orgB)], [0, 1], "only that organisation's assignments go");
-  assert.equal((await q("SELECT 1 FROM application_entitlements", [], orgA.id)).length, 0);
-  assert.equal((await q("SELECT 1 FROM application_entitlements", [], orgB.id)).length, 1);
+  assert.equal((await q("SELECT 1 FROM application_entitlements WHERE tenant_id = $1", [orgA.id], orgA.id)).length, 0);
+  assert.equal((await q("SELECT 1 FROM application_entitlements WHERE tenant_id = $1", [orgB.id], orgB.id)).length, 1);
 });
 
 test("app disable: the application's records stop at once; other applications' records stay", async () => {
@@ -419,7 +425,7 @@ test("iam prune: deletes what section 8.1 lists, one hour after it stopped being
   await q("SELECT oidc_record_upsert('Interaction', $1, '{}', -1800, NULL, NULL, NULL)", [hash(`${tag}-30m`)]);
   await q("SELECT oidc_record_upsert('Interaction', $1, '{}', -7200, NULL, NULL, NULL)", [hash(`${tag}-2h`)]);
   await q("INSERT INTO audit_events (tenant_id, action, resource_type, outcome) VALUES ($1, 'auth.logout', 'test', 'success')", [org.id], org.id);
-  const auditBefore = (await q("SELECT 1 FROM audit_events", [], org.id)).length;
+  const auditBefore = (await q("SELECT 1 FROM audit_events WHERE tenant_id = $1", [org.id], org.id)).length;
   const platformBefore = (await platformEvents()).length;
 
   // Everything that already existed in the database before this test is counted as well, so the
@@ -448,16 +454,16 @@ test("iam prune: deletes what section 8.1 lists, one hour after it stopped being
   assert.deepEqual((await q<{ user_agent: string }>("SELECT user_agent FROM sessions WHERE user_agent LIKE $1 ORDER BY user_agent", [`${tag} %`]))
     .map((r) => r.user_agent.slice(tag.length + 1)).sort(), ["idle 30m", "live", "revoked 30m"]);
   assert.equal(await left("SELECT 1 FROM mfa_challenges WHERE tenant_id = $1", [org.id]), 3);
-  assert.equal(await left("SELECT 1 FROM password_reset_tokens", [], org.id), 3);
-  assert.equal(await left("SELECT 1 FROM email_verification_tokens", [], org.id), 3);
-  assert.equal(await left("SELECT 1 FROM invitations", [], org.id), 3);
-  assert.equal(await left("SELECT 1 FROM mfa_pending_enrollments", [], org.id), 2);
+  assert.equal(await left("SELECT 1 FROM password_reset_tokens WHERE tenant_id = $1", [org.id], org.id), 3);
+  assert.equal(await left("SELECT 1 FROM email_verification_tokens WHERE tenant_id = $1", [org.id], org.id), 3);
+  assert.equal(await left("SELECT 1 FROM invitations WHERE tenant_id = $1", [org.id], org.id), 3);
+  assert.equal(await left("SELECT 1 FROM mfa_pending_enrollments WHERE tenant_id = $1", [org.id], org.id), 2);
   assert.deepEqual((await q<{ bucket_key: string }>("SELECT bucket_key FROM rate_limits WHERE bucket_key LIKE $1 ORDER BY bucket_key", [`prune-test:${tag}:%`]))
     .map((r) => r.bucket_key.split(":")[2]).sort(), ["24h", "live"]);
   assert.equal(await left("SELECT 1 FROM oidc_records WHERE id_hash = ANY($1)", [[hash(`${tag}-live`), hash(`${tag}-30m`)]]), 2);
   assert.equal(await left("SELECT 1 FROM oidc_records WHERE id_hash = $1", [hash(`${tag}-2h`)]), 0);
   // Never the audit chains.
-  assert.equal((await q("SELECT 1 FROM audit_events", [], org.id)).length, auditBefore);
+  assert.equal((await q("SELECT 1 FROM audit_events WHERE tenant_id = $1", [org.id], org.id)).length, auditBefore);
   assert.equal((await platformEvents()).length, platformBefore + 1);
   assert.equal(await left("SELECT 1 FROM users WHERE tenant_id = $1", [org.id], org.id), 3, "users are never pruned");
 
@@ -491,7 +497,9 @@ test("the iam command prints one line of result or one line of error, exit 1", (
 test("operator: the operator chain and the organisations' chains verify; no secret or private key in any event", async () => {
   assert.equal((await q<{ broken: string | null }>("SELECT platform_audit_verify_chain() AS broken"))[0]!.broken, null);
   for (const t of await q<{ id: string }>("SELECT id FROM tenants")) {
-    assert.equal((await q<{ broken: string | null }>("SELECT audit_verify_chain() AS broken", [], t.id))[0]!.broken, null);
+    // Through the runtime role, as the function is meant to be called: it walks the chain that
+    // row level security shows, which for an owner role that bypasses it is every organisation's.
+    assert.equal((await withTenant(t.id, (db) => db.query<{ broken: string | null }>("SELECT audit_verify_chain() AS broken"))).rows[0]!.broken, null);
   }
   let allEvents = JSON.stringify(await platformEvents());
   for (const t of await q<{ id: string }>("SELECT id FROM tenants")) allEvents += JSON.stringify(await orgEvents(t.id));

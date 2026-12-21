@@ -11,7 +11,7 @@ run and the pull request are added to it as they happen; until then their sectio
 ## Result
 
 Stage 3 is built and implements `docs/api/stage-3-contract.md`, with the corrections recorded in
-decisions 72 to 110. It is not merged.
+decisions 72 to 113. It is not merged.
 
 | Check | Result |
 |---|---|
@@ -28,12 +28,13 @@ decisions 72 to 110. It is not merged.
 | `stage3.adapter.test.ts`, `stage3.demo.test.ts`, `stage3.operator.test.ts` | 10, 4 and 14 pass |
 | `stage3.pages.test.ts`, `stage3.phase0.test.ts`, `stage3.wiring.test.ts` | 10, 5 and 10 pass |
 | All files together | 227 of 227 pass, 19 files |
+| `npm run test:db` with a superuser owner (as CI's step "Same suite with a superuser owner") | 227 of 227 pass, 19 files, five SQL tests, catalogue clean |
 | Real browser (headless Chrome, locally, not in CI) | Sign-in through the demo product and sign-out through the service's confirmation complete |
 | Phase 3 independent review | No Critical or High finding; 2 Medium, 3 Low, 2 informational, recorded (G-6 to G-10) |
 | CI on GitHub | Run 50778974211 on `b47062b`: failed in the superuser-owner step only (decision 111); see "CI" |
 
-Every number above is from runs made on 21 December 2026, on commit `2a61537`, which has all the
-code and tests. Nothing is reported as passing that was not run.
+Every number above is from runs made on 21 December 2026, on the commit that adds this line,
+which has all the code and tests. Nothing is reported as passing that was not run.
 
 Read first:
 
@@ -140,6 +141,10 @@ in `docs/STATE.md`, "Approvals in force").
 | `stage3.pages.test.ts` line 159, `stage3.wiring.test.ts` line 142 | The pages' `Referrer-Policy` expected `same-origin` | Owner's approval (decision 108) |
 | `stage3.browser.ts` | A form post sends the `Origin` a browser sends | Owner's approval (decision 108) |
 | `stage3.browser.ts` | `readIdToken` on `jose` | Owner's approval (decision 110) |
+| `stage3.operator.test.ts`, the role test | Its counts of `user_application_roles` and `application_entitlements` name the organisation (`tenant_id = $n`), so they hold under a superuser owner too | Owner's approval (decisions 111, 113) |
+| `stage3.operator.test.ts`, the chain test | `audit_verify_chain()` is called through the runtime role (`withTenant`), as earlier stages' tests call it | Owner's approval (decisions 111, 113) |
+| `stage3.operator.test.ts`, `orgEvents()` | Reads the organisation's events with `tenant_id = $1`. It is used by every command test to find the event a command wrote | Owner's approval (decision 113) |
+| `stage3.operator.test.ts`, the prune test | Its two `audit_events` counts and its four remaining-row counts (`password_reset_tokens`, `email_verification_tokens`, `invitations`, `mfa_pending_enrollments`) name the organisation | Owner's approval (decision 113) |
 
 ## Dependencies added
 
@@ -152,7 +157,7 @@ in `docs/STATE.md`, "Approvals in force").
 
 ## Decisions made
 
-Decisions 72 to 110 in `docs/DECISIONS.md` are this stage's: 72 to 77 from the phase 0 audit, 78 to 89 from the contract and the owner's decisions on it, 90 to 110 from the build. The contract was corrected where
+Decisions 72 to 113 in `docs/DECISIONS.md` are this stage's: 72 to 77 from the phase 0 audit, 78 to 89 from the contract and the owner's decisions on it, 90 to 110 from the build, 111 to 113 from CI and phase 3. The contract was corrected where
 the build showed it wrong: no `at_hash` (106), `Referrer-Policy: same-origin` (108), the
 `Origin` check on the sign-out confirmation and the library's sign-out form token (109).
 
@@ -172,6 +177,11 @@ G-1 to G-5 and the key rotation item are in contract section 16, each with a pro
   or cut short at its end, checks as intact. Signed exports are on the roadmap for stage 6.
 - **Sign-out form token** (decision 109): the library keeps it in its session record while the
   question is open.
+- **Superuser installs** (decision 113): a production install must never run the service or the
+  operator commands as a database superuser. Today only some role names are refused, and the
+  operator commands' owner role is not checked. Proposal for stage 6: the install creates both
+  roles without `SUPERUSER` and `BYPASSRLS`, and in production both refuse to start on such a
+  role.
 
 ## Not done, not verified, and departures from the brief
 
@@ -218,6 +228,48 @@ keys; the role rules and step-up hold. It did not test in a real browser.
 The proofs are in the reviewer's worktree, not committed:
 `.claude/worktrees/agent-a89d9058a98caa6ee/apps/api/tests/review.proofs.test.ts`.
 
+**The reviewer did not see any commit after `b47062b`.** It reviewed the code as it was at
+`b47062b`. These later commits were not seen by the reviewer:
+
+- `27d5cc9`: `iam app role remove` counts each organisation's assignments by `tenant_id`
+  (decision 111).
+- `07cab03`: the review's findings recorded (documents only).
+- The commit after it: the approved changes to `stage3.operator.test.ts`, and the check below
+  (decision 113).
+
+### Owner-role code and row level security (the owner's request)
+
+A superuser, or a role with `BYPASSRLS`, is not limited by row level security even where it is
+forced. CI's step "Same suite with a superuser owner" found one operator command that relied on
+it (decision 111). At the owner's request, every operator command and every SECURITY DEFINER
+function was checked for the same pattern (decision 113):
+
+- **Operator commands.** `iam app`, `iam keys`, `iam prune` and `iam audit export` connect as
+  the owner role. `bootstrap`, `recover-owner` and `unlock-user` use the runtime role through
+  `withTenant()`. Only `countAssignments()` gave a wrong result under a superuser, and it is fixed
+  in `27d5cc9`. Every other owner-role statement on an organisation table names the
+  organisation, or reaches every organisation on purpose.
+- **`iam prune`** deletes from four organisation tables once per organisation and relies on row
+  level security for that. Under a superuser the first pass deletes everything due and the later
+  passes nothing, so the rows deleted and the counts recorded are the same. A throwaway test,
+  with rows due in three organisations, gave the same result under both owner roles. Not changed:
+  no test can fail on it.
+- **SECURITY DEFINER functions (14).** Each reads or changes rows by a unique hash or id, or
+  names the organisation; none relies on row level security to keep to one organisation. They
+  run as their owner, so CI's superuser step runs every test of them as a superuser.
+- **Test.** The role test in `stage3.operator.test.ts` runs under a superuser owner in CI. With
+  `countAssignments()` broken back to relying on row level security, it fails under the
+  superuser owner (4 where 2 were removed) and passes under the non-superuser owner. The file
+  was restored.
+- **The test file's own reads.** With the owner's approval, every read in
+  `stage3.operator.test.ts` that relied on row level security now names the organisation. That
+  is the role test's counts, `orgEvents()`, and the prune test's counts; the chain check calls
+  `audit_verify_chain()` through the runtime role. Under the non-superuser owner each read
+  returns what it did before; under a superuser, only that organisation's rows, as the test
+  meant. The file passes 14 of 14 under both owner roles.
+- **Production:** a production install must never run the service or the operator commands as a
+  database superuser (the owner's decision, for stage 6; decision 113 has the proposal).
+
 ## CI
 
 Run 50778974211 on `b47062b` (pushed 21 December 2026). Read in full. Every step passed except
@@ -237,9 +289,12 @@ certificate is still refused.
 
 ## What was run
 
-On 21 December 2026, before each commit from `59bb20a` to `2a61537`: `npm test` (exit 0) and
+On 21 December 2026, before each commit from `59bb20a` onwards: `npm test` (exit 0) and
 `npm run test:db` (exit 0; 226 tests before `2a61537`, 227 from it, 0 failures, 5 SQL tests
-passed, catalogue check clean). Headless Chrome against the service through the demo product,
+passed, catalogue check clean). Before the commit with the operator test's changes, also
+`npm run test:db` with a superuser owner, as CI runs it (exit 0, 227 of 227). That file alone
+was also run under both owner roles before and after the changes, and with `countAssignments()`
+broken on purpose (see "Phase 3"). Headless Chrome against the service through the demo product,
 before and after the fix for real browsers, and on the final code.
 
 CI on GitHub: see "CI".
