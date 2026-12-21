@@ -15,15 +15,22 @@
 // Build item 9 (the event catalogue and the protocol's audit): 31 (with the audit event of 8),
 // and 28, which stays the last test of the file: it reads everything the run wrote.
 // Build item 10 (the audit read API and export): 29, 30.
+// The rest of the list (after the demo product and the guide): 25, 26, 27, 33, 34, 35, 36, and 32
+// with the owner's M-3 checks. Test 32's record of every secret that crosses P starts right after
+// the set-up of build item 6; 32 itself runs last before 28, so its scan reads what the others wrote.
 import { test, after, before } from "node:test";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
+import { createPrivateKey } from "node:crypto";
+import { createServer, type AddressInfo } from "node:net";
 import { mkdtemp, readdir, readFile, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import pg from "pg";
 import type { AppConfig } from "../../../packages/core/src/config.ts";
+import { base32Decode } from "../../../packages/core/src/base32.ts";
+import { openFor } from "../../../packages/core/src/secret-box.ts";
 import { buildApp } from "../src/app.ts";
 import { runAppCommand } from "../src/cli/applications.ts";
 import { runKeysCommand } from "../src/cli/keys.ts";
@@ -34,13 +41,14 @@ import { pool } from "../src/db/tenant-db.ts";
 import { createDummyHash, loadBlocklist } from "../src/security/passwords.ts";
 import { addUser, createOrg, json, loginSession, testConfig, whoAmI, type Org, type SentMail } from "./helpers.ts";
 import {
-  advance, auditOf, capturedLogs, clock, closeApps, codeFor, colleague, countAudit, expectError, freshCode, hasAudit, makeApp, mfaLogin,
-  orgWithEnrolledOwner, rows, sess, stepUp, userIdByEmail, userRow, wrongCode, type Shared,
+  advance, allSent, answered, auditOf, capturedLogs, clock, closeApps, codeFor, colleague, countAudit, expectError, freshCode, hasAudit, makeApp, mfaLogin,
+  orgWithEnrolledOwner, rows, seen, sess, stepUp, userIdByEmail, userRow, wrongCode, type Shared,
 } from "./stage2.helpers.ts";
 import {
   Browser, BROWSER_ACCEPT, CODE_FAILED, csrfOf, codeOf, errorOf, LOGIN_FAILED, readIdToken, redeem, sha256, titleOf, tokenRequest as clientTokenRequest, tokensFor,
-  userinfo, VERIFIER, type Client, type Person, type Tokens,
+  userinfo, VERIFIER, type Client, type Person, type Res, type Tokens,
 } from "./stage3.browser.ts";
+import { routeTable, STAGE3_ROUTES } from "./stage3-routes.ts";
 
 // The owner role on the test database: the operator commands' MIGRATION_DATABASE_URL.
 const appUrl = new URL(process.env.DATABASE_URL ?? "postgres://iam_app:iam_app_dev@127.0.0.1:5433/iam_test");
@@ -425,6 +433,67 @@ test("set-up (build item 6): organisations, the applications enabled, role keys"
 
   three = await newOrg(P, sentP, "acc-three", true);
   bee = await newOrg(P, sentP, "acc-bee");
+});
+
+// Test 32's record. Codes, tokens, page passwords and second-factor values travel as form bodies,
+// headers and protocol answers, which makeApp() does not read (it reads JSON). From here on every
+// one that crosses P is put in the same `seen` sets, so test 32 looks for them in everything the
+// run wrote. Interaction ids are kept apart: they are in the addresses by design, and the
+// library's _interaction cookies hold them.
+const interactionIds = new Set<string>();
+/** The library's sign-out form tokens (xsrf): secret everywhere, but kept in its session record by design. */
+const logoutFormTokens = new Set<string>();
+const note = (value: unknown, set: Set<string>): void => { if (typeof value === "string" && value.length > 0) set.add(value); };
+function noteAsked(o: Record<string, unknown>): void {
+  const url = new URL(String(o.url ?? "/"), ISSUER);
+  for (const m of url.pathname.matchAll(/\/(?:interaction|oidc\/auth)\/([A-Za-z0-9_-]{10,})/g)) interactionIds.add(m[1]!);
+  const hint = url.searchParams.get("id_token_hint");
+  if (hint && /^[\w-]+\.[\w-]+\.[\w-]+$/.test(hint)) seen.tokens.add(hint); // a token, not a made-up value of test 26
+  const h = (o.headers ?? {}) as Record<string, string | undefined>;
+  const auth = h.authorization;
+  if (auth?.startsWith("Bearer ")) note(auth.slice(7), seen.tokens);
+  if (auth?.startsWith("Basic ")) {
+    const pair = Buffer.from(auth.slice(6), "base64").toString("utf8");
+    note(decodeURIComponent(pair.slice(pair.indexOf(":") + 1)), seen.tokens);
+  }
+  if (typeof o.payload === "string" && /x-www-form-urlencoded/.test(String(h["content-type"] ?? ""))) {
+    const f = new URLSearchParams(o.payload);
+    for (const k of ["password", "current_password", "new_password"]) note(f.get(k), seen.passwords);
+    note(f.get("code"), url.pathname === "/oidc/token" ? seen.tokens : seen.codes);
+    note(f.get("recovery_code"), seen.recoveryCodes);
+    for (const k of ["refresh_token", "code_verifier", "client_secret", "csrf", "xsrf"]) note(f.get(k), seen.tokens);
+    note(f.get("xsrf"), logoutFormTokens);
+  }
+}
+function noteAnswered(res: Res): void {
+  if (typeof res.headers.location === "string") note(new URL(res.headers.location, ISSUER).searchParams.get("code"), seen.tokens);
+  const type = String(res.headers["content-type"] ?? "");
+  if (type.startsWith("application/json")) {
+    try {
+      const body = JSON.parse(res.body) as Record<string, unknown> | null;
+      for (const k of ["access_token", "id_token", "refresh_token"]) note(body?.[k], seen.tokens);
+    } catch { /* not JSON after all */ }
+  }
+  if (type.startsWith("text/html")) {
+    for (const m of res.body.matchAll(/<p class="secret">([A-Z2-7]+)<\/p>/g)) seen.totpSecrets.add(m[1]!);
+    for (const m of res.body.matchAll(/<ul class="codes">([\s\S]*?)<\/ul>/g)) for (const li of m[1]!.matchAll(/<li>([^<]+)<\/li>/g)) seen.recoveryCodes.add(li[1]!);
+    for (const m of res.body.matchAll(/name="(csrf|xsrf)" value="([^"]+)"/g)) {
+      seen.tokens.add(m[2]!);
+      if (m[1] === "xsrf") logoutFormTokens.add(m[2]!);
+    }
+  }
+}
+
+test("32 (record): from here on, every code, token and form value that crosses the service is noted for the scan of test 32", () => {
+  const inner = P.inject.bind(P) as unknown as (o: Record<string, unknown>) => Promise<Res>;
+  (P as unknown as { inject: unknown }).inject = async (o: Record<string, unknown>) => {
+    noteAsked(o);
+    const res = await inner(o);
+    noteAnswered(res);
+    return res;
+  };
+  assert.ok(webSecret && strictSecret);
+  seen.tokens.add(webSecret).add(strictSecret);
 });
 
 test("3 (build item 6). PKCE: a wrong or missing verifier is refused at the token endpoint", async () => {
@@ -1587,6 +1656,585 @@ test("30. an export verifies with iam audit verify; a changed, removed or reorde
 // Keep this test the last of the file: it reads everything the file's run wrote. Every other test
 // file's actions are checked by scripts/db-test.mjs after that file, before its database is reset:
 // together, the whole run.
+// Build item 13, the rest of the acceptance list: 25, 26, 27, 33, 34, 35 and 36, then 32 with the
+// owner's two M-3 checks, last before 28 so that its scan reads what every other test wrote.
+// ------------------------------------------------------------------------------------------
+
+const ROOT = fileURLToPath(new URL("../../../", import.meta.url));
+const PAGE_CSP = "default-src 'none'; style-src 'self'; img-src 'self'; base-uri 'none'; frame-ancestors 'none'";
+
+/** Section 5.1 for one page: no script of any kind, nothing from outside the service, the page headers. */
+function pageRules(res: Res, what: string): void {
+  assert.match(String(res.headers["content-type"]), /^text\/html/, what);
+  assert.doesNotMatch(res.body, /<script|javascript:|<iframe|<object|<embed|\son[a-z]+\s*=/i, `${what}: no script`);
+  for (const m of res.body.matchAll(/\b(?:href|src|action|formaction)="([^"]*)"/gi)) {
+    assert.equal(new URL(m[1]!.replace(/&amp;/g, "&"), ISSUER).origin, ISSUER, `${what}: ${m[1]} is on the service`);
+  }
+  assert.equal(res.headers["content-security-policy"], PAGE_CSP, `${what}: Content-Security-Policy`);
+  assert.equal(res.headers["cache-control"], "no-store", `${what}: Cache-Control`);
+  assert.equal(res.headers["x-content-type-options"], "nosniff", `${what}: X-Content-Type-Options`);
+  assert.equal(res.headers["referrer-policy"], "same-origin", `${what}: Referrer-Policy`);
+}
+/** A form post refused by section 5.1: 403, the error page, the browser goes nowhere. */
+function refusedForm(res: Res, what: string): void {
+  assert.equal(res.statusCode, 403, `${what}: ${res.body}`);
+  assert.equal(titleOf(res), "Sign-in error", what);
+  assert.match(res.body, /This form could not be accepted/, what);
+  assert.equal(res.headers.location, undefined, what);
+}
+const serviceSessionAlive = async (sid: string): Promise<boolean> =>
+  (await P.inject({ method: "GET", url: "/me", headers: { cookie: `sid=${sid}` } })).statusCode === 200;
+
+test("25. no page contains a script; every page has the page headers; every form post without a valid Origin or CSRF token is refused", async () => {
+  const pages: Array<[string, Res]> = [];
+  const org = await newOrg(P, sentP, "acc-pages");
+
+  // The sign-in page.
+  const b = browser();
+  const { uid, page } = await b.interaction(web());
+  pages.push(["sign-in", page]);
+  const csrf = csrfOf(page);
+  const foreignCsrf = csrfOf((await browser().interaction(web())).page);
+
+  // The second-factor page.
+  const enrolled = await orgWithEnrolledOwner(P, sentP, "acc-pages-mfa", { mfaRequired: false });
+  await enableAll(enrolled.org);
+  await grant(enrolled.org, enrolled.org.ownerEmail, WEB.key, ["viewer"]);
+  const m = browser();
+  const mi = await m.interaction(web());
+  const second = await m.post(`/interaction/${mi.uid}/login`, { csrf: csrfOf(mi.page), org: enrolled.org.slug, email: enrolled.owner.email, password: enrolled.owner.password });
+  assert.equal(titleOf(second), "Second factor", second.body);
+  pages.push(["second factor", second]);
+
+  // Enrollment, from the first page to the recovery codes.
+  const requiring = await newOrg(P, sentP, "acc-pages-enroll", true);
+  const e = browser();
+  const ei = await e.interaction(web());
+  const ecsrf = csrfOf(ei.page);
+  const ask = await e.post(`/interaction/${ei.uid}/login`, { csrf: ecsrf, org: requiring.slug, email: requiring.ownerEmail, password: requiring.ownerPassword });
+  assert.equal(titleOf(ask), "Set up a second factor", ask.body);
+  pages.push(["enrollment", ask]);
+  const start = await e.post(`/interaction/${ei.uid}/enroll/start`, { csrf: ecsrf });
+  pages.push(["enrollment secret", start]);
+  const secret = /<p class="secret">([A-Z2-7]+)<\/p>/.exec(start.body)?.[1];
+  assert.ok(secret, start.body);
+  const codes = await e.post(`/interaction/${ei.uid}/enroll/confirm`, { csrf: ecsrf, code: freshCode(secret) });
+  assert.equal(titleOf(codes), "Your recovery codes", codes.body);
+  pages.push(["recovery codes", codes]);
+  assert.equal((await e.post(`/interaction/${ei.uid}/continue`, { csrf: ecsrf })).statusCode, 303);
+
+  // The error pages: an unknown application, an interaction that does not exist.
+  pages.push(["error page", await b.get(b.authUrl({ key: "acc-no-such-app", redirect: WEB.redirect }), BROWSER_ACCEPT)]);
+  pages.push(["no such interaction", await browser().get("/interaction/no-such-interaction-id")]);
+
+  // Every page form: refused without the service's Origin, or without this interaction's token.
+  const forms: Array<[string, Record<string, string>]> = [
+    [`/interaction/${uid}/login`, { org: org.slug, email: org.ownerEmail, password: org.ownerPassword }],
+    [`/interaction/${uid}/mfa`, { code: "123456" }],
+    [`/interaction/${uid}/enroll/start`, {}],
+    [`/interaction/${uid}/enroll/confirm`, { code: "123456" }],
+    [`/interaction/${uid}/continue`, {}],
+  ];
+  for (const [url, fields] of forms) {
+    for (const origin of ["", "null", "https://evil.example.test", `${ISSUER}.evil.example.test`]) {
+      refusedForm(await b.post(url, { csrf, ...fields }, { origin }), `${url}, Origin ${origin || "(none)"}`);
+    }
+    refusedForm(await b.post(url, fields), `${url}, no form token`);
+    refusedForm(await b.post(url, { csrf: foreignCsrf, ...fields }), `${url}, another interaction's form token`);
+    refusedForm(await b.post(url, { csrf: "x".repeat(43), ...fields }), `${url}, a made-up form token`);
+  }
+  pages.push(["refused form", await b.post(forms[0]![0], forms[0]![1])]);
+  // The same form as the page posts it: the sign-in goes through.
+  codeOf(await b.resume(await b.post(forms[0]![0], { csrf, ...forms[0]![1] })), web());
+
+  // The sign-out question posts to the library's own address: the same Origin check, and the
+  // library's own form token. Nothing ends until both are right.
+  const sid = b.jar.get("sid")!;
+  const out = await b.get(endSession({ client_id: WEB.key }));
+  assert.equal(titleOf(out), "Sign out", out.body);
+  pages.push(["sign out", out]);
+  const xsrf = xsrfOf(out);
+  for (const origin of ["", "null", "https://evil.example.test"]) {
+    refusedForm(await b.post("/oidc/session/end/confirm", { xsrf, logout: "yes" }, { origin }), `sign-out confirmation, Origin ${origin || "(none)"}`);
+  }
+  for (const token of [undefined, "x".repeat(43)]) {
+    const res = await b.post("/oidc/session/end/confirm", { ...(token ? { xsrf: token } : {}), logout: "yes" });
+    assert.ok(res.statusCode >= 400, `sign-out confirmation, form token ${token ?? "(none)"}: ${res.statusCode}`);
+    assert.equal(res.headers.location, undefined);
+  }
+  assert.ok(await serviceSessionAlive(sid), "nothing ended");
+  const confirmed = await b.post("/oidc/session/end/confirm", { xsrf, logout: "yes" });
+  assert.equal(confirmed.statusCode, 303, confirmed.body);
+  pages.push(["signed out", await b.get(b.local(confirmed.headers.location))]);
+  assert.equal(await serviceSessionAlive(sid), false, "the confirmed sign-out ended the session");
+
+  assert.equal(pages.length, 10);
+  for (const [what, res] of pages) pageRules(res, what);
+  // The one resource the pages load, from the service.
+  const css = await P.inject({ method: "GET", url: "/signin/style.css", headers: HOST });
+  assert.equal(css.statusCode, 200);
+  assert.match(String(css.headers["content-type"]), /^text\/css/);
+  assert.doesNotMatch(css.body, /@import|url\(|expression\(/i);
+});
+
+test("26. a <script> in an organisation name, an application name, an error parameter and every request parameter is shown escaped", async () => {
+  const SCRIPT = `"><script>alert(26)</script>`;
+  const ESCAPED = "&quot;&gt;&lt;script&gt;alert(26)&lt;/script&gt;";
+  const noScript = (res: Res, what: string): void => {
+    assert.doesNotMatch(res.body, /<script/i, `${what}: ${res.body.slice(0, 400)}`);
+  };
+
+  // An application and an organisation with a script in their names.
+  const XSS = { key: "acc-xss", redirect: "https://xss.example.test/cb" };
+  const lines = await runAppCommand(["create", "--key", XSS.key, "--name", `Shop ${SCRIPT}`, "--type", "web", "--redirect-uri", XSS.redirect], cfg);
+  const xssSecret = /: ([A-Za-z0-9_-]{43})$/.exec(lines.find((l) => /secret/i.test(l)) ?? "")?.[1] ?? "";
+  assert.ok(xssSecret);
+  seen.tokens.add(xssSecret);
+  await runAppCommand(["role", "add", "--app", XSS.key, "--role", "viewer"], cfg);
+  const org = await createOrg(P, sentP, { slug: "acc-xss", orgName: `Org ${SCRIPT}`, mfaRequired: false });
+  await runAppCommand(["enable", "--slug", org.slug, "--app", XSS.key], cfg);
+  await grant(org, org.ownerEmail, XSS.key, ["viewer"]);
+  const x: Client = { key: XSS.key, redirect: XSS.redirect, secret: xssSecret };
+
+  const b = browser();
+  const { uid, page } = await b.interaction(x);
+  noScript(page, "the sign-in page");
+  assert.ok(page.body.includes(`Shop ${ESCAPED}`), "the application's name, escaped");
+  // A failed sign-in shows what was typed again, escaped.
+  const failed = await b.post(`/interaction/${uid}/login`, { csrf: csrfOf(page), org: SCRIPT, email: SCRIPT, password: "not-the-password-26" });
+  noScript(failed, "a failed sign-in");
+  assert.ok(failed.body.includes(`value="${ESCAPED}"`), failed.body);
+  // The organisation's name is shown on no page: signing in to it shows nothing unescaped.
+  const signed = await b.post(`/interaction/${uid}/login`, { csrf: csrfOf(failed), org: org.slug, email: org.ownerEmail, password: org.ownerPassword });
+  noScript(signed, "the sign-in's answer");
+  codeOf(await b.resume(signed), x);
+  // The sign-out question names the application, escaped.
+  const out = await b.get(endSession({ client_id: XSS.key }));
+  noScript(out, "the sign-out question");
+  assert.ok(out.body.includes(`Sign out of Shop ${ESCAPED}?`), out.body);
+
+  // Every parameter of the authorization request, error parameters included.
+  const params = ["client_id", "redirect_uri", "response_type", "scope", "state", "nonce", "code_challenge", "code_challenge_method",
+    "prompt", "max_age", "acr_values", "org", "login_hint", "ui_locales", "response_mode", "claims", "id_token_hint", "error",
+    "error_description", "error_uri", "foo"];
+  for (const p of params) {
+    const c = browser();
+    let res = await c.get(c.authUrl(web(), { [p]: SCRIPT }), BROWSER_ACCEPT);
+    noScript(res, `/oidc/auth with ${p}`);
+    if (res.statusCode === 303 && String(res.headers.location).startsWith("/interaction/")) {
+      res = await c.get(c.local(res.headers.location), BROWSER_ACCEPT);
+      noScript(res, `the page after ${p}`);
+      if (p === "org") assert.ok(res.body.includes(`value="${ESCAPED}"`), "org fills in the page, escaped");
+    } else if (res.statusCode === 303) {
+      assert.ok(String(res.headers.location).startsWith(`${WEB.redirect}?`), `${p}: ${String(res.headers.location)}`);
+    }
+  }
+  // An interaction id, and every parameter of the sign-out request.
+  noScript(await browser().get(`/interaction/${encodeURIComponent(SCRIPT)}`), "an interaction id");
+  for (const p of ["client_id", "post_logout_redirect_uri", "state", "id_token_hint", "ui_locales", "logout_hint", "error"]) {
+    noScript(await browser().get(endSession({ client_id: WEB.key, [p]: SCRIPT }), BROWSER_ACCEPT), `/oidc/session/end with ${p}`);
+  }
+});
+
+/** Where an answer sends the browser, if anywhere: an address the library generated, or a registered one. */
+function ownLocation(res: Res, registered: readonly string[], what: string): void {
+  const loc = res.headers.location;
+  if (loc === undefined) return;
+  const to = new URL(String(loc), ISSUER);
+  if (to.origin === ISSUER) {
+    assert.match(to.pathname, /^\/(?:interaction\/[A-Za-z0-9_-]+|oidc\/auth\/[A-Za-z0-9_-]+|oidc\/session\/end\/success)$/, `${what}: ${String(loc)}`);
+    return;
+  }
+  assert.ok(registered.includes(String(loc).split(/[?#]/)[0]!), `${what}: ${String(loc)}`);
+}
+
+test("27. no request parameter can make the browser leave for an address the library did not generate", async () => {
+  const EVIL = "https://evil.example.test/landing";
+  const hostile: Record<string, string> = Object.fromEntries(["return_to", "returnTo", "next", "url", "redirect", "redirect_url", "continue",
+    "target", "destination", "goto", "RelayState", "success_url", "callback"].map((k) => [k, EVIL]));
+  const registered = [WEB.redirect, WEB.postLogout];
+  const org = await newOrg(P, sentP, "acc-leave");
+
+  // A whole sign-in with every hostile parameter on the request and in every form.
+  const b = browser();
+  ownLocation(await b.authorize(web(), hostile), registered, "authorization");
+  const { uid, page } = await b.interaction(web(), hostile);
+  const form = { csrf: csrfOf(page), ...hostile, redirect_uri: EVIL, org: org.slug, email: org.ownerEmail };
+  const failed = await b.post(`/interaction/${uid}/login`, { ...form, password: "not-the-password-27" });
+  ownLocation(failed, registered, "a failed sign-in");
+  assert.equal(failed.headers.location, undefined);
+  const signed = await b.post(`/interaction/${uid}/login`, { ...form, password: org.ownerPassword });
+  ownLocation(signed, registered, "the sign-in");
+  const back = await b.get(b.local(signed.headers.location));
+  ownLocation(back, registered, "the resumed authorization");
+  assert.equal(String(back.headers.location).split("?")[0], WEB.redirect);
+  codeOf(back, web());
+  // Single sign-on, and prompt=none: every step stays on the service, the last goes to the registered address.
+  for (const over of [hostile, { ...hostile, prompt: "none" }]) {
+    let res = await b.authorize(web(), over);
+    for (let i = 0; i < 5 && res.statusCode === 303 && new URL(String(res.headers.location), ISSUER).origin === ISSUER; i++) {
+      ownLocation(res, registered, "single sign-on");
+      res = await b.get(b.local(res.headers.location));
+    }
+    ownLocation(res, registered, "single sign-on");
+    assert.equal(String(res.headers.location).split("?")[0], WEB.redirect, res.body);
+  }
+  // Addresses that look like the registered one: the error page, and the browser goes nowhere.
+  for (const redirect_uri of [EVIL, `${WEB.redirect}@evil.example.test`, "//evil.example.test/cb", `${WEB.redirect}/../../evil`,
+    "https://shop.example.test.evil.example.test/cb", `${WEB.redirect}#@evil.example.test`]) {
+    const res = await b.get(b.authUrl(web(), { redirect_uri, ...hostile }), BROWSER_ACCEPT);
+    assert.equal(res.statusCode, 400, redirect_uri);
+    assert.equal(res.headers.location, undefined, redirect_uri);
+  }
+
+  // Signing out with hostile parameters: the plain page after it, never their address.
+  const out = await b.get(endSession({ client_id: WEB.key, ...hostile }));
+  assert.equal(titleOf(out), "Sign out", out.body);
+  const done = await b.post("/oidc/session/end/confirm", { xsrf: xsrfOf(out), logout: "yes", ...hostile, post_logout_redirect_uri: EVIL });
+  ownLocation(done, registered, "the sign-out");
+  assert.equal(new URL(String(done.headers.location), ISSUER).pathname, "/oidc/session/end/success");
+  // An unregistered sign-out address: the plain error page, the browser goes nowhere.
+  const bad = await b.get(endSession({ client_id: WEB.key, post_logout_redirect_uri: EVIL }), BROWSER_ACCEPT);
+  assert.equal(bad.statusCode, 400);
+  assert.equal(bad.headers.location, undefined);
+});
+
+test("33. the no-outside-calls check passes, and request_uri, jwks_uri or sector_identifier_uri in a request cause no outbound connection", async () => {
+  const check = spawnSync(process.execPath, [join(ROOT, "scripts", "check-no-egress.mjs")], { cwd: ROOT, encoding: "utf8" });
+  assert.equal(check.status, 0, `${check.stdout}${check.stderr}`);
+  assert.match(check.stdout, /NO-OUTSIDE-CALLS CHECK PASSED/);
+
+  // A listener that counts every connection made to it; each request below names it.
+  const connections: string[] = [];
+  const trap = createServer((socket) => { connections.push(String(socket.remoteAddress)); socket.destroy(); });
+  await new Promise<void>((resolve) => trap.listen(0, "127.0.0.1", resolve));
+  const lure = `http://127.0.0.1:${(trap.address() as AddressInfo).port}/lure`;
+  try {
+    const b = browser();
+    const asks: Array<Record<string, string>> = [
+      { request_uri: lure }, { jwks_uri: lure }, { sector_identifier_uri: lure },
+      { request_uri: lure, jwks_uri: lure, sector_identifier_uri: lure, logo_uri: lure, policy_uri: lure, tos_uri: lure, backchannel_logout_uri: lure },
+    ];
+    for (const over of asks) {
+      const res = await b.get(b.authUrl(web(), over), BROWSER_ACCEPT);
+      assert.ok(res.statusCode < 500, `${JSON.stringify(over)}: ${res.statusCode}`);
+      ownLocation(res, [WEB.redirect], JSON.stringify(over));
+    }
+    const viaToken = await clientTokenRequest(P as never, ISSUER, web(), {
+      grant_type: "authorization_code", code: "no-such-code", redirect_uri: WEB.redirect, code_verifier: VERIFIER,
+      request_uri: lure, jwks_uri: lure, sector_identifier_uri: lure,
+    });
+    assert.equal(viaToken.statusCode, 400);
+    const registration = await P.inject({
+      method: "POST", url: "/oidc/reg", headers: { ...HOST, "content-type": "application/json" },
+      payload: JSON.stringify({ redirect_uris: [lure], jwks_uri: lure, sector_identifier_uri: lure, request_uris: [lure] }),
+    });
+    assert.equal(registration.statusCode, 404, "there is no registration endpoint");
+    const signOut = await b.get(endSession({ client_id: WEB.key, post_logout_redirect_uri: lure, request_uri: lure }), BROWSER_ACCEPT);
+    assert.ok(signOut.statusCode < 500);
+  } finally {
+    await new Promise<void>((resolve) => trap.close(() => resolve()));
+  }
+  assert.deepEqual(connections, [], "no request made the service connect anywhere");
+});
+
+test("34. forwarded headers count only from TRUSTED_PROXIES; from any other peer they are ignored; discovery is right behind a trusted proxy", async () => {
+  const PROXY = "10.0.0.1";
+  const { app: behind } = await makeApp(shared, { ...ROOMY_OIDC, TRUSTED_PROXIES: PROXY });
+  const forwarded = { "x-forwarded-proto": "https", "x-forwarded-host": "id.example.test", "x-forwarded-for": "198.51.100.34" };
+  const ENDPOINTS = ["authorization_endpoint", "token_endpoint", "userinfo_endpoint", "jwks_uri", "end_session_endpoint"];
+
+  // From the listed proxy: the forwarded scheme and host are what the addresses are built from.
+  const viaProxy = await behind.inject({ method: "GET", url: "/.well-known/openid-configuration", headers: { host: "10.0.0.5:3000", ...forwarded }, remoteAddress: PROXY });
+  const d = viaProxy.json() as Record<string, string>;
+  assert.equal(d.issuer, ISSUER, "the issuer is the setting, whoever asks");
+  for (const k of ENDPOINTS) assert.ok(d[k]!.startsWith("https://id.example.test/oidc/"), `${k}: ${d[k]}`);
+  // From any other peer: the same headers are ignored.
+  const direct = await behind.inject({ method: "GET", url: "/.well-known/openid-configuration", headers: { ...HOST, ...forwarded }, remoteAddress: "203.0.113.34" });
+  const e = direct.json() as Record<string, string>;
+  assert.equal(e.issuer, ISSUER);
+  for (const k of ENDPOINTS) assert.ok(e[k]!.startsWith(`${ISSUER}/oidc/`), `${k}: ${e[k]}`);
+
+  // The client address the protocol records: the forwarded one only through the proxy.
+  for (const [peer, clientId, expected] of [[PROXY, "acc-34-proxied", "198.51.100.34"], ["203.0.113.34", "acc-34-direct", "203.0.113.34"]] as const) {
+    const res = await behind.inject({
+      method: "GET", url: `/oidc/auth?${new URLSearchParams(authParams({ client_id: clientId }))}`,
+      headers: { ...HOST, ...BROWSER_ACCEPT, ...forwarded }, remoteAddress: peer,
+    });
+    assert.equal(res.statusCode, 400);
+    const line = logLines().filter((l) => l.event === "oidc.authorize" && l.client_id === clientId).at(-1) as (LogLine & { ip?: string }) | undefined;
+    assert.ok(line, `a log line for ${clientId}`);
+    assert.equal(line.ip, expected, `${clientId}: the address recorded`);
+  }
+  // Cookies are Secure only when the proxy says the connection is https.
+  const proxied = await behind.inject({ method: "GET", url: `/oidc/auth?${new URLSearchParams(authParams())}`, headers: { host: "10.0.0.5:3000", ...forwarded }, remoteAddress: PROXY });
+  const plain = await behind.inject({ method: "GET", url: `/oidc/auth?${new URLSearchParams(authParams())}`, headers: { ...HOST, ...forwarded }, remoteAddress: "203.0.113.34" });
+  assert.equal(proxied.statusCode, 303);
+  assert.equal(plain.statusCode, 303);
+  for (const c of [proxied.headers["set-cookie"]].flat().map(String)) assert.match(c, /;\s*secure/i, c.split("=")[0]);
+  for (const c of [plain.headers["set-cookie"]].flat().map(String)) assert.doesNotMatch(c, /;\s*secure/i, c.split("=")[0]);
+});
+
+test("35. rate limits answer 429 with Retry-After at the authorization and token endpoints", async () => {
+  const LIM = { key: "acc-limits", redirect: "https://limits.example.test/cb" };
+  const lines = await runAppCommand(["create", "--key", LIM.key, "--name", "Limits", "--type", "web", "--redirect-uri", LIM.redirect], cfg);
+  const secret = /: ([A-Za-z0-9_-]{43})$/.exec(lines.find((l) => /secret/i.test(l)) ?? "")?.[1] ?? "";
+  assert.ok(secret);
+  seen.tokens.add(secret);
+  const { app: L } = await makeApp(shared, {
+    MIGRATION_DATABASE_URL: ownerUrl.toString(),
+    RL_OIDC_AUTHORIZE_PER_IP_PER_MIN: "3", RL_OIDC_AUTHORIZE_PER_CLIENT_PER_MIN: "5",
+    RL_OIDC_TOKEN_PER_IP_PER_MIN: "3", RL_OIDC_TOKEN_PER_CLIENT_PER_MIN: "5",
+    RL_OIDC_CLIENT_AUTH_FAILS_PER_IP: "2",
+  });
+
+  // Authorization: per address, then per client (from fresh addresses). The plain page, nowhere to go.
+  const authorizeFrom = (remoteAddress: string) => L.inject({
+    method: "GET", url: `/oidc/auth?${new URLSearchParams(authParams({ client_id: LIM.key, redirect_uri: LIM.redirect }))}`,
+    headers: { ...HOST, ...BROWSER_ACCEPT }, remoteAddress,
+  });
+  const pageRefused = (res: Res, what: string): void => {
+    assert.equal(res.statusCode, 429, `${what}: ${res.body}`);
+    assert.equal(res.headers["retry-after"], "60", what);
+    assert.equal(titleOf(res), "Too many requests", what);
+    assert.equal(res.headers.location, undefined, what);
+  };
+  for (let i = 0; i < 3; i++) assert.equal((await authorizeFrom("198.51.100.1")).statusCode, 303);
+  pageRefused(await authorizeFrom("198.51.100.1"), "the fourth from one address");
+  assert.equal((await authorizeFrom("198.51.100.2")).statusCode, 303);
+  assert.equal((await authorizeFrom("198.51.100.3")).statusCode, 303);
+  pageRefused(await authorizeFrom("198.51.100.4"), "the client's sixth");
+
+  // Token: per address, then per client. The protocol's JSON error.
+  const tokenFrom = (remoteAddress: string, auth = basic(LIM.key, secret)) => L.inject({
+    method: "POST", url: "/oidc/token", remoteAddress,
+    headers: { ...HOST, authorization: auth, "content-type": "application/x-www-form-urlencoded" },
+    payload: new URLSearchParams({ grant_type: "authorization_code", code: "no-such-code", redirect_uri: LIM.redirect, code_verifier: VERIFIER }).toString(),
+  });
+  const tokenRefused = (res: Res, retryAfter: string, what: string): void => {
+    assert.equal(res.statusCode, 429, `${what}: ${res.body}`);
+    assert.equal(res.headers["retry-after"], retryAfter, what);
+    assert.equal(res.json().error, "rate_limited", what);
+  };
+  for (let i = 0; i < 3; i++) assert.equal((await tokenFrom("198.51.100.11")).statusCode, 400);
+  tokenRefused(await tokenFrom("198.51.100.11"), "60", "the fourth from one address");
+  assert.equal((await tokenFrom("198.51.100.12")).statusCode, 400);
+  assert.equal((await tokenFrom("198.51.100.13")).statusCode, 400);
+  tokenRefused(await tokenFrom("198.51.100.14"), "60", "the client's sixth");
+
+  // Failed client authentication, per address: after two, that address is refused for the window,
+  // even with the right secret.
+  const wrong = basic("acc-35-nobody", "not-a-secret-of-any-application-000000000");
+  for (let i = 0; i < 2; i++) assert.equal((await tokenFrom("198.51.100.21", wrong)).statusCode, 401);
+  tokenRefused(await tokenFrom("198.51.100.21", wrong), "900", "a third failure");
+  tokenRefused(await tokenFrom("198.51.100.21"), "900", "the right secret from that address");
+});
+
+test("36. db/tests/rls_isolation.sql and db/tests/audit_tamper.sql pass, with every new table covered by a database test", { timeout: 120_000 }, async () => {
+  // Every table a stage 3 migration creates is exercised by at least one database test.
+  const created = new Set<string>();
+  for (const f of (await readdir(join(ROOT, "db", "migrations"))).filter((n) => /^(009|01\d)_.*\.sql$/.test(n))) {
+    for (const m of (await readFile(join(ROOT, "db", "migrations", f), "utf8")).matchAll(/CREATE TABLE (?:IF NOT EXISTS )?([a-z_]+)/g)) created.add(m[1]!);
+  }
+  assert.deepEqual([...created].sort(), ["application_entitlements", "application_redirect_uris", "application_roles", "application_secrets",
+    "applications", "oidc_records", "platform_audit_chain_head", "platform_audit_events", "signing_keys", "user_application_roles"]);
+  const sqlFiles = (await readdir(join(ROOT, "db", "tests"))).filter((n) => n.endsWith(".sql"));
+  const sqlText = (await Promise.all(sqlFiles.map((n) => readFile(join(ROOT, "db", "tests", n), "utf8")))).join("\n");
+  for (const table of created) assert.match(sqlText, new RegExp(`\\b${table}\\b`), `${table} is in no database test`);
+
+  // As the runtime role sees them: every table with a tenant_id, the new ones included, is walled,
+  // with row level security forced except on the two documented pre-context tables.
+  const tables = (await pool.query<{ name: string; rls: boolean; forced: boolean; policies: number }>(
+    `SELECT c.relname AS name, c.relrowsecurity AS rls, c.relforcerowsecurity AS forced,
+            (SELECT count(*)::int FROM pg_policies p WHERE p.schemaname = 'public' AND p.tablename = c.relname) AS policies
+       FROM pg_class c JOIN pg_attribute a ON a.attrelid = c.oid AND a.attname = 'tenant_id' AND NOT a.attisdropped
+      WHERE c.relkind = 'r' AND c.relnamespace = 'public'::regnamespace AND c.relname <> 'audit_chain_heads'`)).rows;
+  for (const t of ["application_entitlements", "user_application_roles", "oidc_records"]) assert.ok(tables.some((r) => r.name === t), t);
+  for (const t of tables) {
+    assert.ok(t.rls && t.policies > 0, `${t.name} must have row level security and a policy`);
+    assert.ok(t.forced || ["sessions", "mfa_challenges"].includes(t.name), `${t.name} must have row level security forced`);
+  }
+
+  // The database tests themselves, against a database made for the purpose.
+  const adminUrl = new URL(ownerUrl);
+  adminUrl.pathname = "/postgres";
+  const dbName = `iam_test_sql36_${process.pid}`;
+  const target = new URL(ownerUrl);
+  target.pathname = `/${dbName}`;
+  const { migrate } = await import(pathToFileURL(join(ROOT, "scripts", "migrate.mjs")).href) as { migrate: (url: string, log: (m: string) => void) => Promise<void> };
+  const { runSqlTests } = await import(pathToFileURL(join(ROOT, "scripts", "sql-tests.mjs")).href) as { runSqlTests: (url: string) => Promise<{ file: string; notice: string }[]> };
+  const admin = new pg.Client({ connectionString: adminUrl.toString() });
+  await admin.connect();
+  try {
+    await admin.query(`DROP DATABASE IF EXISTS ${dbName} WITH (FORCE)`);
+    await admin.query(`CREATE DATABASE ${dbName}`);
+    await migrate(target.toString(), () => {});
+    const results = await runSqlTests(target.toString());
+    assert.deepEqual(results.map((r) => r.file), sqlFiles.sort());
+    for (const r of results) assert.match(r.notice, /PASSED/, r.file);
+    for (const f of ["rls_isolation.sql", "audit_tamper.sql"]) assert.ok(results.some((r) => r.file === f), f);
+  } finally {
+    await admin.query(`DROP DATABASE IF EXISTS ${dbName} WITH (FORCE)`).catch(() => {});
+    await admin.end();
+  }
+});
+
+test("32. a scan of the run's log, audit metadata, email and token table finds no code, token, cookie, secret, application secret or private key; every stage 3 route succeeded and is in the scan (M-3)", async () => {
+  // A tour of every stage 3 route, so that the two checks below do not depend on what other tests call.
+  const org = await newOrg(P, sentP, "acc-tour");
+  const get = (url: string, headers: Record<string, string> = {}) => P.inject({ method: "GET", url, headers: { ...HOST, ...headers } });
+  for (const url of ["/.well-known/openid-configuration", "/oidc/jwks", "/signin/style.css"]) assert.equal((await get(url)).statusCode, 200, url);
+  // The pages and the library (GET /oidc/auth, /interaction/:uid and its login, /oidc/auth/:uid), with a refresh token.
+  const b = browser();
+  const tokens = await tokensFor(P as never, ISSUER, web(), await b.signIn(web(), who(org), OFFLINE));
+  const fresh = await refreshed(web(), tokens.refresh_token!);
+  for (const method of ["GET", "POST"] as const) {
+    const ui = await P.inject({ method, url: "/oidc/userinfo", headers: { ...HOST, authorization: `Bearer ${fresh.access_token}` } });
+    assert.equal(ui.statusCode, 200, `${method} /oidc/userinfo: ${ui.body}`);
+  }
+  for (const url of ["/oidc/token", "/oidc/userinfo"]) {
+    const pre = await P.inject({ method: "OPTIONS", url, headers: { ...HOST, origin: new URL(PUB.redirect).origin, "access-control-request-method": "POST" } });
+    assert.ok(pre.statusCode >= 200 && pre.statusCode < 300, `OPTIONS ${url}: ${pre.statusCode}`);
+  }
+  // The second-factor page.
+  const enrolled = await orgWithEnrolledOwner(P, sentP, "acc-tour-mfa", { mfaRequired: false });
+  await enableAll(enrolled.org);
+  await grant(enrolled.org, enrolled.org.ownerEmail, WEB.key, ["viewer"]);
+  const m = browser();
+  const mi = await m.interaction(web());
+  const mcsrf = csrfOf(mi.page);
+  assert.equal(titleOf(await m.post(`/interaction/${mi.uid}/login`, { csrf: mcsrf, org: enrolled.org.slug, email: enrolled.owner.email, password: enrolled.owner.password })), "Second factor");
+  codeOf(await m.resume(await m.post(`/interaction/${mi.uid}/mfa`, { csrf: mcsrf, org: enrolled.org.slug, code: freshCode(enrolled.owner.secret) })), web());
+  // Enrollment on the pages.
+  const requiring = await newOrg(P, sentP, "acc-tour-enroll", true);
+  const e = browser();
+  const ei = await e.interaction(web());
+  const ecsrf = csrfOf(ei.page);
+  assert.equal(titleOf(await e.post(`/interaction/${ei.uid}/login`, { csrf: ecsrf, org: requiring.slug, email: requiring.ownerEmail, password: requiring.ownerPassword })), "Set up a second factor");
+  await codeAfterContinue(e, (await enrollOnPages(e, ei.uid, ecsrf)).cont, web());
+  // The tenant API for roles, and the audit read API.
+  const s = await loginSession(P, org.slug, org.ownerEmail, org.ownerPassword);
+  const appId = (await owner.query<{ id: string }>("SELECT id FROM applications WHERE key = $1", [WEB.key])).rows[0]!.id;
+  assert.equal((await P.inject({ method: "GET", url: "/applications", headers: sess(s, false) })).statusCode, 200);
+  assert.equal((await P.inject({ method: "GET", url: `/users/${s.userId}/applications`, headers: sess(s, false) })).statusCode, 200);
+  const put = await P.inject({ method: "PUT", url: `/users/${s.userId}/applications/${appId}/roles`, headers: sess(s), payload: { roles: ["editor", "viewer"], current_password: org.ownerPassword } });
+  assert.equal(put.statusCode, 200, put.body);
+  assert.equal((await P.inject({ method: "GET", url: "/audit/events", headers: sess(s, false) })).statusCode, 200);
+  // Sign out, and the plain page after it.
+  const out = await b.get(endSession({ client_id: WEB.key }));
+  const confirmed = await b.post("/oidc/session/end/confirm", { xsrf: xsrfOf(out), logout: "yes" });
+  assert.equal(confirmed.statusCode, 303);
+  assert.equal((await b.get(b.local(confirmed.headers.location))).statusCode, 200);
+
+  // M-3, first check: every stage 3 route is served, and answered with success (2xx, or the
+  // redirect that is its success) at least once in this file's run.
+  const shapeOf = (route: string) => {
+    const [method, pattern] = route.split(" ") as [string, string];
+    return { method, re: new RegExp(`^${pattern.replace(/\./g, "\\.").replace(/:[A-Za-z]+/g, "[^/?]+")}(\\?.*)?$`) };
+  };
+  const table = routeTable(P);
+  for (const route of STAGE3_ROUTES) {
+    assert.ok(table.includes(route), `${route} is not served`);
+    const { method, re } = shapeOf(route);
+    assert.ok(answered.some((r) => r.method === method && re.test(r.url) && r.status >= 200 && r.status < 400), `${route} never succeeded in this run`);
+  }
+  // M-3, second check: the log the scan reads holds every stage 3 route.
+  const logged = capturedLogs().split("\n").filter(Boolean).map((l) => JSON.parse(l) as { msg?: string; req?: { method?: string; url?: string } });
+  assert.ok(logged.length > 1000, `only ${logged.length} log lines`);
+  for (const route of STAGE3_ROUTES) {
+    const { method, re } = shapeOf(route);
+    assert.ok(logged.some((l) => l.msg === "incoming request" && l.req?.method === method && re.test(l.req?.url ?? "")), `the scanned log has no ${route}`);
+  }
+
+  // Everything secret that crossed the service in this run: what makeApp() noted (JSON), what
+  // test 32's record noted (forms, headers, protocol answers), the application secrets, the
+  // master keys and every signing key's private part.
+  const secrets = new Map<string, string>();
+  const add = (value: string, kind: string): void => { if (value.length >= 6) secrets.set(value, kind); };
+  for (const p of seen.passwords) add(p, "password");
+  for (const t of seen.tokens) add(t, "code, token or secret");
+  // Interaction ids are in the addresses by design (and in the library's _interaction cookies,
+  // whose .sig cookie is what protects them): every id any app was asked for is set aside.
+  for (const r of answered) for (const m of r.url.matchAll(/\/(?:interaction|oidc\/auth)\/([A-Za-z0-9_-]{10,})/g)) interactionIds.add(m[1]!);
+  for (const c of seen.cookies) if (!interactionIds.has(c)) add(c, "cookie value");
+  for (const t of seen.totpSecrets) {
+    const raw = Buffer.from(base32Decode(t));
+    for (const form of [t, t.toLowerCase(), raw.toString("hex"), raw.toString("base64"), raw.toString("base64url")]) add(form, "TOTP secret");
+  }
+  for (const c of seen.recoveryCodes) for (const form of [c, c.toLowerCase(), c.replaceAll("-", ""), c.replaceAll("-", "").toLowerCase()]) add(form.trim(), "recovery code");
+  for (const k of [...Object.values(cfg.keys.byVersion), cfg.keys.recoveryPepper, cfg.keys.csrfSecret]) {
+    for (const form of [k.toString("base64"), k.toString("base64url"), k.toString("hex")]) add(form, "key");
+  }
+  const keyRows = (await owner.query<{ id: string; private_ciphertext: Buffer; private_nonce: Buffer; key_version: number }>(
+    "SELECT id, private_ciphertext, private_nonce, key_version FROM signing_keys")).rows;
+  assert.ok(keyRows.length >= 2);
+  let keyPart = "";
+  for (const r of keyRows) {
+    const der = openFor({ masterKeys: cfg.keys.byVersion, keyVersion: r.key_version, ciphertext: r.private_ciphertext, nonce: r.private_nonce, purpose: "signing-key", id: r.id });
+    const jwk = createPrivateKey({ key: der, format: "der", type: "pkcs8" }).export({ format: "jwk" });
+    for (const part of [jwk.d!, jwk.p!, jwk.q!, jwk.dp!, jwk.dq!, jwk.qi!, der.toString("base64"), der.toString("hex")]) add(part, "private key");
+    keyPart = jwk.d!;
+  }
+  for (const [kind, set] of Object.entries(seen)) assert.ok(set.size >= 3, `the record of ${kind} is too small to mean anything (${set.size})`);
+  assert.ok(seen.tokens.has(fresh.refresh_token!) && seen.tokens.has(fresh.id_token) && seen.tokens.has(fresh.access_token), "the record holds the tour's tokens");
+
+  const STANDALONE_SIX_DIGITS = /(?<![0-9A-Za-z.])\d{6}(?![0-9A-Za-z])/g;
+  const leaksIn = (where: string, text: string, setAside: ReadonlySet<string> = new Set()): string[] => {
+    const found: string[] = [];
+    for (const [value, kind] of secrets) if (!setAside.has(value) && text.includes(value)) found.push(`${kind} in ${where}`);
+    for (const c of text.match(STANDALONE_SIX_DIGITS) ?? []) if (seen.codes.has(c)) found.push(`one-time code in ${where}`);
+    return found;
+  };
+  // The logger's own bookkeeping numbers are removed so that they cannot be mistaken for a code.
+  const logText = capturedLogs().replace(/"(pid|time|remotePort|responseTime)":[0-9.]+/g, "").replace(/"(hostname|reqId)":"[^"]*"/g, "");
+  // Every audit row of every organisation and of the operator chain: the metadata and every other column.
+  let auditText = "";
+  let auditRows = 0;
+  const tenants = (await pool.query<{ id: string }>("SELECT id FROM tenants")).rows;
+  for (const t of tenants) {
+    for (const r of await rows<{ j: string }>(t.id, "SELECT row_to_json(a)::text AS j FROM audit_events a WHERE tenant_id = $1", [t.id])) { auditText += `${r.j}\n`; auditRows++; }
+  }
+  for (const r of (await owner.query<{ j: string }>("SELECT row_to_json(a)::text AS j FROM platform_audit_events a")).rows) { auditText += `${r.j}\n`; auditRows++; }
+  assert.ok(auditRows >= 300, `only ${auditRows} audit rows`);
+  for (const action of ["oidc.authorize", "oidc.token.issue", "oidc.token.refresh", "oidc.userinfo", "oidc.logout", "platform.application.create"]) {
+    assert.ok(auditText.includes(`"action":"${action}"`), `no ${action} event was written in this run`);
+  }
+  // The token table (section 2.8): identifiers are stored hashed, so no row holds anything secret.
+  // The runtime role cannot read it; the owner role reads each organisation's rows in its context,
+  // then the rows of no organisation.
+  const ownerRows = async (sql: string, tenantId?: string): Promise<Array<{ j: string }>> => {
+    await owner.query("BEGIN");
+    try {
+      if (tenantId) await owner.query("SELECT set_config('app.tenant_id', $1, true)", [tenantId]);
+      const found = (await owner.query<{ j: string }>(sql)).rows;
+      await owner.query("COMMIT");
+      return found;
+    } catch (err) {
+      await owner.query("ROLLBACK");
+      throw err;
+    }
+  };
+  let recordText = "";
+  let records = 0;
+  for (const t of tenants) for (const r of await ownerRows("SELECT row_to_json(r)::text AS j FROM oidc_records r", t.id)) { recordText += `${r.j}\n`; records++; }
+  for (const r of await ownerRows("SELECT row_to_json(r)::text AS j FROM oidc_records r WHERE tenant_id IS NULL")) { recordText += `${r.j}\n`; records++; }
+  assert.ok(records >= 20, `only ${records} rows of oidc_records`);
+  // The one exception, by the library's design (decision 109): while the sign-out question is open,
+  // its session record keeps the form's token (state.secret) to compare with the confirmation.
+  assert.ok(logoutFormTokens.size >= 3);
+  assert.ok([...logoutFormTokens].some((x) => recordText.includes(`"secret": "${x}"`)), "the library keeps the sign-out form token in its session");
+  // Every email, except those that exist to deliver a link, which carry their token on purpose.
+  const emails = JSON.stringify(allSent.flat().filter((mail) => !["verify", "invite", "password_reset"].includes(mail.kind)));
+
+  // The scan can see: a planted value of each kind is found.
+  const planted = JSON.stringify({ a: org.ownerPassword, b: ` ${[...seen.codes][0]} `, c: fresh.refresh_token, d: webSecret, e: keyPart, f: tokens.id_token });
+  assert.deepEqual([...new Set(leaksIn("probe", planted))].sort(),
+    ["code, token or secret in probe", "one-time code in probe", "password in probe", "private key in probe"]);
+
+  const leaks = [...leaksIn("the request log", logText), ...leaksIn("the audit log", auditText), ...leaksIn("an email", emails), ...leaksIn("oidc_records", recordText, logoutFormTokens)];
+  assert.deepEqual([...new Set(leaks)], []);
+});
+
 test("28. every action written during the run is in the catalogue; the document matches the constant", async () => {
   // The document: the catalogue table of docs/events.md, one row per name, with its chains.
   const doc = await readFile(new URL("../../../docs/events.md", import.meta.url), "utf8");

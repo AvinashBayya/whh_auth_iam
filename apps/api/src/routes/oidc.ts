@@ -15,7 +15,7 @@ import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
 import type Provider from "oidc-provider";
 import type { AppConfig } from "../../../../packages/core/src/config.ts";
 import { rateLimitHit, rateLimitReached } from "../db/tenant-db.ts";
-import { sha256Hex } from "../http/guards.ts";
+import { requireAllowedOrigin, sha256Hex } from "../http/guards.ts";
 import { errorPage, PAGE_HEADERS } from "../oidc/pages.ts";
 import { DISCOVERY_PATH, OIDC_PATHS } from "../oidc/provider.ts";
 import { currentOidcContext, runWithOidcContext, type OidcRequestContext } from "../oidc/request-context.ts";
@@ -168,6 +168,10 @@ export function oidcRoutes({ config: cfg, provider, clock }: OidcRoutesOptions) 
   if (provider) installProtocolAudit(provider);
   const callback = provider?.callback();
 
+  const originAllowed = (req: FastifyRequest): boolean => {
+    try { requireAllowedOrigin(req, cfg); return true; } catch { return false; }
+  };
+
   /** 429 at the authorization endpoint: the plain error page; the request was not validated. */
   const pageTooMany = (reply: FastifyReply) =>
     reply.code(429).headers({ ...PAGE_HEADERS, "Retry-After": "60" }).type("text/html; charset=utf-8")
@@ -223,6 +227,14 @@ export function oidcRoutes({ config: cfg, provider, clock }: OidcRoutesOptions) 
               .send({ error: "temporarily_unavailable", error_description: "Sign-in is not available." });
           }
           if (await limited(req, reply, route)) return reply;
+          // Section 5.1: every page post carries the service's Origin. The sign-out confirmation
+          // (and the "someone else is signed in" question) posts its form to the library, which
+          // checks only its own form token; this checks the Origin before the library runs.
+          if (route === `POST ${OIDC_PATHS.end_session}/confirm` && !originAllowed(req)) {
+            protocolLog(req.log, "oidc.logout", "failure", "bad_origin", null, req.ip);
+            return reply.code(403).headers(PAGE_HEADERS).type("text/html; charset=utf-8")
+              .send(errorPage("Sign-in error", "This form could not be accepted. Go back to the application and start again."));
+          }
 
           const raw = reply.raw;
           for (const [name, value] of Object.entries(reply.getHeaders())) {

@@ -322,6 +322,11 @@ session's `auth_methods`: `{pwd}` → `pwd`; `{pwd,otp}` →
 - Each adapter call is one statement on the pool with no transaction held across calls. The
   adapter never takes a second pooled connection while a transaction is open.
 - Expiry index on `expires_at` (decision A-4); `iam prune` deletes expired rows.
+- As built (decision 109): one value the library keeps in a record is a secret of a kind. While
+  the sign-out question is open, its session record holds that form's token (`state.secret`), to
+  compare with the confirmation. It is a single-use form token, not an identifier; the
+  confirmation also needs the service's `Origin` (section 4). Test 32 scans every row and sets
+  only these aside.
 
 ### 2.9 Sealed secrets (decision A-2)
 
@@ -599,7 +604,8 @@ RP-initiated logout. Parameters: `id_token_hint` (recommended), `client_id`,
 
 The library shows the sign-out confirmation page (section 5.6), also when this browser has no
 library session (decision 102). Confirming (`POST /oidc/session/end/confirm`, with the library's
-own form token) ends the library session and, when this browser's session cookie names a
+own form token, and the service's `Origin` like every page post, section 5.1: checked before the
+library runs, `403` and the error page otherwise, decision 109) ends the library session and, when this browser's session cookie names a
 service session of the person the library signed out, that service session
 (`revoked_reason` `rp_logout`; the cookie is cleared), and with it every grant of that session
 (section 2.4), before the browser is sent to `post_logout_redirect_uri` with `state`, or to
@@ -1061,6 +1067,19 @@ is its issuer, because the demo product's library talks to it over HTTP as any p
 acceptance file reaches its service in-process at the fixed issuer `http://localhost:3000`. The
 export format's unit test (`apps/api/tests/unit/export-format.test.ts`, in `npm test`) checks
 lines that PostgreSQL wrote and hashed, with no database.
+
+As built (decision 109): tests 25, 26, 27, 32, 33, 34, 35 and 36 are in the acceptance file. Test
+32 runs last before 28 and holds the owner's two M-3 checks over the file's own run: every route of
+`stage3-routes.ts` is served and answered with success (2xx, or the redirect that is its success),
+and the log its scan reads has each of them. Its record of everything secret starts right after
+the set-up of build item 6 and reads form bodies, headers and protocol answers as well as JSON.
+It scans the request log, every organisation's audit rows, the operator chain, every email except
+those that deliver a link, and every row of `oidc_records`. Interaction ids are set aside, since
+they are in the addresses by design, and so are the library's sign-out form tokens, in
+`oidc_records` only (section 2.8). Test 36 runs the five SQL tests in a database made for it and
+checks that each table made by a stage 3 migration is in at least one of them. That all stage 0,
+1 and 2 tests pass is the whole run's result (`npm run test:db`); the changes made to them in stage
+3, each approved by the owner, are listed in `docs/STAGE-3-REPORT.md`.
 
 ## 13. Choices made while writing this contract
 
