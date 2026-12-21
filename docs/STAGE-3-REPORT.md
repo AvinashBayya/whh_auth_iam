@@ -29,8 +29,8 @@ decisions 72 to 110. It is not merged.
 | `stage3.pages.test.ts`, `stage3.phase0.test.ts`, `stage3.wiring.test.ts` | 10, 5 and 10 pass |
 | All files together | 227 of 227 pass, 19 files |
 | Real browser (headless Chrome, locally, not in CI) | Sign-in through the demo product and sign-out through the service's confirmation complete |
-| Phase 3 independent review | Pending |
-| CI on GitHub | Pending (the branch is pushed after this report is committed) |
+| Phase 3 independent review | No Critical or High finding; 2 Medium, 3 Low, 2 informational, recorded (G-6 to G-10) |
+| CI on GitHub | Run 50778974211 on `b47062b`: failed in the superuser-owner step only (decision 111); see "CI" |
 
 Every number above is from runs made on 21 December 2026, on commit `2a61537`, which has all the
 code and tests. Nothing is reported as passing that was not run.
@@ -186,7 +186,54 @@ G-1 to G-5 and the key rotation item are in contract section 16, each with a pro
 
 ## Phase 3: independent review
 
-Pending.
+One reviewer, with a fresh context and its own git worktree at `b47062b`, was given only the
+repository and the brief's instruction. It read the code, ran both suites (its first
+`npm run test:db` hit the recorded `DROP DATABASE … WITH (FORCE)` flake, its second passed, 227
+of 227), and wrote five proofs that run against the real app and database. I re-ran them on
+`27d5cc9`: all five pass, so each weakness is real as described.
+
+**No Critical or High finding.** As the brief says, nothing below is fixed; each is recorded in
+contract section 16 with a proposal (decision 112).
+
+| # | Severity | Finding | Where | Proposal |
+|---|---|---|---|---|
+| F1 (G-6) | Medium | A sign-in that replaces the browser's service session (after `prompt=login`, `max_age`, or another person signing in) leaves the old session alive; signing out ends only the session in the cookie, so a product grant made through the old one keeps refreshing until its absolute expiry, each refresh moving its idle expiry | `routes/oidc.ts:155-166`, `oidc/service-session.ts:80-99`, `flows/login.ts:287-323` | End the old session when the pages replace it for the same person (or move its grants); let a confirmed sign-out also end the session linked to the library session it signs out |
+| F2 (G-7) | Medium | The per-client rate limits count requests before the client is authenticated; a malformed Basic secret gets `400`, never counted as a failed client authentication; a few addresses can stop a product's sign-ins and refreshes | `routes/oidc.ts:184-211`, `tokenClientId()` lines 77-95 | Count the per-client token bucket only after authentication; key the authorization bucket by client and address |
+| F3 (G-8) | Low | The token table's liveness check ignores the effective `enroll_only` scope (organisation policy, required enrollment), so refresh and userinfo keep working after the policy changes | `db/migrations/011_oidc_records.sql:64-86` | Apply the routes' effective-scope rule there; Medium once a policy setting ships |
+| F4 (G-9) | Low | After `DELETE /me/mfa`, a refreshed ID token for a `require_mfa` application still says `acr` `urn:whh:acr:mfa` | `routes/mfa.ts:78-98`, `oidc/account.ts:172-179` | Refuse such a refresh, or end the session's grants when the last second factor goes |
+| F5 (G-10) | Low | In production the server accepts the owner-role database URL in its settings, so the privilege split holds against requests but not against a compromised server process | `packages/core/src/config.ts:263, 435`, `.env.example:19` | The server never reads it, and refuses it in production |
+
+Informational: each refresh moves the service session's idle expiry (contract 2.4, as designed),
+which is also what makes F1 last; the per-address limits treat every IPv6 address separately,
+which makes F2 cheaper.
+
+What the reviewer tried that held: codes and refresh tokens are single-use and a reuse revokes
+the grant; no token for another user, organisation or application; no code from an incomplete,
+`enroll_only`, locked or blocked sign-in; `prompt=login`, `max_age` and `acr_values` enforced;
+redirect addresses matched exactly; every page post needs its interaction cookie, the `Origin`
+and the form token (the sign-out confirmation the `Origin` and the library's token); no script on
+the pages; no secret in logs or audit metadata; the runtime role cannot change applications or
+keys; the role rules and step-up hold. It did not test in a real browser.
+
+The proofs are in the reviewer's worktree, not committed:
+`.claude/worktrees/agent-a89d9058a98caa6ee/apps/api/tests/review.proofs.test.ts`.
+
+## CI
+
+Run 50778974211 on `b47062b` (pushed 21 December 2026). Read in full. Every step passed except
+"Same suite with a superuser owner", which failed on two tests of `stage3.operator.test.ts`:
+
+- `iam app role remove` counted removed assignments by relying on row level security, which a
+  superuser owner bypasses (metadata said 4 where 2 were removed). Fixed in `27d5cc9`
+  (decision 111).
+- The same test's own counts, and a call of `audit_verify_chain()` made as the owner, rely on row
+  level security too. Changing them needs the owner's approval; until then that step fails.
+
+The other steps: unit tests, the no-outside-calls check and the type check; all 19 files with the
+non-superuser owner (227 of 227) and the five SQL tests; the Stage 1 and Stage 2 acceptance files
+on their own. The database errors in the container log are the ones the tests cause on purpose;
+the `NODE_TLS_REJECT_UNAUTHORIZED` warning comes from a Stage 2 test that sets it to prove a bad
+certificate is still refused.
 
 ## What was run
 
@@ -195,4 +242,4 @@ On 21 December 2026, before each commit from `59bb20a` to `2a61537`: `npm test` 
 passed, catalogue check clean). Headless Chrome against the service through the demo product,
 before and after the fix for real browsers, and on the final code.
 
-CI on GitHub: pending.
+CI on GitHub: see "CI".

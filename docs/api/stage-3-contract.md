@@ -1185,3 +1185,35 @@ are refused. Decision 89.
   since a library sign-in never belongs to one: with `prompt=none` it is answered
   `login_required`, not the `interaction_required` of section 2.4. Proposal: none; the
   integration guide says so (build items 5 and 6).
+- **G-6 (review F1, Medium).** A sign-in on the pages that creates a new service session (after
+  `prompt=login`, `max_age`, or another person signing in in the same browser) leaves the earlier
+  one alive, and no browser names it any more. Signing out (RP-initiated logout, or "Sign them
+  out?") ends only the session in the cookie, so a product grant made through the earlier session
+  keeps refreshing until that session's absolute expiry; each refresh moves its idle expiry.
+  The person can still end it from `GET /me/sessions`. Proposal: when the pages replace the
+  browser's session with a new one for the same person, end the old one with it (or move its
+  grants to the new one); and let a confirmed sign-out also end the service session linked to the
+  library session it signs out (decision 112).
+- **G-7 (review F2, Medium).** The per-client limits (section 2.10) are counted before the client
+  is authenticated, from a `client_id` anyone can send. A request whose Basic secret is not valid
+  percent-encoding is answered `invalid_request` (`400`), not `invalid_client`, so it is never
+  counted as a failed client authentication either. Two addresses can stop a product's token
+  endpoint for a minute, and a few more its authorizations; each IPv6 address is its own
+  per-address bucket. Proposal: count the per-client token bucket only after the client has
+  authenticated, and key the authorization bucket by client and address (decision 112).
+- **G-8 (review F3, Low).** `oidc_record_live` reads the stored session scope; it does not apply
+  the organisation's `mfa_required` policy or `users.mfa_enrollment_required_at`, which make a
+  session `enroll_only` for the routes. After the policy changes, a user without a second factor
+  can still refresh and call userinfo, though a new authorization goes to enrollment. The policy
+  can only be changed in the database today, so this is Low until a policy setting ships.
+  Proposal: apply the same effective-scope rule in `oidc_record_live` (decision 112).
+- **G-9 (review F4, Low).** After `DELETE /me/mfa` the session and its grants stay, and a refresh
+  checks section 2.4 conditions 6 to 8 only, so a refreshed ID token for a `require_mfa`
+  application still says `acr` `urn:whh:acr:mfa` and `amr` with `otp`. Proposal: on refresh,
+  refuse a grant whose application needs a second factor when the user no longer has one, or end
+  the grants of the session when the last second factor is removed (decision 112).
+- **G-10 (review F5, Low).** In production the server accepts `MIGRATION_DATABASE_URL` (the owner
+  role) in its own settings, and `.env.example` puts it in the same file, so the database
+  privilege split (decision 84) holds against requests but not against a compromise of the server
+  process. Proposal: the server never reads the owner URL, and refuses to start with it in
+  production (decision 112).

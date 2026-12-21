@@ -13,9 +13,9 @@ Last updated: 2026-12-21, Claude Opus 5.5 in Claude Code (VS Code extension).
 |---|---|
 | Stage | 3 — product sign-in, products and roles, event catalogue and export |
 | Brief | `docs/prompts/stage-3-prompt.md` |
-| Phase | 3 (independent review), started; the reviewer is running |
+| Phase | 3 (independent review): done, no Critical or High; findings recorded (decision 112) |
 | Branch | `stage-3` |
-| Last commit | The commit that adds this version: "fix(stage-3): iam app role remove counts each organisation's assignments by tenant_id". Before it: `b47062b` docs: Stage 3 report at the end of phase 2 |
+| Last commit | The commit that adds this version: "docs: Stage 3 phase 3, the independent review's findings recorded". Before it: `27d5cc9` fix(stage-3): iam app role remove counts each organisation's assignments by tenant_id |
 | Pushed? | Yes, up to `b47062b` (CI run 50778974211: failed in the step "Same suite with a superuser owner", decision 111). Later commits not yet pushed |
 | Tests on last commit | `npm test` exit 0 (7 unit suites, no-outside-calls check on 55 files, type check). `npm run test:db` exit 0: 19 files, 227 of 227 tests, 5 SQL tests passed, catalogue check: 55 chain/action pairs, all in the catalogue |
 
@@ -40,22 +40,18 @@ Acceptance tests passing: 36 of 36, none missing. Tests 2 and 24 are in `apps/ap
 
 ## Next step
 
-Phase 2 is done and reported (`docs/STAGE-3-REPORT.md`). Phase 3 has started: one independent
-reviewer, fresh context, its own git worktree, given only the repository and the brief's
-instruction. While it runs, do not run tests on the local database `iam_test` (it uses it); use
-`TEST_DB=<another name>` for local runs.
+Phase 3's review is done: no Critical or High, nothing to fix; the findings are recorded as G-6 to
+G-10 (decision 112, `docs/STAGE-3-REPORT.md`).
 
 1. When the owner answers the question below: make the two test changes in
-   `stage3.operator.test.ts` (or not), run both suites in full, commit, push, read the whole CI
-   log.
-2. When the reviewer reports: fix Critical and High with a test each; record every other finding
-   with a proposal and do not fix it. Add the review to `docs/STAGE-3-REPORT.md`.
-3. Then the pull request from `stage-3` to `main` (never merged by the agent), and the whole CI
-   log of its final commit.
+   `stage3.operator.test.ts` (or not), run both suites in full, commit, push, and read the whole
+   CI log of the pushed commit.
+2. Then the pull request from `stage-3` to `main` (never merged by the agent), and the whole CI
+   log of its final commit; add both to `docs/STAGE-3-REPORT.md`.
 
 ## Uncommitted work
 
-None. `docs/prompts/` is the owner's brief folder and is never committed.
+None. `docs/prompts/` is the owner's brief folder and is never committed. `.claude/` holds the reviewer's git worktree with its uncommitted proofs (`apps/api/tests/review.proofs.test.ts`); it is not part of the repository.
 
 ## Waiting for the owner
 
@@ -113,6 +109,8 @@ Given by the owner for Stage 3. They end when Stage 3 merges unless the owner sa
 ## Known open items for this stage
 
 - G-1 to G-5, and running servers learning of a key rotation only at restart: contract section 16.
+- G-6 to G-10, the independent review's findings F1 to F5 (two Medium, three Low): contract
+  section 16, decision 112.
 - G-5 is also explained to product developers in `docs/integration/connect-a-product.md`.
 - The library keeps the sign-out form token in its session record (`state.secret`) while the
   question is open: decision 109.
