@@ -15,7 +15,7 @@ Last updated: 2026-12-21, Claude Opus 5.5 in Claude Code (VS Code extension).
 | Brief | `docs/prompts/stage-3-prompt.md` |
 | Phase | 2 (build) |
 | Branch | `stage-3` |
-| Last commit | The commit that adds this version: "test(stage-3): readIdToken checks ID tokens with jose, pinned as a devDependency". Before it: `a1509b2` docs(CLAUDE.md): rule 7, where a new tenant table's isolation is tested |
+| Last commit | The commit that adds this version: "docs: Stage 3 report at the end of phase 2". Before it: `2a61537` test(stage-3): readIdToken checks ID tokens with jose, pinned as a devDependency |
 | Pushed? | No. `stage-3` has never been pushed; it is pushed after the commits listed under "Next step" |
 | Tests on last commit | `npm test` exit 0 (7 unit suites, no-outside-calls check on 55 files, type check). `npm run test:db` exit 0: 19 files, 227 of 227 tests, 5 SQL tests passed, catalogue check: 55 chain/action pairs, all in the catalogue |
 
@@ -42,11 +42,12 @@ Acceptance tests passing: 36 of 36, none missing. Tests 2 and 24 are in `apps/ap
 
 Phase 2 is done. In order, each commit after both suites pass in full:
 
-Done: CLAUDE.md rule 7 (`a1509b2`); `readIdToken` with `jose` and CLAUDE.md rule 3 (decision 110).
+Done: CLAUDE.md rule 7 (`a1509b2`); `readIdToken` with `jose` and CLAUDE.md rule 3 (`2a61537`,
+decision 110); `docs/STAGE-3-REPORT.md` at the end of phase 2 (its phase 3, CI and pull request
+sections say "pending").
 
-1. `docs/STAGE-3-REPORT.md`, including which build items were not written test-first.
-2. Push `stage-3`, read the whole CI log.
-3. Phase 3: one independent reviewer agent with a fresh context, given only the repository and
+1. Push `stage-3`, read the whole CI log, and add the result to the report.
+2. Phase 3: one independent reviewer agent with a fresh context, given only the repository and
    the instruction in the brief (`docs/prompts/stage-3-prompt.md`, "Phase 3: one independent
    review"). Fix Critical and High with a test each; record the rest with a proposal.
 
