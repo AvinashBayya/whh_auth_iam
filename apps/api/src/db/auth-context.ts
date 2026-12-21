@@ -26,20 +26,15 @@ export const UNAUTHENTICATED = Symbol("unauthenticated");
 
 export const hashToken = (rawToken: string): Buffer => createHash("sha256").update(rawToken).digest();
 
-export async function withAuth<T>(
-  rawToken: string | undefined,
-  handler: (ctx: AuthContext, db: PoolClient) => Promise<T>,
-): Promise<T | typeof UNAUTHENTICATED> {
-  if (!rawToken) return UNAUTHENTICATED;
-  const s = (await pool.query("SELECT * FROM auth_session_lookup($1)", [hashToken(rawToken)])).rows[0];
-  if (!s) return UNAUTHENTICATED;
-  const t = (await pool.query("SELECT status FROM tenants WHERE id = $1", [s.tenant_id])).rows[0];
-  if (!t || t.status !== "active") return UNAUTHENTICATED;
-  // Slide idle_expires_at forward at most once per minute per session, for an active user only.
-  // This is its OWN short transaction and it has ended before the handler's begins. A handler's
-  // transaction must not start out holding its session row: it may need a user row next, and
-  // the lock order is user row first, session rows after (tenant-db.ts rule 6).
-  const refreshed = await withTenant(s.tenant_id, async (db) => (await db.query<{ idle_expires_at: Date }>(
+/**
+ * Slide a session's idle expiry forward, at most once per minute per session, for an active user
+ * only (stage 1 section 2.4): to least(now + idle, absolute expiry). One short transaction of its
+ * own. Returns the new idle expiry, or undefined when nothing moved. Used by withAuth() for every
+ * request with the session cookie, and for a successful refresh of a product's tokens (stage 3
+ * section 2.4).
+ */
+export async function slideIdleExpiry(tenantId: string, sessionId: string): Promise<Date | undefined> {
+  return withTenant(tenantId, async (db) => (await db.query<{ idle_expires_at: Date }>(
     `UPDATE sessions s
         SET last_seen_at = now(),
             idle_expires_at = LEAST(now() + make_interval(secs => p.session_idle_seconds), s.absolute_expires_at)
@@ -49,8 +44,23 @@ export async function withAuth<T>(
         AND s.last_seen_at <= now() - interval '60 seconds'
         AND EXISTS (SELECT 1 FROM users u WHERE u.id = s.user_id AND u.tenant_id = s.tenant_id AND u.status = 'active')
      RETURNING s.idle_expires_at`,
-    [s.id, s.tenant_id],
-  )).rows[0]);
+    [sessionId, tenantId],
+  )).rows[0]?.idle_expires_at);
+}
+
+export async function withAuth<T>(
+  rawToken: string | undefined,
+  handler: (ctx: AuthContext, db: PoolClient) => Promise<T>,
+): Promise<T | typeof UNAUTHENTICATED> {
+  if (!rawToken) return UNAUTHENTICATED;
+  const s = (await pool.query("SELECT * FROM auth_session_lookup($1)", [hashToken(rawToken)])).rows[0];
+  if (!s) return UNAUTHENTICATED;
+  const t = (await pool.query("SELECT status FROM tenants WHERE id = $1", [s.tenant_id])).rows[0];
+  if (!t || t.status !== "active") return UNAUTHENTICATED;
+  // This is its OWN short transaction and it has ended before the handler's begins. A handler's
+  // transaction must not start out holding its session row: it may need a user row next, and
+  // the lock order is user row first, session rows after (tenant-db.ts rule 6).
+  const refreshed = await slideIdleExpiry(s.tenant_id, s.id);
   return withTenant(s.tenant_id, async (db) => {
     const u = (await db.query(
       `SELECT u.role, u.status,
@@ -69,7 +79,7 @@ export async function withAuth<T>(
       scope: s.scope,
       mfaVerifiedAt: s.mfa_verified_at,
       authTime: s.auth_time,
-      idleExpiresAt: refreshed?.idle_expires_at ?? s.idle_expires_at,
+      idleExpiresAt: refreshed ?? s.idle_expires_at,
       absoluteExpiresAt: s.absolute_expires_at,
       hasConfirmedMfa: u.has_mfa === true,
       mfaRequired: u.mfa_required !== false,
@@ -102,3 +112,14 @@ export const PERMISSIONS: Record<Role, ReadonlySet<string>> = {
   auditor: new Set(["user:read", "audit:read"]),
 };
 export const can = (role: Role, perm: string): boolean => PERMISSIONS[role]?.has(perm) ?? false;
+
+/**
+ * Who may reset whose second factor, and who may unlock whose account (contract section 7). An admin may reset a member or an
+ * auditor. Only an owner may reset an admin or another owner. Nobody may reset themselves; that
+ * is checked separately, before this.
+ */
+export function mayResetMfa(actor: Role, target: Role): boolean {
+  if (actor === "owner") return true;
+  if (actor === "admin") return target === "member" || target === "auditor";
+  return false;
+}

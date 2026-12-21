@@ -297,9 +297,11 @@ test("r3-2d: the organisation's owners and admins are emailed at every block", a
   assert.deepEqual(mailsTo(sentA, "password_reset_required", member.email).at(-1)!.args, [true], "the user is told to ask them");
   assert.ok(hasAudit(await auditOf(org.tenantId), "auth.password.reset_required", "failure", { block: 3, unlock_required: true }));
 
-  // When the blocked account is the owner's, the owner gets their own email and the admin gets the notice.
+  // When the blocked account is the owner's, the owner gets their own email. The admin is not
+  // told: an admin may not unlock an owner (stage 3 phase 0, R4-2; changed with the owner's
+  // approval, from [3, 4]).
   await wrongCodes(A, org.slug, owner, 10, owner.password);
-  assert.deepEqual([notices(owner.email).length, notices(admin.email).length], [3, 4]);
+  assert.deepEqual([notices(owner.email).length, notices(admin.email).length], [3, 3]);
   assert.equal(mailsTo(sentA, "password_reset_required", owner.email).length, 1);
 
   // Nothing secret is in any of these emails.

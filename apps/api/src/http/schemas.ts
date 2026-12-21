@@ -51,9 +51,32 @@ export const createInvitationBodySchema = z.strictObject({
   current_password: currentPasswordAgain,
 });
 
+// Stage 3, contract section 6. The role keys themselves (the application's, no repeats) are
+// checked by the route after the permission, freshness, target and role-rule checks.
+export const userApplicationParamsSchema = z.strictObject({
+  id: z.string().uuid("must be a UUID"),
+  applicationId: z.string().uuid("must be a UUID"),
+});
+
+export const setApplicationRolesBodySchema = z.strictObject({
+  roles: z.array(z.string().min(1).max(63)).max(50, "must have at most 50 keys"),
+  current_password: currentPasswordAgain,
+});
+
 export const usersQuerySchema = z.object({
   limit: z.coerce.number().int().min(1).max(100).default(50),
   after: z.string().uuid("must be a UUID").optional(),
+});
+
+// Stage 3, section 7: GET /audit/events. Times are RFC 3339 with an offset (Z or +hh:mm).
+const rfc3339 = z.iso.datetime({ offset: true, message: "must be an RFC 3339 time with an offset" });
+export const auditEventsQuerySchema = z.object({
+  after_seq: z.coerce.number().int().min(0).max(Number.MAX_SAFE_INTEGER).default(0),
+  limit: z.coerce.number().int().min(1).max(500).default(100),
+  action: z.string().min(1).max(100).optional(),
+  actor: z.string().uuid("must be a UUID").optional(),
+  since: rfc3339.optional(),
+  until: rfc3339.optional(),
 });
 
 // ---- stage 2

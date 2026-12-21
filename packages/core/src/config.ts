@@ -1,3 +1,4 @@
+import { BlockList, isIP } from "node:net"; // egress-ok: address parsing only (isIP, BlockList); no socket is opened
 // Startup configuration validation. Zero dependencies.
 // - Collects ALL problems and throws once (fail fast at boot, nothing half-configured).
 // - Error messages name variables and rules but NEVER include values.
@@ -36,6 +37,12 @@ export type AppConfig = Readonly<{
     authenticator: string | undefined;
     cors: string[];
   };
+  /**
+   * The reverse proxies in front of this service: literal addresses and CIDR ranges. Forwarded
+   * headers (client address, scheme, host) are believed only on a connection from one of them.
+   * Empty: no forwarded header is believed.
+   */
+  trustedProxies: readonly string[];
   db: {
     appUrl: string;
     migrationUrl: string | undefined;
@@ -68,6 +75,11 @@ export type AppConfig = Readonly<{
     mfaPerAccount: number;
     signupPerIpPerHour: number;
     invitesPerTenantPerHour: number;
+    oidcAuthorizePerIpPerMin: number;
+    oidcAuthorizePerClientPerMin: number;
+    oidcTokenPerIpPerMin: number;
+    oidcTokenPerClientPerMin: number;
+    oidcClientAuthFailsPerIp: number;
   };
   quotas: { users: number; oidcApps: number };
   email: {
@@ -89,6 +101,27 @@ const PLACEHOLDER = /change[_-]?me|example|placeholder|your[_-]|todo|xxx/i;
 const BAD_DB_USERS = new Set(["postgres", "root", "admin", "superuser", "iam_owner"]);
 // OWASP Argon2id minimum equivalent configurations (m in KiB, t iterations, p parallelism)
 const ARGON2_OK: ReadonlyArray<readonly [number, number]> = [[47104, 1], [19456, 2], [12288, 3], [9216, 4], [7168, 5]];
+
+// TRUSTED_PROXIES: it must never be possible to trust every peer (stage 3 brief, phase 0).
+const MAX_TRUSTED_PROXIES = 32;
+const MIN_PROXY_PREFIX = { 4: 8, 6: 32 } as const; // nothing wider than 10.0.0.0/8 or a /32 of IPv6
+const IPV4_MAPPED = new BlockList();
+IPV4_MAPPED.addSubnet("::ffff:0:0", 96, "ipv6");
+
+/** Why `entry` is not acceptable in TRUSTED_PROXIES, or null. */
+function trustedProxyProblem(entry: string): string | null {
+  const notAddress = "contains an entry that is not an IP address or a CIDR range";
+  const m = /^([0-9A-Fa-f:.]+)(?:\/(0|[1-9][0-9]{0,2}))?$/.exec(entry);
+  if (!m) return notAddress;
+  const family = isIP(m[1]!);
+  if (family !== 4 && family !== 6) return notAddress;
+  const bits = family === 4 ? 32 : 128;
+  const prefix = m[2] === undefined ? bits : Number(m[2]);
+  if (prefix > bits) return notAddress;
+  if (family === 6 && IPV4_MAPPED.check(m[1]!, "ipv6")) return "must give IPv4 proxies as IPv4, not as IPv4-mapped IPv6";
+  if (prefix < MIN_PROXY_PREFIX[family]) return `contains a range that is too wide (the shortest prefix allowed is /${MIN_PROXY_PREFIX[4]} for IPv4 and /${MIN_PROXY_PREFIX[6]} for IPv6)`;
+  return null;
+}
 
 function makeReader(env: Record<string, string | undefined>, problems: string[]) {
   const raw = (k: string): string | undefined => (env[k] === undefined || env[k] === "" ? undefined : String(env[k]));
@@ -156,6 +189,17 @@ function makeReader(env: Record<string, string | undefined>, problems: string[])
       }
       return out;
     },
+    /** A comma-separated list of literal IP addresses and CIDR ranges. Empty when not set. */
+    proxyList(k: string): string[] {
+      const parts = (raw(k) ?? "").split(",").map((s) => s.trim()).filter(Boolean);
+      if (parts.length > MAX_TRUSTED_PROXIES) {
+        bad(k, `must list at most ${MAX_TRUSTED_PROXIES} addresses or ranges`);
+        return [];
+      }
+      const whys = new Set(parts.map(trustedProxyProblem).filter((w): w is string => w !== null));
+      for (const why of whys) bad(k, why);
+      return whys.size ? [] : parts;
+    },
     // 32 random bytes, base64 / base64url
     key32(k: string, { required = true }: { required?: boolean } = {}): Buffer | undefined {
       const v = raw(k);
@@ -188,6 +232,7 @@ export function loadConfig(env: Record<string, string | undefined> = process.env
   const webOrigin = r.origin("WEB_ORIGIN");
   const authenticatorOrigin = r.origin("AUTHENTICATOR_ORIGIN", { required: false });
   const corsOrigins = r.originList("CORS_ALLOWED_ORIGINS");
+  const trustedProxies = r.proxyList("TRUSTED_PROXIES");
   const logLevel = r.oneOf("LOG_LEVEL", LOG_LEVELS, { def: "info" });
   if (strict) {
     for (const [k, v] of [["APP_ORIGIN", appOrigin], ["WEB_ORIGIN", webOrigin], ["AUTHENTICATOR_ORIGIN", authenticatorOrigin]] as const) {
@@ -199,6 +244,18 @@ export function loadConfig(env: Record<string, string | undefined> = process.env
         break;
       }
     }
+  }
+  // Stage 3, decision D-1. APP_ORIGIN is the issuer of the sign-in service. In hosted mode it is
+  // https, except on this machine (localhost or 127.0.0.1) with NODE_ENV development or test.
+  // With NODE_ENV=test the service never starts on any other host, so a test setting cannot
+  // serve real users over http.
+  if (appOrigin) {
+    const host = new URL(appOrigin).hostname;
+    const loopback = host === "localhost" || host === "127.0.0.1";
+    if (!strict && deploymentMode === "hosted" && !appOrigin.startsWith("https://") && !loopback) {
+      problems.push("APP_ORIGIN must use https in hosted mode unless its host is localhost or 127.0.0.1");
+    }
+    if (nodeEnv === "test" && !loopback) problems.push("APP_ORIGIN must be on localhost or 127.0.0.1 when NODE_ENV is test");
   }
 
   // ---- database
@@ -299,6 +356,14 @@ export function loadConfig(env: Record<string, string | undefined> = process.env
     mfaPerAccount: r.int("RL_MFA_PER_ACCOUNT", { min: 3, max: 100, def: 10 }),
     signupPerIpPerHour: r.int("RL_SIGNUP_PER_IP_PER_HOUR", { min: 1, max: 100, def: 5 }),
     invitesPerTenantPerHour: r.int("RL_INVITES_PER_TENANT_PER_HOUR", { min: 1, max: 500, def: 20 }),
+    // Stage 3 contract section 2.10. The token endpoint's limits are high because a product
+    // server sends every user's refreshes from one address.
+    oidcAuthorizePerIpPerMin: r.int("RL_OIDC_AUTHORIZE_PER_IP_PER_MIN", { min: 1, max: 6000, def: 60 }),
+    oidcAuthorizePerClientPerMin: r.int("RL_OIDC_AUTHORIZE_PER_CLIENT_PER_MIN", { min: 1, max: 60000, def: 600 }),
+    oidcTokenPerIpPerMin: r.int("RL_OIDC_TOKEN_PER_IP_PER_MIN", { min: 1, max: 60000, def: 600 }),
+    oidcTokenPerClientPerMin: r.int("RL_OIDC_TOKEN_PER_CLIENT_PER_MIN", { min: 1, max: 60000, def: 1200 }),
+    // Failed client authentication per address, in a 15-minute window.
+    oidcClientAuthFailsPerIp: r.int("RL_OIDC_CLIENT_AUTH_FAILS_PER_IP", { min: 1, max: 1000, def: 10 }),
   };
 
   // ---- email
@@ -366,6 +431,7 @@ export function loadConfig(env: Record<string, string | undefined> = process.env
     port: port!,
     logLevel: logLevel!,
     origins: { app: appOrigin!, web: webOrigin!, authenticator: authenticatorOrigin, cors: corsOrigins! },
+    trustedProxies: Object.freeze(trustedProxies),
     db: { appUrl: dbUrl!.toString(), migrationUrl: migUrl?.toString(), testUrl: testUrl?.toString(), poolMax: dbPoolMax! },
     keys: { activeVersion: activeVersion!, byVersion, recoveryPepper: recoveryPepper!, csrfSecret: csrfSecret! },
     argon2: { m: argon.m!, t: argon.t!, p: argon.p! },
@@ -388,6 +454,11 @@ export function loadConfig(env: Record<string, string | undefined> = process.env
       mfaPerAccount: rateLimits.mfaPerAccount!,
       signupPerIpPerHour: rateLimits.signupPerIpPerHour!,
       invitesPerTenantPerHour: rateLimits.invitesPerTenantPerHour!,
+      oidcAuthorizePerIpPerMin: rateLimits.oidcAuthorizePerIpPerMin!,
+      oidcAuthorizePerClientPerMin: rateLimits.oidcAuthorizePerClientPerMin!,
+      oidcTokenPerIpPerMin: rateLimits.oidcTokenPerIpPerMin!,
+      oidcTokenPerClientPerMin: rateLimits.oidcTokenPerClientPerMin!,
+      oidcClientAuthFailsPerIp: rateLimits.oidcClientAuthFailsPerIp!,
     },
     quotas: { users: quotas.users!, oidcApps: quotas.oidcApps! },
     email: { provider: emailProvider!, from: emailFrom!, smtp },
@@ -405,6 +476,7 @@ export function summarize(cfg: AppConfig) {
     deploymentMode: cfg.deploymentMode,
     port: cfg.port,
     origins: cfg.origins,
+    trustedProxies: cfg.trustedProxies,
     db: { host: db.host, name: db.pathname.slice(1), user: decodeURIComponent(db.username), poolMax: cfg.db.poolMax },
     keys: { activeVersion: cfg.keys.activeVersion, versionsLoaded: Object.keys(cfg.keys.byVersion).map(Number), secrets: "[redacted]" },
     argon2: cfg.argon2,

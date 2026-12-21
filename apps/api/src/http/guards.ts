@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import type { FastifyRequest } from "fastify";
 import type { PoolClient } from "pg";
 import type { AppConfig } from "../../../../packages/core/src/config.ts";
-import { can, UNAUTHENTICATED, withAuth, type AuthContext } from "../db/auth-context.ts";
+import { can, mayResetMfa, UNAUTHENTICATED, withAuth, type AuthContext, type Role } from "../db/auth-context.ts";
 import { auditInTx, rateLimitHit, recordAudit, withTenant, type AuditEvent } from "../db/tenant-db.ts";
 import { notify, type SecurityMailer } from "../email/mailer.ts";
 import type { Clock } from "../security/clock.ts";
@@ -77,8 +77,16 @@ export async function recordFailure(req: FastifyRequest, tenantId: string, event
 
 export type RateLimitSpec = { key: string; windowSeconds: number; max: number };
 
+/**
+ * The CSRF token of a sign-in page (stage 3, decision A-6): a hidden form field, computed for
+ * `interaction:{uid}` instead of the session id. The same check as the header token, on another
+ * binding; there is no option that skips it.
+ */
+export type FormCsrf = { bindTo: string; submitted: unknown };
+
 export type AuthGuardOptions = {
-  csrf?: boolean;
+  /** `true`: the X-CSRF-Token header, bound to the session. A FormCsrf: a sign-in page's form field. */
+  csrf?: true | FormCsrf;
   /**
    * Let an `enroll_only` session call this route. The default is the safe one: a route is
    * `full`-only unless it says otherwise (contract 2.5). Only GET /me, logout and the
@@ -131,6 +139,18 @@ export async function runWithAuth<T>(
   return guarded(req, cfg, opts, handler);
 }
 
+/**
+ * A session as every guard sees it (contract 2.5), decided from the database on each request:
+ * null when it is not signed in (it has no second-factor check but its user now has a confirmed
+ * second factor); `enroll_only` if it was created as one, or if a second factor is now required
+ * and the user has none. Shared by the routes' guards and product sign-in (stage 3).
+ */
+export function effectiveSession(stored: AuthContext): AuthContext | null {
+  if (stored.hasConfirmedMfa && stored.mfaVerifiedAt === null) return null;
+  const enrollOnly = stored.scope === "enroll_only" || (stored.mfaRequired && !stored.hasConfirmedMfa);
+  return { ...stored, scope: enrollOnly ? "enroll_only" : "full" };
+}
+
 async function guarded<T>(
   req: FastifyRequest,
   cfg: AppConfig,
@@ -139,15 +159,13 @@ async function guarded<T>(
 ): Promise<T> {
   const rawToken = parseCookie(req.headers.cookie, cfg.session.cookieName);
   const result = await withAuth(rawToken, async (stored, db) => {
-    if (stored.hasConfirmedMfa && stored.mfaVerifiedAt === null) {
-      throw unauthenticated();
-    }
-    const enrollOnly = stored.scope === "enroll_only" || (stored.mfaRequired && !stored.hasConfirmedMfa);
-    const ctx: AuthContext = { ...stored, scope: enrollOnly ? "enroll_only" : "full" };
+    const ctx = effectiveSession(stored);
+    if (!ctx) throw unauthenticated();
 
     if (opts.csrf) {
       requireAllowedOrigin(req, cfg);
-      if (!verifyCsrfToken(cfg.keys.csrfSecret, ctx.sessionId, req.headers["x-csrf-token"])) {
+      const [bindTo, submitted] = opts.csrf === true ? [ctx.sessionId, req.headers["x-csrf-token"]] : [opts.csrf.bindTo, opts.csrf.submitted];
+      if (!verifyCsrfToken(cfg.keys.csrfSecret, bindTo, submitted)) {
         throw csrfFailed("Invalid or missing CSRF token.");
       }
     }
@@ -228,27 +246,37 @@ export type Timeout = (ms: number) => { promise: Promise<void>; cancel(): void }
 /** Work to do once the response has been sent. It must catch its own errors. */
 export type AfterResponseTask = (ctx: { timeout: Timeout }) => Promise<void>;
 
+/**
+ * Work for after the request has ended: the response was sent, or the client went away first.
+ * push() after that moment starts the work at once.
+ */
+export type AfterResponseQueue = { push(task: AfterResponseTask): void; end(): void };
+
 declare module "fastify" {
   interface FastifyRequest {
-    /** Run by app.ts after the response has gone out. Never awaited by the request. */
-    afterResponse: AfterResponseTask[] | null;
+    /** Run by app.ts when the request has ended, sent or closed. Never awaited by the request. */
+    afterResponse: AfterResponseQueue | null;
   }
   interface FastifyInstance {
     /** Resolves when no after-response work is running. For shutdown and for tests. */
     backgroundIdle(): Promise<void>;
+    /** Whether product sign-in is served: an active signing key was loaded at start (stage 3). */
+    oidcReady: boolean;
   }
 }
 
 export type SettleDeps = {
   config: AppConfig; clock: Clock;
-  mailer: Pick<SecurityMailer, "sendPasswordResetRequired" | "sendPasswordKnown" | "sendAccountBlocked">;
+  mailer: Pick<SecurityMailer, "sendPasswordResetRequired" | "sendPasswordKnown" | "sendAccountBlocked" | "sendOperatorUnlockRequired">;
 };
 
 /**
  * An account has just had its tenth second-factor failure in a row (security/lockout.ts), so its
  * password is now treated as compromised. Record that, tell the account holder by email, and
- * tell the organisation's other owners and admins (third review, R3-2): at every block, because
- * from the third one on it is one of them who has to lift it.
+ * tell the active people who may unlock that account (third review, R3-2; fourth review,
+ * R4-2): at every block, because from the third one on it is one of them who has to lift it.
+ * If nobody in the organisation may, that third email tells the account holder that the
+ * operator must.
  * Called once per block, by the request that caused it, with no transaction open.
  * Neither the event nor any of the emails contains anything secret.
  */
@@ -263,12 +291,12 @@ export async function announcePasswordResetRequired(
   });
   try {
     const found = await withTenant(tenantId, async (db) => {
-      const who = (await db.query<{ email: string; slug: string }>(
-        "SELECT u.email, t.slug FROM users u JOIN tenants t ON t.id = u.tenant_id WHERE u.id = $1 AND u.tenant_id = $2",
+      const who = (await db.query<{ email: string; slug: string; role: Role }>(
+        "SELECT u.email, u.role, t.slug FROM users u JOIN tenants t ON t.id = u.tenant_id WHERE u.id = $1 AND u.tenant_id = $2",
         [userId, tenantId],
       )).rows[0];
-      const others = (await db.query<{ email: string }>(
-        `SELECT email FROM users
+      const others = (await db.query<{ email: string; role: Role }>(
+        `SELECT email, role FROM users
           WHERE tenant_id = $1 AND id <> $2 AND status = 'active' AND role IN ('owner', 'admin')
           ORDER BY email`,
         [tenantId, userId],
@@ -277,8 +305,16 @@ export async function announcePasswordResetRequired(
     });
     if (!found.who) return;
     const { who } = found;
-    notify(req.log, "password_reset_required", () => deps.mailer.sendPasswordResetRequired(who.email, who.slug, unlockRequired));
-    for (const o of found.others) {
+    // Only the people who may unlock this account are told (fourth review of stage 2, R4-2):
+    // the same rule as POST /users/{id}/unlock, and never the account holder.
+    const canUnlock = found.others.filter((o) => mayResetMfa(o.role, who.role));
+    if (unlockRequired && canUnlock.length === 0) {
+      // For example an organisation's only owner. The operator has to do it (decision 67).
+      notify(req.log, "operator_unlock_required", () => deps.mailer.sendOperatorUnlockRequired(who.email, who.slug));
+    } else {
+      notify(req.log, "password_reset_required", () => deps.mailer.sendPasswordResetRequired(who.email, who.slug, unlockRequired));
+    }
+    for (const o of canUnlock) {
       notify(req.log, "account_blocked", () => deps.mailer.sendAccountBlocked(o.email, who.slug, who.email, unlockRequired));
     }
   } catch (err) {
@@ -299,7 +335,8 @@ export const NOTICE_SEND_TIMEOUT_MS = 10_000;
  *
  *  - now, with the request's transaction over: claim the right to send (one of any number of
  *    requests gets it) and write the audit event;
- *  - after the response has gone out (afterResponse, app.ts): send, with a timeout; then, on a
+ *  - when the request has ended, whether the response went out or the client closed the
+ *    connection first (afterResponse, app.ts): send, with a timeout; then, on a
  *    connection taken only at that point, mark the slot if the send succeeded or give the claim
  *    back if it did not, so that the next wrong code tries again.
  *
@@ -341,7 +378,9 @@ export async function announcePasswordKnown(
   if (!who) return settle(claimedAt, false);
   const to = who;
 
-  (req.afterResponse ??= []).push(async ({ timeout }) => {
+  const queue = req.afterResponse;
+  if (!queue) return settle(claimedAt, false); // no queue, no send: give the claim back
+  queue.push(async ({ timeout }) => {
     let sent = false;
     const limit = timeout(NOTICE_SEND_TIMEOUT_MS);
     try {
@@ -459,10 +498,10 @@ export type PasswordCheckDeps = SettleDeps & { dummyHash: string };
  */
 export async function confirmCurrentPassword(
   req: FastifyRequest, deps: PasswordCheckDeps,
-  guard: Pick<AuthGuardOptions, "allowEnrollOnly" | "permission">, password: string, action: string,
+  guard: Pick<AuthGuardOptions, "allowEnrollOnly" | "permission" | "csrf">, password: string, action: string,
 ): Promise<void> {
   const { config: cfg, clock, dummyHash } = deps;
-  const opts: AuthGuardOptions = { csrf: true, ...guard };
+  const opts: AuthGuardOptions = { ...guard, csrf: guard.csrf ?? true };
 
   // 1. Who is asking, and which hash is the account's.
   const pre = await runWithAuth(req, cfg, opts, async (ctx, db) => {

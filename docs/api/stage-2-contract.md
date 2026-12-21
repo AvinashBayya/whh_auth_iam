@@ -208,7 +208,10 @@ Rules:
   tenth failure writes `auth.password.reset_required` (failure, `metadata.reason`
   `second_factor_failures`, `metadata.failures` 10, `metadata.block` the number of the block,
   `metadata.unlock_required`) and the user is sent the "password reset required" email. **The
-  organisation's other active owners and admins are emailed too, at every block.**
+  organisation's other active people who may unlock this account (the role rules of section 7)
+  are emailed too, at every block.** From the third block on, if nobody in the organisation may
+  unlock the account (for example its only owner), the user is sent the "operator unlock
+  required" email instead (stage 3 phase 0, R4-2).
 - Only a completed password reset by link (`POST /t/{slug}/auth/password/reset`) lifts the
   block, and it does not hand back ten attempts. Blocks are counted from one completed
   second-factor sign-in to the next (`users.second_factor_blocks`):
@@ -271,8 +274,9 @@ logged and does not fail the request.
 | Recovery code used | A login used a recovery code; says how many remain |
 | Password changed | `POST /me/password` |
 | Password reset | `POST /t/{slug}/auth/password/reset` |
-| Password reset required | The tenth wrong second factor at login in a row (section 2.8). It carries the address of the login page and no token. From the third block on it says instead that an owner or admin has to unlock the account |
-| Account blocked | To every other active owner and admin of the organisation, at every block (section 2.8). It names the blocked account's email address and says whether one of them now has to unlock it. No token |
+| Password reset required | The tenth wrong second factor at login in a row (section 2.8). It carries the address of the login page and no token. From the third block on it says instead that the account has to be unlocked: by an owner, or also by an admin if the user is a member or an auditor |
+| Operator unlock required | In place of "password reset required" from the third block on, when nobody in the organisation may unlock the account (section 2.8). It says the operator of the service has to unlock it. No token |
+| Account blocked | To every other active person who may unlock the blocked account (section 7: owners for any account, admins also for members and auditors), at every block (section 2.8). It names the blocked account's email address, says the reader is allowed to unlock it, and says whether someone now has to. No token |
 | Someone has your password | The first wrong second factor at login after a correct password; at most once per account per 24 hours (section 2.8). The address of the login page, no token. Sent after the response; the 24 hours start when it has been sent |
 | Password reset link (unlock) | `POST /users/{id}/unlock`: the same email as for forgot-password, with a one-time link |
 
@@ -759,6 +763,11 @@ rules are those of the MFA reset: an admin may unlock a member or an auditor; on
 unlock an admin or another owner; anything else is `403 forbidden`. A target that is not
 blocked, is not active or is in owner recovery is `409 cannot_unlock`.
 
+Rate limits (stage 3 phase 0, R4-3), applied after every check above, so a refused request
+uses up nothing: one person may unlock 20 times in 24 hours, and one account may be unlocked 3
+times in 24 hours, whoever asks. Over either limit: `429 rate_limited` with `Retry-After`;
+nothing is stored and nothing is sent.
+
 A blocked sole owner therefore cannot be unlocked from inside the organisation: that is
 `iam recover-owner` or the hosted runbook.
 
@@ -769,9 +778,10 @@ the target. Using it is a password reset (section 6), which lifts the block and 
 the second factor.
 
 Errors: `401 unauthenticated`, `403 csrf_failed`, `403 forbidden`, `403 step_up_required`,
-`404 not_found`, `409 cannot_unlock`.
+`404 not_found`, `409 cannot_unlock`, `429 rate_limited`.
 
-Audit: `user.unlock` (success; actor is the administrator, resource is the target user,
+Audit: a rate-limited request writes `user.unlock` (failure, `metadata.reason` `rate_limited`,
+`metadata.limit` `actor` or `target`). `user.unlock` (success; actor is the administrator, resource is the target user,
 `metadata.via` `admin`, `metadata.target_role`, `metadata.block`); `user.unlock` (failure,
 `metadata.reason` `self` or `role`, `metadata.target_role`); `auth.step_up.required` (failure).
 The token is in neither.

@@ -13,6 +13,7 @@ import path from "node:path";
 import pg from "pg";
 import { migrate } from "./migrate.mjs";
 import { runSqlTests } from "./sql-tests.mjs";
+import { AUDIT_CATALOGUE } from "../apps/api/src/audit/catalogue.ts";
 
 const root = path.join(path.dirname(fileURLToPath(import.meta.url)), "..");
 const onlyArg = process.argv.find((a) => a.startsWith("--only="))?.slice("--only=".length);
@@ -46,6 +47,24 @@ async function resetAndMigrate(quiet = false) {
   if (!quiet) console.log("2/4 migrations");
   await migrate(ownerTestUrl, quiet ? () => {} : (m) => console.log(`  ${m}`));
   await run(ownerTestUrl, (db) => db.query(`ALTER ROLE iam_app PASSWORD '${appPassword.replace(/'/g, "''")}'`));
+}
+
+// Stage 3 contract section 9, acceptance test 28: every action written during the whole run is in
+// the catalogue, on the chain it was written to. Each test file gets a fresh database, so the
+// actions are read after each file, before the next reset. Row security binds this role too, so
+// each organisation's chain is read with its own app.tenant_id, as the service reads it.
+const written = new Map(); // "chain action" -> the first file that wrote it
+async function collectActions(file) {
+  const note = (chain, action) => { if (!written.has(`${chain} ${action}`)) written.set(`${chain} ${action}`, file); };
+  await run(ownerTestUrl, async (db) => {
+    for (const { id } of (await db.query("SELECT id FROM tenants")).rows) {
+      await db.query("BEGIN");
+      await db.query("SELECT set_config('app.tenant_id', $1, true)", [id]);
+      for (const r of (await db.query("SELECT DISTINCT action FROM audit_events")).rows) note("organisation", r.action);
+      await db.query("COMMIT");
+    }
+    for (const r of (await db.query("SELECT DISTINCT action FROM platform_audit_events")).rows) note("operator", r.action);
+  });
 }
 
 await resetAndMigrate(false);
@@ -83,4 +102,13 @@ for (const [idx, f] of testFiles.entries()) {
     },
   });
   if ((r.status ?? 1) !== 0) process.exit(r.status ?? 1);
+  await collectActions(f);
 }
+
+const outside = [...written].filter(([key]) => {
+  const [chain, action] = key.split(" ");
+  return !(AUDIT_CATALOGUE[action] ?? []).includes(chain);
+});
+for (const [key, file] of outside) console.error(`  not in the catalogue: ${key} (written by ${file})`);
+if (outside.length > 0) process.exit(1);
+console.log(`catalogue: ${written.size} chain/action pairs written in this run, all in the catalogue`);

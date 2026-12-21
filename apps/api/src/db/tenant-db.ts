@@ -23,6 +23,7 @@
 //    it once more; a second time is answered 503 (http/errors.ts), never 500.
 import pg from "pg";
 import type { PoolClient } from "pg";
+import type { OrganisationAction } from "../audit/catalogue.ts";
 
 export const pool = new pg.Pool({
   connectionString: process.env.DATABASE_URL, // the iam_app role only
@@ -33,7 +34,8 @@ export const pool = new pg.Pool({
 
 export type AuditEvent = {
   actorUserId?: string | null;
-  action: string;
+  /** A name from the audit catalogue (audit/catalogue.ts) that is written to an organisation's chain. */
+  action: OrganisationAction;
   resourceType: string;
   resourceId?: string | null;
   outcome: "success" | "failure";
@@ -133,6 +135,18 @@ export async function rateLimitHit(bucketKey: string, windowSeconds: number, max
   return r.rows[0].ok === true;
 }
 
+/**
+ * Whether a bucket has already reached `max` hits in its current window, without counting a hit.
+ * For a limit on failures that refuses a request before it is tried (stage 3 contract section
+ * 2.10, failed client authentication); the failures themselves are counted with rateLimitHit().
+ */
+export async function rateLimitReached(bucketKey: string, windowSeconds: number, max: number): Promise<boolean> {
+  const r = await pool.query(
+    "SELECT EXISTS (SELECT 1 FROM rate_limits WHERE bucket_key = $1 AND window_start + make_interval(secs => $2) > now() AND hits >= $3) AS reached",
+    [bucketKey, windowSeconds, max]);
+  return r.rows[0].reached === true;
+}
+
 export type TenantSummary = {
   id: string;
   slug: string;
@@ -153,6 +167,18 @@ export async function findTenantBySlug(slug: string): Promise<TenantSummary | nu
 export async function hasAnyTenant(): Promise<boolean> {
   const r = await pool.query<{ exists: boolean }>("SELECT EXISTS (SELECT 1 FROM tenants) AS exists");
   return r.rows[0]?.exists === true;
+}
+
+/**
+ * A connection as the database OWNER role, for the stage 3 operator commands only (cli/operator.ts):
+ * applications, signing keys and prune change tables the runtime role may only read
+ * (docs/api/stage-3-contract.md section 3.4). Not pooled; the caller ends it. Never used by the
+ * server.
+ */
+export async function connectAsOwner(connectionString: string): Promise<pg.Client> {
+  const client = new pg.Client({ connectionString });
+  await client.connect();
+  return client;
 }
 
 /** Database readiness probe for GET /readyz. */

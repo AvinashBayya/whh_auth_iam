@@ -27,6 +27,7 @@ import { runRecoverOwner } from "../src/cli/recover-owner.ts";
 import { hashToken } from "../src/db/auth-context.ts";
 import { pool } from "../src/db/tenant-db.ts";
 import { createDummyHash, loadBlocklist } from "../src/security/passwords.ts";
+import { STAGE3_ROUTES } from "./stage3-routes.ts";
 import {
   addUser, ALT_PW, cookieFrom, createOrg, json, login, loginSession, ORIGIN, testConfig, THIRD_PW, whoAmI,
   type App, type SentMail, type Signed,
@@ -78,6 +79,14 @@ const PUBLIC = [
   "GET /healthz", "GET /readyz", "POST /signup", "POST /t/:slug/signup/verify", "POST /t/:slug/setup/verify",
   "POST /t/:slug/auth/login", "POST /t/:slug/auth/mfa/verify", "POST /t/:slug/auth/password/forgot",
   "POST /t/:slug/auth/password/reset", "POST /t/:slug/invitations/accept",
+  // Stage 3 (the owner's approval of M-2, and list additions under the standing permission): the
+  // sign-in library's addresses, with the CORS preflight of token and userinfo.
+  "GET /.well-known/openid-configuration", "GET /oidc/jwks", "GET /oidc/auth", "GET /oidc/auth/:uid",
+  "POST /oidc/token", "OPTIONS /oidc/token", "GET /oidc/userinfo", "POST /oidc/userinfo", "OPTIONS /oidc/userinfo",
+  "GET /oidc/session/end", "POST /oidc/session/end/confirm", "GET /oidc/session/end/success",
+  // The sign-in pages (M-2 approval).
+  "GET /signin/style.css", "GET /interaction/:uid", "POST /interaction/:uid/login", "POST /interaction/:uid/mfa",
+  "POST /interaction/:uid/enroll/start", "POST /interaction/:uid/enroll/confirm", "POST /interaction/:uid/continue",
 ];
 /** The routes that have opted in to an enroll_only session: who am I, sign out, and enrolling. */
 const ENROLL_ONLY_ALLOWED = ["GET /me", "POST /auth/logout", "GET /me/mfa", "POST /me/mfa/totp/start", "POST /me/mfa/totp/confirm"];
@@ -96,11 +105,17 @@ const FULL_ONLY: Record<string, { payload?: Record<string, unknown> }> = {
   "POST /users/:id/mfa/reset": {},
   // Added with the endpoint (third review of stage 2, R3-2).
   "POST /users/:id/unlock": {},
+  // Stage 3, build item 7 (the owner's decision on M-2).
+  "GET /applications": {},
+  "GET /users/:id/applications": {},
+  "PUT /users/:id/applications/:applicationId/roles": { payload: { roles: [] } },
+  // Stage 3, build item 10.
+  "GET /audit/events": {},
 };
 
 const urlOf = (route: string, slug = "no-such-org"): { method: string; url: string } => {
   const [method, pattern] = route.split(" ");
-  return { method, url: pattern.replace(":slug", slug).replace(":id", randomUUID()) };
+  return { method, url: pattern.replace(":slug", slug).replace(":applicationId", randomUUID()).replace(":id", randomUUID()) };
 };
 
 const as = (app: App, s: Signed, route: string, payload?: Record<string, unknown>): Promise<Res> =>
@@ -417,15 +432,31 @@ test("L-9: the connection pool is used directly only by the helpers that README 
     "db/auth-context.ts: query SELECT * FROM auth_session_lookup($1)", // withAuth(): the only way to find a session
     "db/auth-context.ts: query SELECT status FROM tenants WHERE id = $1", // withAuth(): is the organisation active
     "db/auth-context.ts: query SELECT * FROM auth_challenge_lookup($1)", // findChallenge(): the only way to find a challenge
+    // Stage 3 (added with the owner's standing permission): the library's records, only through their functions,
+    // by a hashed code, token or cookie before any organisation is known; and two platform-wide tables.
+    "db/oidc-records.ts: query SELECT oidc_record_upsert($1, $2, $3, $4, $5, $6, $7)", // oidcRecordUpsert()
+    "db/oidc-records.ts: query SELECT payload, consumed FROM oidc_record_find($1, $2)", // oidcRecordFind()
+    "db/oidc-records.ts: query SELECT payload, consumed FROM oidc_record_find_by_uid($1)", // oidcRecordFindByUid()
+    "db/oidc-records.ts: query SELECT oidc_record_consume($1, $2) AS ok", // oidcRecordConsume()
+    "db/oidc-records.ts: query SELECT oidc_record_destroy($1, $2)", // oidcRecordDestroy()
+    "db/oidc-records.ts: query SELECT oidc_record_revoke_grant($1)", // oidcRecordRevokeGrant()
+    "db/oidc-records.ts: query SELECT tenant_id, user_id, session_id FROM oidc_grant_owner($1)", // oidcGrantOwner()
+    "db/oidc-records.ts: query SELECT tenant_id, user_id, session_id, client_id, expired, live FROM oidc_source_owner($1, $2)", // oidcSourceOwner()
+    "db/oidc-records.ts: query", // findApplicationByKey(): applications, addresses, sealed secret
+    "db/oidc-records.ts: query", // loadSigningKeys(): the keys to publish
     "db/tenant-db.ts: connect", // withTenant()
     "db/tenant-db.ts: connect", // recordAudit()
     "db/tenant-db.ts: query SELECT rate_limit_hit($1, $2, $3) AS ok", // rateLimitHit()
+    // Stage 3 (standing permission): reads a counter without counting, for failed client authentication.
+    "db/tenant-db.ts: query SELECT EXISTS (SELECT 1 FROM rate_limits WHERE bucket_key = $1 AND window_start + make_interval(secs => $2) > now() AND hits >= $3) AS reached", // rateLimitReached()
     "db/tenant-db.ts: query SELECT id, slug, name, status FROM tenants WHERE slug = $1", // findTenantBySlug()
     "db/tenant-db.ts: query SELECT EXISTS (SELECT 1 FROM tenants) AS exists", // hasAnyTenant()
     "db/tenant-db.ts: query SELECT 1", // isDbReady()
   ], "a new query outside withTenant() must be justified, and named in README rule 1");
   const readme = await readFile(path.resolve(here, "..", "..", "..", "README.md"), "utf8");
-  for (const name of ["findTenantBySlug()", "hasAnyTenant()", "isDbReady()", "rateLimitHit()", "auth_session_lookup()", "auth_challenge_lookup()", "recordAudit()"]) {
+  for (const name of ["findTenantBySlug()", "hasAnyTenant()", "isDbReady()", "rateLimitHit()", "auth_session_lookup()", "auth_challenge_lookup()", "recordAudit()",
+    "oidcRecordUpsert()", "oidcRecordFind()", "oidcRecordFindByUid()", "oidcRecordConsume()", "oidcRecordDestroy()", "oidcRecordRevokeGrant()",
+    "findApplicationByKey()", "loadSigningKeys()", "rateLimitReached()", "oidcGrantOwner()", "oidcSourceOwner()"]) {
     assert.ok(readme.includes(`\`${name}\``), `README rule 1 names ${name}`);
   }
 });
@@ -509,6 +540,9 @@ test("M-3: with the logger on, every endpoint succeeds at least once, and no sec
 
   // 1. Every route in the app's table was answered with a success at least once in this run.
   for (const route of routeTable(A)) {
+    // The owner's decision on M-3 (option A): the stage 3 routes are toured, and checked the same
+    // way, by stage3.acceptance.test.ts (stage3-routes.ts).
+    if (STAGE3_ROUTES.includes(route)) continue;
     const [method, pattern] = route.split(" ");
     const shape = new RegExp(`^${pattern.replace(/:[a-z]+/g, "[^/?]+")}(\\?.*)?$`);
     assert.ok(answered.some((r) => r.method === method && shape.test(r.url) && r.status >= 200 && r.status < 300), `${route} never succeeded in this run`);

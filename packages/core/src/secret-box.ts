@@ -52,3 +52,59 @@ export function open({ masterKeys, keyVersion, tenantId, userId, enrollmentId, c
   d.setAuthTag(ciphertext.subarray(ciphertext.length - 16));
   return Buffer.concat([d.update(ciphertext.subarray(0, ciphertext.length - 16)), d.final()]);
 }
+
+// ---------------------------------------------------------------------------------------------
+// Stage 3 (decision A-2): sealing for values that belong to no user. Same algorithm (AES-256-GCM,
+// 12-byte nonce, 16-byte tag appended), same master keys and key versions as seal/open above. The
+// data key is derived with its own label, and the authenticated data binds the value to its
+// purpose and its owner's id: "whh-seal|v1|{purpose}|{id}". A value sealed for one purpose or id
+// does not open for another, and nothing sealed here opens with open(), nor the reverse.
+// seal/open above are unchanged.
+
+export type SealPurpose = "application-secret" | "signing-key";
+const SEAL_PURPOSES: readonly SealPurpose[] = ["application-secret", "signing-key"];
+
+function purposeKey(masterKey: Buffer, purpose: SealPurpose, keyVersion: number): Buffer {
+  if (!Buffer.isBuffer(masterKey) || masterKey.length !== 32) throw new Error("masterKey must be 32 bytes");
+  return Buffer.from(hkdfSync("sha256", masterKey, Buffer.alloc(0), `whh-seal|v${keyVersion}|${purpose}`, 32));
+}
+
+function purposeAad(purpose: SealPurpose, id: string): Buffer {
+  if (!SEAL_PURPOSES.includes(purpose)) throw new Error("Unknown seal purpose");
+  if (typeof id !== "string" || id.length === 0 || id.length > 200 || id.includes("|")) throw new Error("Bad seal id");
+  return Buffer.from(`whh-seal|v1|${purpose}|${id}`);
+}
+
+export type SealForInput = { masterKey: Buffer; keyVersion: number; purpose: SealPurpose; id: string; plaintext: Uint8Array };
+export type OpenForInput = {
+  masterKeys: Record<number, Buffer>; keyVersion: number; purpose: SealPurpose; id: string; ciphertext: Buffer; nonce: Buffer;
+};
+
+export function sealFor({ masterKey, keyVersion, purpose, id, plaintext }: SealForInput): SealedSecret {
+  const ad = purposeAad(purpose, id);
+  const nonce = randomBytes(12);
+  const c = createCipheriv("aes-256-gcm", purposeKey(masterKey, purpose, keyVersion), nonce);
+  c.setAAD(ad);
+  const ct = Buffer.concat([c.update(plaintext), c.final()]);
+  return { ciphertext: Buffer.concat([ct, c.getAuthTag()]), nonce, keyVersion };
+}
+
+export function openFor({ masterKeys, keyVersion, purpose, id, ciphertext, nonce }: OpenForInput): Buffer {
+  const ad = purposeAad(purpose, id);
+  const masterKey = masterKeys[keyVersion];
+  if (!masterKey) throw new Error("Unknown key version");
+  if (ciphertext.length < 16) throw new Error("Sealed value too short");
+  const d = createDecipheriv("aes-256-gcm", purposeKey(masterKey, purpose, keyVersion), nonce);
+  d.setAAD(ad);
+  d.setAuthTag(ciphertext.subarray(ciphertext.length - 16));
+  return Buffer.concat([d.update(ciphertext.subarray(0, ciphertext.length - 16)), d.final()]);
+}
+
+/** A 32-byte key for one named use, derived from a master key (HKDF-SHA256). */
+export function deriveKey(masterKey: Buffer, label: string): Buffer {
+  if (!Buffer.isBuffer(masterKey) || masterKey.length !== 32) throw new Error("masterKey must be 32 bytes");
+  if (!/^[a-z0-9-]+\|v\d+$/.test(label) || label.startsWith("iam-mfa-secret") || label.startsWith("whh-seal")) {
+    throw new Error("Bad key label");
+  }
+  return Buffer.from(hkdfSync("sha256", masterKey, Buffer.alloc(0), `whh-derive|${label}`, 32));
+}

@@ -1,11 +1,13 @@
 import { randomBytes } from "node:crypto";
 import type { FastifyPluginAsyncZod } from "fastify-type-provider-zod";
 import type { AppConfig } from "../../../../packages/core/src/config.ts";
-import { hashToken, type Role } from "../db/auth-context.ts";
+import { hashToken, mayResetMfa, type Role } from "../db/auth-context.ts";
 import { consumeUserChallenges, revokeUserSessions } from "../db/sessions.ts";
-import { auditInTx } from "../db/tenant-db.ts";
+import type { PoolClient } from "pg";
+import type { AuthContext } from "../db/auth-context.ts";
+import { auditInTx, rateLimitHit } from "../db/tenant-db.ts";
 import { notify, type FullMailer } from "../email/mailer.ts";
-import { cannotUnlock, forbidden, notFound } from "../http/errors.ts";
+import { cannotUnlock, forbidden, notFound, rateLimited } from "../http/errors.ts";
 import {
   AuditedFailure, clientIp, clientUserAgent, requireFreshStepUp, runWithAuth, settleFailures,
 } from "../http/guards.ts";
@@ -16,18 +18,23 @@ import { deleteSecondFactor } from "../security/mfa.ts";
 /** Same lifetime as an emailed password reset link (contract 2.1). */
 const UNLOCK_LINK_TTL_SECONDS = 1800;
 
+/**
+ * Limits on POST /users/{id}/unlock (fourth review of stage 2, R4-3; decision 73). Each unlock
+ * emails a link that sets a new password, to a mailbox that may be in the wrong hands.
+ *  - one account can be unlocked 3 times in 24 hours, whoever asks;
+ *  - one person can unlock 20 times in 24 hours.
+ * Only a request that passes every other check is counted, so refused requests cannot use up
+ * an account's three. The person's count is taken first.
+ */
+export const UNLOCK_WINDOW_SECONDS = 86400;
+export const UNLOCK_PER_TARGET_PER_DAY = 3;
+export const UNLOCK_PER_ACTOR_PER_DAY = 20;
+export const unlockTargetBucket = (tenantId: string, userId: string) => `unlock:target:${tenantId}:${userId}`;
+export const unlockActorBucket = (tenantId: string, userId: string) => `unlock:actor:${tenantId}:${userId}`;
+
 export type UserDeps = { config: AppConfig; mailer: FullMailer; clock: Clock };
 
-/**
- * Who may reset whose second factor, and who may unlock whose account (contract section 7). An admin may reset a member or an
- * auditor. Only an owner may reset an admin or another owner. Nobody may reset themselves; that
- * is checked separately, before this.
- */
-export function mayResetMfa(actor: Role, target: Role): boolean {
-  if (actor === "owner") return true;
-  if (actor === "admin") return target === "member" || target === "auditor";
-  return false;
-}
+export { mayResetMfa };
 
 export function userRoutes(deps: UserDeps): FastifyPluginAsyncZod {
   const { config: cfg, mailer, clock } = deps;
@@ -98,16 +105,16 @@ export function userRoutes(deps: UserDeps): FastifyPluginAsyncZod {
         const targetId = req.params.id;
         const rawToken = randomBytes(32).toString("base64url");
 
-        const target = await settleFailures(req, deps, () =>
-          runWithAuth(req, cfg, { csrf: true, permission: "user:unlock" }, async (ctx, db) => {
-            const now = clock();
+        type Target = {
+          id: string; email: string; role: Role; status: string; slug: string; blocked: boolean; in_recovery: boolean; blocks: number;
+        };
+        /** Every reason to refuse except the rate limits. Run twice: before counting, and again with the work. */
+        const allowedTarget = async (ctx: AuthContext, db: PoolClient, now: Date): Promise<Target> => {
             // Checked before the target is looked at, so the answer says nothing about the target.
             requireFreshStepUp(ctx, cfg, now, "user.unlock");
 
             // The target's row lock is the first lock this transaction takes (tenant-db.ts rule 6).
-            const t = (await db.query<{
-              id: string; email: string; role: Role; status: string; slug: string; blocked: boolean; in_recovery: boolean; blocks: number;
-            }>(
+            const t = (await db.query<Target>(
               `SELECT u.id, u.email, u.role, u.status, tn.slug,
                       u.password_reset_required_at IS NOT NULL AS blocked,
                       u.mfa_enrollment_required_at IS NOT NULL AS in_recovery,
@@ -129,6 +136,27 @@ export function userRoutes(deps: UserDeps): FastifyPluginAsyncZod {
             if (t.status !== "active") throw cannotUnlock("That account is not active.");
             if (t.in_recovery) throw cannotUnlock("That account is in owner recovery. Its link comes from the operator.");
             if (!t.blocked) throw cannotUnlock("That account is not blocked.");
+            return t;
+        };
+
+        const target = await settleFailures(req, deps, async () => {
+          // 1. The checks, in a transaction that ends before any counter is touched.
+          const asked = await runWithAuth(req, cfg, { csrf: true, permission: "user:unlock" }, async (ctx, db) => {
+            const t = await allowedTarget(ctx, db, clock());
+            return { tenantId: ctx.tenantId, actorId: ctx.userId, targetId: t.id, targetRole: t.role };
+          });
+          // 2. The counters, each on its own connection with no transaction open (guards.ts, H-1).
+          const limited = (limit: "actor" | "target") =>
+            new AuditedFailure(rateLimited(UNLOCK_WINDOW_SECONDS), asked.tenantId, {
+              actorUserId: asked.actorId, action: "user.unlock", resourceType: "user", resourceId: asked.targetId,
+              outcome: "failure", metadata: { reason: "rate_limited", limit, target_role: asked.targetRole },
+            });
+          if (!(await rateLimitHit(unlockActorBucket(asked.tenantId, asked.actorId), UNLOCK_WINDOW_SECONDS, UNLOCK_PER_ACTOR_PER_DAY))) throw limited("actor");
+          if (!(await rateLimitHit(unlockTargetBucket(asked.tenantId, asked.targetId), UNLOCK_WINDOW_SECONDS, UNLOCK_PER_TARGET_PER_DAY))) throw limited("target");
+          // 3. The work, with the checks made again under the target's row lock.
+          return runWithAuth(req, cfg, { csrf: true, permission: "user:unlock" }, async (ctx, db) => {
+            const now = clock();
+            const t = await allowedTarget(ctx, db, now);
 
             // One live link per user: this one replaces any other.
             await db.query(
@@ -144,7 +172,8 @@ export function userRoutes(deps: UserDeps): FastifyPluginAsyncZod {
               outcome: "success", ip, userAgent: ua, metadata: { via: "admin", target_role: t.role, block: t.blocks },
             });
             return t;
-          }));
+          });
+        });
 
         notify(req.log, "password_reset", () => mailer.sendPasswordReset(target.email, target.slug, rawToken));
         return reply.status(204).send();

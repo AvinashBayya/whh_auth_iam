@@ -79,16 +79,16 @@ test("a failure audit event survives the rollback of the request that failed", a
   const marker = randomUUID();
   await assert.rejects(withTenant(A.id, async (db) => {
     // a success event written inside the request is rolled back with it...
-    await auditInTx(db, A.id, { action: "test.success", resourceType: "test", outcome: "success", metadata: { marker } });
+    await auditInTx(db, A.id, { action: "session.revoked", resourceType: "test", outcome: "success", metadata: { marker } });
     throw new Error("request failed");
   }, {
     // ...while the failure event is written afterwards and kept
-    auditOnFailure: () => ({ action: "test.failure", resourceType: "test", outcome: "failure", metadata: { marker } }),
+    auditOnFailure: () => ({ action: "auth.login.failure", resourceType: "test", outcome: "failure", metadata: { marker } }),
   }), /request failed/);
   await withTenant(A.id, async (db) => {
     const q = "SELECT count(*) AS n FROM audit_events WHERE action = $1 AND metadata->>'marker' = $2";
-    assert.equal(await count(db, q, ["test.success", marker]), 0);
-    assert.equal(await count(db, q, ["test.failure", marker]), 1);
+    assert.equal(await count(db, q, ["session.revoked", marker]), 0);
+    assert.equal(await count(db, q, ["auth.login.failure", marker]), 1);
     assert.equal((await db.query("SELECT audit_verify_chain() AS broken")).rows[0].broken, null);
   });
 });
@@ -99,7 +99,7 @@ test("the audit chain stays one unbroken line under 16 concurrent writers across
     withTenant(t.id, (db) => count(db, "SELECT count(*) AS n FROM audit_events"))));
   const jobs: (() => Promise<void>)[] = [];
   for (let i = 0; i < perTenant; i++) for (const t of [A, B])
-    jobs.push(() => recordAudit(t.id, { action: "load.test", resourceType: "test", outcome: "success", metadata: { i } }));
+    jobs.push(() => recordAudit(t.id, { action: "auth.logout", resourceType: "test", outcome: "success", metadata: { i } }));
   let next = 0;
   await Promise.all(Array.from({ length: 16 }, async () => { while (next < jobs.length) await jobs[next++](); }));
 
