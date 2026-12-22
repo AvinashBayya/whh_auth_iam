@@ -1,8 +1,8 @@
 import { z } from "zod";
 
-export const RESERVED_SLUGS = new Set(["www", "api", "admin", "t", "login", "signup", "static", "assets"]);
+const RESERVED_SLUGS = new Set(["www", "api", "admin", "t", "login", "signup", "static", "assets"]);
 
-export const SLUG_PATTERN = /^[a-z0-9][a-z0-9-]{1,61}[a-z0-9]$/;
+const SLUG_PATTERN = /^[a-z0-9][a-z0-9-]{1,61}[a-z0-9]$/;
 
 export const slugSchema = z
   .string()

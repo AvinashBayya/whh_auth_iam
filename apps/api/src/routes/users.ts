@@ -26,7 +26,7 @@ const UNLOCK_LINK_TTL_SECONDS = 1800;
  * Only a request that passes every other check is counted, so refused requests cannot use up
  * an account's three. The person's count is taken first.
  */
-export const UNLOCK_WINDOW_SECONDS = 86400;
+const UNLOCK_WINDOW_SECONDS = 86400;
 export const UNLOCK_PER_TARGET_PER_DAY = 3;
 export const UNLOCK_PER_ACTOR_PER_DAY = 20;
 export const unlockTargetBucket = (tenantId: string, userId: string) => `unlock:target:${tenantId}:${userId}`;
@@ -34,7 +34,7 @@ export const unlockActorBucket = (tenantId: string, userId: string) => `unlock:a
 
 export type UserDeps = { config: AppConfig; mailer: FullMailer; clock: Clock };
 
-export { mayResetMfa };
+{ mayResetMfa };
 
 export function userRoutes(deps: UserDeps): FastifyPluginAsyncZod {
   const { config: cfg, mailer, clock } = deps;

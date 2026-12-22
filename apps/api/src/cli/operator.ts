@@ -30,7 +30,7 @@ export type OperatorDb = Client;
 /** A catalogue name (audit/catalogue.ts) written to the operator chain or an organisation's. */
 export type OperatorEventAction = OperatorAction | OrganisationAction;
 
-export type OperatorEvent = {
+type OperatorEvent = {
   action: OperatorEventAction;
   resourceType: string;
   resourceId?: string | null;
@@ -75,7 +75,7 @@ async function writeEvent(db: OperatorDb, outcome: "success" | "failure", e: Ope
 }
 
 /** Connect as the owner role, or refuse. */
-export async function connectOwner(cfg: AppConfig): Promise<OperatorDb> {
+async function connectOwner(cfg: AppConfig): Promise<OperatorDb> {
   if (!cfg.db.migrationUrl) {
     throw new OperatorError("no_owner_connection",
       "Refusing to run: this command needs MIGRATION_DATABASE_URL (the database owner role). The runtime role cannot change applications or keys.");

@@ -15,9 +15,9 @@ Last updated: 2026-12-22, Claude Opus 5.5 in Claude Code (VS Code extension).
 | Brief | `docs/stage-4a-prompt.md` (the owner's file; untracked, never committed, like `docs/prompts/`) |
 | Phase | 0 (baseline, Stage 3 fixes, CI checks). Report to the owner before Phase 1 |
 | Branch | `stage-4a`, from `main` at `f0ff5c3` |
-| Last commit | The commit that adds this version: "ci: committed secrets (gitleaks) and known holes (OSV-Scanner)". Before it: `0fc949e` (F4) |
-| Pushed? | No |
-| Tests on last commit | Run on this tree, 22 December 2026: `npm test` exit 0; `npm run test:db` 232 of 232 in 21 files, 5 SQL tests, catalogue 55 pairs; the same with a superuser owner 232 of 232 |
+| Last commit | The commit that adds this version: "ci: coverage gate; gitleaks findings recorded; ESLint and knip set up". Before it: `fedb0cb` (gitleaks, OSV-Scanner) |
+| Pushed? | `fedb0cb` pushed (CI 50997104483: test job green; gitleaks found five test passwords, now recorded). This commit: not yet |
+| Tests on last commit | `npm test` exit 0 (unit, config, egress check, tsc); `npm run test:db:coverage` 232 of 232 in 21 files, 5 SQL tests, catalogue 55 pairs, coverage lines 96.73% (8835/9133), branches 87.64% (2192/2501), at or above the gate; superuser run 232 of 232 |
 
 ## Phase 0 baseline (21-22 December 2026)
 
@@ -40,8 +40,9 @@ Last updated: 2026-12-22, Claude Opus 5.5 in Claude Code (VS Code extension).
 | 3 | F3 (Low): refresh and userinfo apply the organisation's MFA policy | Built and tested; waiting for the owner (below). Kept outside the tree meanwhile |
 | 3 | F4 (Low): refreshed `amr`/`acr` reflect the factors still held | Done, `0fc949e` (decision 115, migration 014) |
 | 3 | F5 (Low): hosted/production refuses a superuser, table-owning or BYPASSRLS runtime role | Done, `a555a7b` (decision 114) |
-| 4 | CI checks: gitleaks and OSV-Scanner | In CI from this commit (decision 116); first results to read |
-| 4 | CI checks: ESLint (strict type-checked), knip, c8 | Installed and run locally, not committed: ESLint 1,528 findings (347 service code, 1,151 tests, 30 demo); knip 51; c8 baseline lines 96.73%, branches 87.64% (232 of 232). Test-file lint edits wait for the owner |
+| 4 | CI checks: gitleaks and OSV-Scanner | In CI (decision 116). gitleaks' five findings (test passwords) recorded in `.gitleaksignore`; OSV's first result to read |
+| 4 | CI checks: c8 | In CI from this commit (decision 117): baseline lines 96.73%, branches 87.64%; fails below 96.7% / 87.6% |
+| 4 | CI checks: ESLint (strict type-checked), knip | Set up in this commit (`eslint.config.mjs`, `knip.json`, `npm run lint`), not yet in CI. knip: 44 unused exports in service code fixed; left: `revokeSession` (unused until F1) and six exports in two test helpers. ESLint: 1,528 findings (347 service code, 1,151 tests, 30 demo), being fixed in service code; test files wait for the owner |
 | 4 | CI checks: Semgrep CE, Playwright (Chromium, Firefox) | Waiting for the owner (rule licence; browser download on this machine) |
 | 5 | `docs/STAGE-4A-AUDIT.md` | Not started |
 
@@ -52,9 +53,7 @@ commit. Then report to the owner before Phase 1.
 
 ## Uncommitted work
 
-In the tree: `eslint.config.mjs`, `knip.json`, and ESLint, typescript-eslint, knip and c8 as exact
-development dependencies (`package.json`, `package-lock.json`); they go in with item 4's next
-commits. `docs/prompts/` and `docs/stage-4a-prompt.md` are the owner's and are never
+None in the tree. `docs/prompts/` and `docs/stage-4a-prompt.md` are the owner's and are never
 committed. The F3 work, built and tested but waiting for the owner, is kept outside the tree in the
 session scratchpad (`f3/`: the migration, its test, a patch of its records); its migration becomes
 `015_mfa_policy_for_products.sql`.

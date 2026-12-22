@@ -250,7 +250,7 @@ export type AfterResponseTask = (ctx: { timeout: Timeout }) => Promise<void>;
  * Work for after the request has ended: the response was sent, or the client went away first.
  * push() after that moment starts the work at once.
  */
-export type AfterResponseQueue = { push(task: AfterResponseTask): void; end(): void };
+type AfterResponseQueue = { push(task: AfterResponseTask): void; end(): void };
 
 declare module "fastify" {
   interface FastifyRequest {
@@ -280,7 +280,7 @@ export type SettleDeps = {
  * Called once per block, by the request that caused it, with no transaction open.
  * Neither the event nor any of the emails contains anything secret.
  */
-export async function announcePasswordResetRequired(
+async function announcePasswordResetRequired(
   req: FastifyRequest, deps: Pick<SettleDeps, "mailer">, tenantId: string, userId: string, blockNumber: number,
 ): Promise<void> {
   const unlockRequired = blockNumber >= BLOCKS_BEFORE_UNLOCK_REQUIRED;
@@ -323,7 +323,7 @@ export async function announcePasswordResetRequired(
 }
 
 /** How long the "someone has your password" email may take before the attempt is given up. */
-export const NOTICE_SEND_TIMEOUT_MS = 10_000;
+const NOTICE_SEND_TIMEOUT_MS = 10_000;
 
 /**
  * A wrong second-factor code has just followed a correct password, and the account has not been
@@ -342,7 +342,7 @@ export const NOTICE_SEND_TIMEOUT_MS = 10_000;
  *
  * Neither the event nor the email contains anything secret.
  */
-export async function announcePasswordKnown(
+async function announcePasswordKnown(
   req: FastifyRequest, deps: Pick<SettleDeps, "mailer" | "clock">, tenantId: string, userId: string,
 ): Promise<void> {
   const failed = (err: unknown) =>
@@ -437,7 +437,7 @@ export async function settleFailures<T>(
 // ---------- step-up ----------
 
 /** A second-factor check counts as fresh for STEP_UP_SECONDS (contract 2.6). */
-export function isStepUpFresh(mfaVerifiedAt: Date | null, now: Date, windowSeconds: number): boolean {
+function isStepUpFresh(mfaVerifiedAt: Date | null, now: Date, windowSeconds: number): boolean {
   if (!mfaVerifiedAt) return false;
   const ageMs = now.getTime() - mfaVerifiedAt.getTime();
   // A timestamp from the future is not "fresh"; a minute of clock difference between servers is tolerated.
@@ -456,7 +456,7 @@ export function requireFreshStepUp(ctx: AuthContext, cfg: AppConfig, now: Date, 
 // ---------- a recent password check, for an account that has no second factor to step up with ----------
 
 /** How long a password check on a session counts as fresh (stage 2 review, finding 4). */
-export const PASSWORD_FRESH_SECONDS = 600;
+const PASSWORD_FRESH_SECONDS = 600;
 
 export function isPasswordFresh(passwordVerifiedAt: Date | null, now: Date): boolean {
   if (!passwordVerifiedAt) return false;

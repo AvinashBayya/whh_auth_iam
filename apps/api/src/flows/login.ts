@@ -34,7 +34,7 @@ class LoginOvertaken extends Error {
   }
 }
 
-export type CreatedSession = Awaited<ReturnType<typeof createSession>>;
+type CreatedSession = Awaited<ReturnType<typeof createSession>>;
 export type LoginOutcome =
   | { kind: "mfa_required"; challengeToken: string }
   | { kind: "authenticated"; session: CreatedSession; scope: "full" | "enroll_only" };

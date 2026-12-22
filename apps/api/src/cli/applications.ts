@@ -25,8 +25,8 @@ import {
   forEachTenant, OperatorError, parseFlags, runOperatorCommand,
   type FailureContext, type Flags, type OperatorDb, type OperatorResult, type OperatorEventAction } from "./operator.ts";
 
-export const APP_KEY = /^[a-z][a-z0-9-]{2,62}$/;
-export const ROLE_KEY = /^[a-z][a-z0-9_-]{0,62}$/;
+const APP_KEY = /^[a-z][a-z0-9-]{2,62}$/;
+const ROLE_KEY = /^[a-z][a-z0-9_-]{0,62}$/;
 export const SLUG = /^[a-z0-9][a-z0-9-]{1,61}[a-z0-9]$/;
 
 type AppRow = { id: string; key: string; name: string; type: "web" | "public"; require_mfa: boolean; status: "active" | "disabled" };

@@ -39,10 +39,10 @@ jobs:
         env:
           PGPASSWORD: postgres_ci
         run: psql -h 127.0.0.1 -U postgres -v ON_ERROR_STOP=1 -f docker/initdb/01-owner.sql
-      - name: Migration, isolation, integration, and acceptance tests (non-superuser owner)
+      - name: Migration, isolation, integration, and acceptance tests (non-superuser owner), with coverage (.c8rc.json; fails below the baseline)
         env:
           OWNER_DATABASE_URL: postgres://iam_owner:iam_owner_dev@127.0.0.1:5432/postgres
-        run: npm run test:db
+        run: npm run test:db:coverage
       - name: Stage 1 acceptance tests (standalone script)
         env:
           OWNER_DATABASE_URL: postgres://iam_owner:iam_owner_dev@127.0.0.1:5432/postgres
@@ -92,8 +92,14 @@ jobs:
           curl -fsSL -o gitleaks.tar.gz https://github.com/gitleaks/gitleaks/releases/download/v8.30.1/gitleaks_8.30.1_linux_x64.tar.gz
           echo "551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb  gitleaks.tar.gz" | sha256sum -c -
           tar -xzf gitleaks.tar.gz gitleaks
-          ./gitleaks git --log-opts="--all" --redact --no-banner --verbose .
+          # Findings listed by place only (the report also holds author names and addresses).
+          # .gitleaksignore lists, with reasons, the findings recorded as harmless.
+          status=0
+          ./gitleaks git --log-opts="--all" --redact --no-banner --report-format json --report-path gitleaks.json . || status=$?
+          jq -r '.[] | "\(.File):\(.StartLine) \(.RuleID) commit \(.Commit)"' gitleaks.json
+          exit "$status"
       - name: Known holes (OSV-Scanner 2.8.0, Apache-2.0, package-lock.json; High, Critical or not rated fails)
+        if: ${{ !cancelled() }}
         run: |
           curl -fsSL -o osv-scanner https://github.com/google/osv-scanner/releases/download/v2.8.0/osv-scanner_linux_amd64
           echo "8ef2f8645e489d8801cfa658c6e7baca2a51e8972170a09e80bedd4ccb768494  osv-scanner" | sha256sum -c -

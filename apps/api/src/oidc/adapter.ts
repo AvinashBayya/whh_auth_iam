@@ -29,7 +29,7 @@ import {
   oidcRecordRevokeGrant, oidcRecordUpsert, type StoredRecord,
 } from "../db/oidc-records.ts";
 
-export const STORED_KINDS = ["Session", "Interaction", "Grant", "AuthorizationCode", "AccessToken", "RefreshToken"] as const;
+const STORED_KINDS = ["Session", "Interaction", "Grant", "AuthorizationCode", "AccessToken", "RefreshToken"] as const;
 type StoredKind = (typeof STORED_KINDS)[number];
 const isStoredKind = (k: string): k is StoredKind => (STORED_KINDS as readonly string[]).includes(k);
 
@@ -46,7 +46,7 @@ export type AdapterDeps = {
 };
 
 /** What the library may know about one application (its client metadata). */
-export function clientMetadata(app: NonNullable<Awaited<ReturnType<typeof findApplicationByKey>>>, keys: AppConfig["keys"]): Record<string, unknown> {
+function clientMetadata(app: NonNullable<Awaited<ReturnType<typeof findApplicationByKey>>>, keys: AppConfig["keys"]): Record<string, unknown> {
   const meta: Record<string, unknown> = {
     client_id: app.key,
     client_name: app.name,

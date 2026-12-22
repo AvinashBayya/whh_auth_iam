@@ -13,7 +13,7 @@ import type { AppConfig } from "../../../../packages/core/src/config.ts";
 import { sealFor } from "../../../../packages/core/src/secret-box.ts";
 import { OperatorError, parseFlags, runOperatorCommand, type OperatorDb } from "./operator.ts";
 
-export const RETIRED_PUBLISHED_HOURS = 24;
+const RETIRED_PUBLISHED_HOURS = 24;
 
 type KeyRow = {
   id: string; kid: string; state: "next" | "active" | "retired"; created_at: Date;

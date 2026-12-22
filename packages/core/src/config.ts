@@ -20,10 +20,10 @@ const MODES = ["hosted", "local"] as const;
 const LOG_LEVELS = ["debug", "info", "warn", "error"] as const;
 const EMAIL_PROVIDERS = ["console", "smtp"] as const;
 
-export type NodeEnv = (typeof ENVS)[number];
-export type DeploymentMode = (typeof MODES)[number];
-export type LogLevel = (typeof LOG_LEVELS)[number];
-export type EmailProvider = (typeof EMAIL_PROVIDERS)[number];
+type NodeEnv = (typeof ENVS)[number];
+type DeploymentMode = (typeof MODES)[number];
+type LogLevel = (typeof LOG_LEVELS)[number];
+type EmailProvider = (typeof EMAIL_PROVIDERS)[number];
 
 export type AppConfig = Readonly<{
   nodeEnv: NodeEnv;

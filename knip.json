@@ -1,0 +1,16 @@
+{
+  "$schema": "https://unpkg.com/knip@6/schema.json",
+  "entry": [
+    "apps/api/tests/**/*.test.ts",
+    "apps/api/tests/unit/*.test.ts",
+    "packages/core/tests/*.test.ts",
+    "examples/demo-product/server.ts",
+    "scripts/*.mjs"
+  ],
+  "project": [
+    "apps/**/*.ts",
+    "packages/**/*.ts",
+    "examples/**/*.ts",
+    "scripts/*.mjs"
+  ]
+}

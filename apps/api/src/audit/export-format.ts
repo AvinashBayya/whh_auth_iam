@@ -15,7 +15,7 @@
 // text (JSON.parse's reviver context), so no number is ever re-formatted. SHA-256 is node:crypto's.
 import { createHash } from "node:crypto";
 
-export const SCHEMA_VERSION = 1;
+const SCHEMA_VERSION = 1;
 
 /** The fields of one exported line, in the order they are written. */
 export const LINE_FIELDS = [

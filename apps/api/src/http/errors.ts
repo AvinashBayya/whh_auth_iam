@@ -89,8 +89,8 @@ export const rateLimited = (retryAfterSeconds: number) =>
 
 // A transaction was ended by PostgreSQL to break a deadlock, twice in a row (db/tenant-db.ts).
 // Nothing was changed; the same request can simply be sent again.
-export const DEADLOCK_RETRY_AFTER_SECONDS = 1;
-export const serviceUnavailable = () =>
+const DEADLOCK_RETRY_AFTER_SECONDS = 1;
+const serviceUnavailable = () =>
   new HttpError(503, "service_unavailable", "The request could not be completed right now. Nothing was changed. Please try again.", {
     headers: { "Retry-After": String(DEADLOCK_RETRY_AFTER_SECONDS) },
   });

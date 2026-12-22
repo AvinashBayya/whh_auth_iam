@@ -49,9 +49,9 @@ const MAX_LOCK_SECONDS = 86400;
 export const SECOND_FACTOR_MAX_FAILURES = 10;
 
 /** Second-factor attempts left by the reset that follows the first block since a completed sign-in. */
-export const ATTEMPTS_AFTER_FIRST_RESET = 3;
+const ATTEMPTS_AFTER_FIRST_RESET = 3;
 /** ... and by every later one. */
-export const ATTEMPTS_AFTER_LATER_RESET = 1;
+const ATTEMPTS_AFTER_LATER_RESET = 1;
 /**
  * From this many blocks with no completed second-factor sign-in in between, a link the user
  * asked for by email does not lift the block (third review, R3-2).
@@ -65,7 +65,7 @@ export type ResetLinkIssuer = "email" | "admin" | "operator";
 const NOTICE_CLAIM_SECONDS = 300;
 
 /** At most one "someone has your password" email per account in this long. */
-export const NOTICE_INTERVAL_SECONDS = 86_400;
+const NOTICE_INTERVAL_SECONDS = 86_400;
 
 /**
  * `second_factor`: a WRONG code or recovery code at login, after a correct password. The only

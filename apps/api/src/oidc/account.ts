@@ -15,7 +15,7 @@ import { withTenant } from "../db/tenant-db.ts";
 import { sha256 } from "./adapter.ts";
 import { currentOidcContext } from "./request-context.ts";
 
-export type AccessRefusal = "no_entitlement" | "no_role";
+type AccessRefusal = "no_entitlement" | "no_role";
 export type Access =
   | { ok: true; orgSlug: string; email: string; emailVerified: boolean; roles: string[] }
   | { ok: false; reason: AccessRefusal };

@@ -19,7 +19,7 @@ import type { FullMailer } from "../email/mailer.ts";
 import { confirmTotpEnrollment, startTotpEnrollment } from "../flows/enroll.ts";
 import { passwordLogin } from "../flows/login.ts";
 import { secondFactorLogin } from "../flows/mfa-login.ts";
-import { clearMfaCookieHeader, computeCsrfToken, mfaCookieHeader, parseCookie, sessionCookieHeader, verifyCsrfToken } from "../http/cookies.ts";
+import { clearCookieHeader, computeCsrfToken, mfaCookieHeader, parseCookie, sessionCookieHeader, verifyCsrfToken } from "../http/cookies.ts";
 import { HttpError } from "../http/errors.ts";
 import { auditWriteFailed, clientIp, clientUserAgent, requireAllowedOrigin, type FormCsrf } from "../http/guards.ts";
 import { emailSchema, mfaVerifyBodySchema, totpCodeSchema } from "../http/schemas.ts";
@@ -265,7 +265,7 @@ export function signinRoutes(deps: SigninDeps) {
       const session = await productSession(done.session.rawToken, clock);
       if (session) await markSignedIn(req, reply, session.sessionId);
       return proceed(req, reply, await interactionOf(req, reply, uid) ?? interaction, session, [
-        sessionCookieHeader(cfg.session.cookieName, done.session.rawToken), clearMfaCookieHeader(cfg.session.mfaCookieName),
+        sessionCookieHeader(cfg.session.cookieName, done.session.rawToken), clearCookieHeader(cfg.session.mfaCookieName),
       ]);
     });
 

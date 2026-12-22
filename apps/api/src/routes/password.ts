@@ -26,7 +26,7 @@ import {
 } from "../security/lockout.ts";
 import { hashPassword, validatePasswordPolicy, verifyPassword } from "../security/passwords.ts";
 
-export const PASSWORD_RESET_TTL_SECONDS = 1800;
+const PASSWORD_RESET_TTL_SECONDS = 1800;
 
 export type PasswordDeps = {
   config: AppConfig;

@@ -10,7 +10,7 @@ export function generateRecoveryCodes(count = 10): string[] {
   });
 }
 
-export const normalize = (code: string): string => String(code).replace(/[\s-]/g, "").toUpperCase();
+const normalize = (code: string): string => String(code).replace(/[\s-]/g, "").toUpperCase();
 
 export const hashCode = (pepper: Buffer | Uint8Array | string, code: string): Buffer =>
   createHmac("sha256", pepper).update(normalize(code)).digest();

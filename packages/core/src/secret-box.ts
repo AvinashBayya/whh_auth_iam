@@ -61,7 +61,7 @@ export function open({ masterKeys, keyVersion, tenantId, userId, enrollmentId, c
 // does not open for another, and nothing sealed here opens with open(), nor the reverse.
 // seal/open above are unchanged.
 
-export type SealPurpose = "application-secret" | "signing-key";
+type SealPurpose = "application-secret" | "signing-key";
 const SEAL_PURPOSES: readonly SealPurpose[] = ["application-secret", "signing-key"];
 
 function purposeKey(masterKey: Buffer, purpose: SealPurpose, keyVersion: number): Buffer {

@@ -74,7 +74,7 @@ export const AUDIT_CATALOGUE = {
   "platform.prune": ["operator"],
 } as const satisfies Record<string, readonly Chain[]>;
 
-export type AuditAction = keyof typeof AUDIT_CATALOGUE;
+type AuditAction = keyof typeof AUDIT_CATALOGUE;
 
 type ActionsOn<C extends Chain> = { [A in AuditAction]: C extends (typeof AUDIT_CATALOGUE)[A][number] ? A : never }[AuditAction];
 

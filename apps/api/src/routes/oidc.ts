@@ -20,14 +20,14 @@ import { errorPage, PAGE_HEADERS } from "../oidc/pages.ts";
 import { DISCOVERY_PATH, OIDC_PATHS } from "../oidc/provider.ts";
 import { currentOidcContext, runWithOidcContext, type OidcRequestContext } from "../oidc/request-context.ts";
 import { endServiceSession, productSession } from "../oidc/service-session.ts";
-import { clearSessionCookieHeader, parseCookie } from "../http/cookies.ts";
+import { clearCookieHeader, parseCookie } from "../http/cookies.ts";
 import { oidcSourceOwner, type SourceOwner } from "../db/oidc-records.ts";
 import { sha256 } from "../oidc/adapter.ts";
 import { installProtocolAudit, protocolLog } from "../oidc/protocol-audit.ts";
 import type { Clock } from "../security/clock.ts";
 
 /** The routes that reach the library, as "METHOD /path". */
-export const OIDC_ROUTES: ReadonlyArray<readonly ["GET" | "POST" | "OPTIONS", string]> = [
+const OIDC_ROUTES: ReadonlyArray<readonly ["GET" | "POST" | "OPTIONS", string]> = [
   ["GET", DISCOVERY_PATH],
   ["GET", OIDC_PATHS.jwks],
   ["GET", OIDC_PATHS.authorization],
@@ -160,7 +160,7 @@ export function oidcRoutes({ config: cfg, provider, clock }: OidcRoutesOptions) 
         ip: ctx.ip || null,
         userAgent: ctx.get("user-agent").slice(0, 512) || null,
       });
-      if (ended) ctx.append("Set-Cookie", clearSessionCookieHeader(cfg.session.cookieName));
+      if (ended) ctx.append("Set-Cookie", clearCookieHeader(cfg.session.cookieName));
       // Section 4: logging out with no session of that person is written to the log only.
       else protocolLog(currentOidcContext()?.log, "oidc.logout", "success", "no_session", application, ctx.ip || null);
     }

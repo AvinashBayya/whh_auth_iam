@@ -10,7 +10,7 @@ import { findMatchingStep } from "../../../../packages/core/src/totp.ts";
 
 // Fixed by the stage 2 design. Any standard authenticator app works with these.
 export const TOTP = { algorithm: "SHA1", digits: 6, period: 30, window: 1, secretBytes: 20 } as const;
-export const RECOVERY_CODE_COUNT = 10;
+const RECOVERY_CODE_COUNT = 10;
 export const PENDING_ENROLLMENT_TTL_SECONDS = 900;
 
 // The purpose is part of the authenticated data of every sealed secret (with the tenant id and

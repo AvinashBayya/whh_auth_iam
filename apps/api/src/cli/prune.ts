@@ -38,7 +38,7 @@ const PER_TENANT: Array<[string, string]> = [
   ["mfa_pending_enrollments", `DELETE FROM mfa_pending_enrollments WHERE expires_at < now() - ${GRACE}`],
 ];
 
-export async function prune(db: OperatorDb): Promise<Record<string, number>> {
+async function prune(db: OperatorDb): Promise<Record<string, number>> {
   const counts: Record<string, number> = {};
   for (const [table, sql] of GLOBAL) counts[table] = (await db.query(sql)).rowCount ?? 0;
   for (const [table] of PER_TENANT) counts[table] = 0;

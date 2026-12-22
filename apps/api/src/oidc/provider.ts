@@ -27,11 +27,11 @@ export const OIDC_PATHS = Object.freeze({
 });
 export const DISCOVERY_PATH = "/.well-known/openid-configuration";
 
-export const ACR_PWD = "urn:whh:acr:pwd";
-export const ACR_MFA = "urn:whh:acr:mfa";
+const ACR_PWD = "urn:whh:acr:pwd";
+const ACR_MFA = "urn:whh:acr:mfa";
 
 /** Lifetimes in seconds (section 2.3). */
-export const OIDC_TTL = Object.freeze({
+const OIDC_TTL = Object.freeze({
   AuthorizationCode: 60,
   AccessToken: 600,
   IdToken: 600,
@@ -64,7 +64,7 @@ export function openSigningKeys(records: readonly SigningKeyRecord[], keys: AppC
  * The keys that sign the library's cookies, derived from the master keys (decision 93): the
  * active version first (it signs), the others accepted while a rotation is under way.
  */
-export function cookieKeys(keys: AppConfig["keys"]): Buffer[] {
+function cookieKeys(keys: AppConfig["keys"]): Buffer[] {
   const versions = [keys.activeVersion, ...Object.keys(keys.byVersion).map(Number).filter((v) => v !== keys.activeVersion)];
   return versions.map((v) => deriveKey(keys.byVersion[v]!, "oidc-cookies|v1"));
 }

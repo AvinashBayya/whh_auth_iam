@@ -5,7 +5,7 @@ import type { AppConfig } from "../../../../packages/core/src/config.ts";
 import { auditInTx } from "../db/tenant-db.ts";
 import type { FullMailer } from "../email/mailer.ts";
 import { secondFactorLogin } from "../flows/mfa-login.ts";
-import { clearMfaCookieHeader, sessionCookieHeader } from "../http/cookies.ts";
+import { clearCookieHeader, sessionCookieHeader } from "../http/cookies.ts";
 import { mfaNotEnrolled, mfaVerificationFailed, unauthenticated } from "../http/errors.ts";
 import { AuditedFailure, clientIp, clientUserAgent, lockOwnAccount, requireAllowedOrigin, runWithAuth, settleFailures } from "../http/guards.ts";
 import { codeBodySchema, mfaVerifyBodySchema, pathSlugParamsSchema } from "../http/schemas.ts";
@@ -19,7 +19,7 @@ export type MfaAuthDeps = { config: AppConfig; mailer: FullMailer; clock: Clock 
  * Wrong step-up codes after which a session is revoked (second review, R2-3). Not configurable.
  * It is the only limit on step-up codes: they count nowhere on the account (third review, R3-4).
  */
-export const STEP_UP_MAX_FAILURES = 5;
+const STEP_UP_MAX_FAILURES = 5;
 
 export function mfaAuthRoutes(deps: MfaAuthDeps): FastifyPluginAsyncZod {
   const { config: cfg, mailer, clock } = deps;
@@ -33,7 +33,7 @@ export function mfaAuthRoutes(deps: MfaAuthDeps): FastifyPluginAsyncZod {
         const done = await secondFactorLogin(req, deps, { slug: req.params.slug, ...req.body });
         reply.header("Set-Cookie", [
           sessionCookieHeader(cfg.session.cookieName, done.session.rawToken),
-          clearMfaCookieHeader(cfg.session.mfaCookieName),
+          clearCookieHeader(cfg.session.mfaCookieName),
         ]);
         return reply.status(200).send({
           status: "authenticated",

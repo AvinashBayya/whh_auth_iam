@@ -1,7 +1,7 @@
 import type { FastifyPluginAsyncZod } from "fastify-type-provider-zod";
 import type { AppConfig } from "../../../../packages/core/src/config.ts";
 import { passwordLogin } from "../flows/login.ts";
-import { clearSessionCookieHeader, mfaCookieHeader, sessionCookieHeader } from "../http/cookies.ts";
+import { clearCookieHeader, mfaCookieHeader, sessionCookieHeader } from "../http/cookies.ts";
 import { auditInTx } from "../db/tenant-db.ts";
 import { clientIp, clientUserAgent, requireAllowedOrigin, runWithAuth } from "../http/guards.ts";
 import { loginBodySchema, pathSlugParamsSchema } from "../http/schemas.ts";
@@ -65,7 +65,7 @@ export function authRoutes(deps: AuthDeps): FastifyPluginAsyncZod {
         });
       });
 
-      reply.header("Set-Cookie", clearSessionCookieHeader(cfg.session.cookieName));
+      reply.header("Set-Cookie", clearCookieHeader(cfg.session.cookieName));
       return reply.status(204).send();
     });
   };

@@ -45,7 +45,7 @@ export function totpAt(
   return hotp(secret, Math.floor((unixSeconds - t0) / period), digits, algorithm);
 }
 
-export function currentStep(unixSeconds: number, period = 30, t0 = 0): number {
+function currentStep(unixSeconds: number, period = 30, t0 = 0): number {
   return Math.floor((unixSeconds - t0) / period);
 }
 

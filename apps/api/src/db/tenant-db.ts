@@ -59,7 +59,7 @@ export async function auditInTx(db: PoolClient, tenantId: string, event: AuditEv
 }
 
 /** SQLSTATE 40P01: PostgreSQL ended this transaction to break a deadlock. Nothing it did was kept. */
-export const isDeadlock = (err: unknown): boolean => (err as { code?: unknown } | null)?.code === "40P01";
+const isDeadlock = (err: unknown): boolean => (err as { code?: unknown } | null)?.code === "40P01";
 
 /**
  * Run `fn` in one transaction scoped to `tenantId`. Commits on success, rolls back on error.
