@@ -15,7 +15,7 @@ Last updated: 2026-12-22, Claude Opus 5.5 in Claude Code (VS Code extension).
 | Brief | `docs/stage-4a-prompt.md` (the owner's file; untracked, never committed, like `docs/prompts/`) |
 | Phase | 0 (baseline, Stage 3 fixes, CI checks). Report to the owner before Phase 1 |
 | Branch | `stage-4a`, from `main` at `f0ff5c3` |
-| Last commit | The commit that adds this version: "fix(F4): a refreshed ID token never claims a removed second factor". Before it: `a555a7b` (F5) |
+| Last commit | The commit that adds this version: "ci: committed secrets (gitleaks) and known holes (OSV-Scanner)". Before it: `0fc949e` (F4) |
 | Pushed? | No |
 | Tests on last commit | Run on this tree, 22 December 2026: `npm test` exit 0; `npm run test:db` 232 of 232 in 21 files, 5 SQL tests, catalogue 55 pairs; the same with a superuser owner 232 of 232 |
 
@@ -38,9 +38,11 @@ Last updated: 2026-12-22, Claude Opus 5.5 in Claude Code (VS Code extension).
 | 3 | F1 (High): a new sign-in ends the session it replaces; a confirmed sign-out ends the session behind it | Waiting for the owner (below) |
 | 3 | F2 (Medium): product limits count only authenticated requests; IPv6 /64 per-address | Designed; waiting for the owner (below) |
 | 3 | F3 (Low): refresh and userinfo apply the organisation's MFA policy | Built and tested; waiting for the owner (below). Kept outside the tree meanwhile |
-| 3 | F4 (Low): refreshed `amr`/`acr` reflect the factors still held | Done in this commit (decision 115, migration 014) |
+| 3 | F4 (Low): refreshed `amr`/`acr` reflect the factors still held | Done, `0fc949e` (decision 115, migration 014) |
 | 3 | F5 (Low): hosted/production refuses a superuser, table-owning or BYPASSRLS runtime role | Done, `a555a7b` (decision 114) |
-| 4 | CI checks: ESLint (strict type-checked), knip, c8, gitleaks, OSV-Scanner, Semgrep CE, Playwright (Chromium, Firefox) | Not started |
+| 4 | CI checks: gitleaks and OSV-Scanner | In CI from this commit (decision 116); first results to read |
+| 4 | CI checks: ESLint (strict type-checked), knip, c8 | Installed and run locally, not committed: ESLint 1,528 findings (347 service code, 1,151 tests, 30 demo); knip 51; c8 baseline lines 96.73%, branches 87.64% (232 of 232). Test-file lint edits wait for the owner |
+| 4 | CI checks: Semgrep CE, Playwright (Chromium, Firefox) | Waiting for the owner (rule licence; browser download on this machine) |
 | 5 | `docs/STAGE-4A-AUDIT.md` | Not started |
 
 ## Next step
@@ -50,7 +52,9 @@ commit. Then report to the owner before Phase 1.
 
 ## Uncommitted work
 
-None in the tree. `docs/prompts/` and `docs/stage-4a-prompt.md` are the owner's and are never
+In the tree: `eslint.config.mjs`, `knip.json`, and ESLint, typescript-eslint, knip and c8 as exact
+development dependencies (`package.json`, `package-lock.json`); they go in with item 4's next
+commits. `docs/prompts/` and `docs/stage-4a-prompt.md` are the owner's and are never
 committed. The F3 work, built and tested but waiting for the owner, is kept outside the tree in the
 session scratchpad (`f3/`: the migration, its test, a patch of its records); its migration becomes
 `015_mfa_policy_for_products.sql`.
@@ -84,6 +88,11 @@ session scratchpad (`f3/`: the migration, its test, a patch of its records); its
   goes, and with it one name in `packages/core/tests/config-stage3.test.ts`. Open design point:
   what the product's failure bucket does when full (proposal: counted only, never refusing,
   because refusing before the secret is checked would block the real product again).
+- **Item 4.** (1) May existing test files be edited for ESLint's findings (about 900 lines, mechanical,
+  no assertion changed)? (2) Are Semgrep's registry packs for TypeScript and Node "open rule sets"?
+  Their licence (Semgrep Rules License v1.0) allows scanning our own code but is not open source.
+  (3) May Playwright download Chromium and Firefox on this machine (about 300 MB, under
+  `%LOCALAPPDATA%\ms-playwright`, rule 14)? Otherwise the browser tests run in CI only.
 
 ## Approvals in force
 
