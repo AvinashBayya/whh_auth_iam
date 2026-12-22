@@ -15,9 +15,9 @@ Last updated: 2026-12-22, Claude Opus 5.5 in Claude Code (VS Code extension).
 | Brief | `docs/stage-4a-prompt.md` (the owner's file; untracked, never committed, like `docs/prompts/`) |
 | Phase | 0 (baseline, Stage 3 fixes, CI checks). Report to the owner before Phase 1 |
 | Branch | `stage-4a`, from `main` at `f0ff5c3` |
-| Last commit | The commit that adds this version: "fix(F5): the service refuses to start as a role that can get round row level security". Before it: `5bea6d6` (roadmap) |
+| Last commit | The commit that adds this version: "fix(F4): a refreshed ID token never claims a removed second factor". Before it: `a555a7b` (F5) |
 | Pushed? | No |
-| Tests on last commit | Run on this tree, 22 December 2026: `npm test` exit 0; `npm run test:db` 231 of 231 in 20 files, 5 SQL tests, catalogue 55 pairs; the same with a superuser owner 231 of 231 |
+| Tests on last commit | Run on this tree, 22 December 2026: `npm test` exit 0; `npm run test:db` 232 of 232 in 21 files, 5 SQL tests, catalogue 55 pairs; the same with a superuser owner 232 of 232 |
 
 ## Phase 0 baseline (21-22 December 2026)
 
@@ -36,21 +36,24 @@ Last updated: 2026-12-22, Claude Opus 5.5 in Claude Code (VS Code extension).
 | 1 | Baseline | Done (above) |
 | 2 | Roadmap: Stage 3 done, trial alongside Stage 4a | Done, `5bea6d6` |
 | 3 | F1 (High): a new sign-in ends the session it replaces; a confirmed sign-out ends the session behind it | Waiting for the owner (below) |
-| 3 | F2 (Medium): product limits count only authenticated requests; IPv6 /64 per-address | Not started |
-| 3 | F3 (Low): refresh and userinfo apply the organisation's MFA policy | Not started |
-| 3 | F4 (Low): refreshed `amr`/`acr` reflect the factors still held | Not started |
-| 3 | F5 (Low): hosted/production refuses a superuser, table-owning or BYPASSRLS runtime role | Done in this commit (decision 114) |
+| 3 | F2 (Medium): product limits count only authenticated requests; IPv6 /64 per-address | Designed; waiting for the owner (below) |
+| 3 | F3 (Low): refresh and userinfo apply the organisation's MFA policy | Built and tested; waiting for the owner (below). Kept outside the tree meanwhile |
+| 3 | F4 (Low): refreshed `amr`/`acr` reflect the factors still held | Done in this commit (decision 115, migration 014) |
+| 3 | F5 (Low): hosted/production refuses a superuser, table-owning or BYPASSRLS runtime role | Done, `a555a7b` (decision 114) |
 | 4 | CI checks: ESLint (strict type-checked), knip, c8, gitleaks, OSV-Scanner, Semgrep CE, Playwright (Chromium, Firefox) | Not started |
 | 5 | `docs/STAGE-4A-AUDIT.md` | Not started |
 
 ## Next step
 
-Phase 0 items 3 (F3, F4, F2, while F1 waits), 4 and 5, each test-first and in its own
+Phase 0 item 3 (F2, while F1 and F3 wait), then 4 and 5, each test-first and in its own
 commit. Then report to the owner before Phase 1.
 
 ## Uncommitted work
 
-None. `docs/prompts/` and `docs/stage-4a-prompt.md` are the owner's and are never committed.
+None in the tree. `docs/prompts/` and `docs/stage-4a-prompt.md` are the owner's and are never
+committed. The F3 work, built and tested but waiting for the owner, is kept outside the tree in the
+session scratchpad (`f3/`: the migration, its test, a patch of its records); its migration becomes
+`015_mfa_policy_for_products.sql`.
 
 ## Waiting for the owner
 
@@ -63,6 +66,24 @@ None. `docs/prompts/` and `docs/stage-4a-prompt.md` are the owner's and are neve
   appears on that path, so `stage3.acceptance.test.ts` line 1243 ("another person signing in …
   the first is signed out after a question") must change, which needs the owner's approval; and
   the reviewer's F1b proof becomes an acceptance test without the question.
+- **F3.** The fix (a session is usable for products only while the routes would treat it as full)
+  is built and its test passes, but two existing test fixtures make organisations with no
+  `tenant_policies` row. The service treats a missing row as "a second factor is required"
+  (as `withAuth()` does; every real organisation gets a row at signup or bootstrap, default
+  `mfa_required = TRUE`), and the fixtures' users have none, so their grants are no longer live:
+  `db/tests/stage3_tables.sql` (K2 fails; it also fails Stage 2 test 28 and Stage 3 test 36, which
+  run the SQL files) and `apps/api/tests/stage3.adapter.test.ts` (4 tests). Proposed: one
+  `tenant_policies` row with `mfa_required = false` per fixture organisation (two in the SQL file,
+  one in the adapter test), and one new K8 case in the SQL file, "second factor required, none
+  held". Checked on throwaway copies: both then pass with F3, and the new K8 case fails without it.
+- **F2.** Three existing tests assert what F2 removes, so they must change: `stage3.wiring.test.ts`
+  "2.10: authorization limits per address and per client" (any address counts toward a product's
+  authorization limit) and "2.10: token limits …" (wrong secrets count toward the product's token
+  limit; a public product named in the body has its own count), and acceptance test 35 (the
+  product's sixth authorization is refused). Also the setting `RL_OIDC_AUTHORIZE_PER_CLIENT_PER_MIN`
+  goes, and with it one name in `packages/core/tests/config-stage3.test.ts`. Open design point:
+  what the product's failure bucket does when full (proposal: counted only, never refusing,
+  because refusing before the secret is checked would block the real product again).
 
 ## Approvals in force
 

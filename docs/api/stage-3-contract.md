@@ -1212,6 +1212,9 @@ are refused. Decision 89.
   application still says `acr` `urn:whh:acr:mfa` and `amr` with `otp`. Proposal: on refresh,
   refuse a grant whose application needs a second factor when the user no longer has one, or end
   the grants of the session when the last second factor is removed (decision 112).
+  **Stage 4a (F4, decision 115):** a library record made with a second factor is live only while
+  its service session still has one (migration 014), so the next refresh fails, and the next
+  product sign-in says password only.
 - **G-10 (review F5, Low).** In production the server accepts `MIGRATION_DATABASE_URL` (the owner
   role) in its own settings, and `.env.example` puts it in the same file, so the database
   privilege split (decision 84) holds against requests but not against a compromise of the server
