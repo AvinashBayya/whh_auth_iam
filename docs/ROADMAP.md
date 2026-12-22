@@ -45,8 +45,8 @@ any XDR or SIEM can read them.
 | 0 | Foundation: tenancy, row level security, audit chain | Done |
 | 1 | Accounts and login | Done |
 | 2 | Second factor, recovery, password reset | Done |
-| 3 | Product sign-in (OIDC) for web, products and roles, event catalogue and export, demo product | In progress |
-| Trial | **Internal trial:** connect one real internal Whhoohh product to a test install and use it for real work. Findings feed stage 4a | After stage 3 merges |
+| 3 | Product sign-in (OIDC) for web, products and roles, event catalogue and export, demo product | Done |
+| Trial | **Internal trial:** connect one real internal Whhoohh product to a test install and use it for real work. Findings feed stage 4a | Alongside stage 4a |
 | 4a | Passkeys; several second factors per user; password-less accounts; free CI checks added (see section 6) | |
 | 4b | Mobile app sign-in (React Native and Expo, through the system browser) with a guide; import of existing users from current products, keeping their password hashes and upgrading them at next login | |
 | 5 | Admin console and self-service pages; client branding on sign-in pages; basic login-activity view; access for product servers and automation (API) | |
