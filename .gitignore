@@ -5,3 +5,5 @@ node_modules/
 *.log
 dist/
 coverage/
+# Agent worktrees (Claude Code creates them under .claude/worktrees/); never part of the repository.
+.claude/worktrees/
