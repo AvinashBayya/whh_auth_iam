@@ -444,6 +444,8 @@ test("L-9: the connection pool is used directly only by the helpers that README 
     "db/oidc-records.ts: query SELECT tenant_id, user_id, session_id, client_id, expired, live FROM oidc_source_owner($1, $2)", // oidcSourceOwner()
     "db/oidc-records.ts: query", // findApplicationByKey(): applications, addresses, sealed secret
     "db/oidc-records.ts: query", // loadSigningKeys(): the keys to publish
+    // Stage 4a (standing permission): at startup, what the service's own role is, from the system catalogue.
+    "db/runtime-role.ts: query", // runtimeRoleProblems()
     "db/tenant-db.ts: connect", // withTenant()
     "db/tenant-db.ts: connect", // recordAudit()
     "db/tenant-db.ts: query SELECT rate_limit_hit($1, $2, $3) AS ok", // rateLimitHit()
@@ -456,7 +458,8 @@ test("L-9: the connection pool is used directly only by the helpers that README 
   const readme = await readFile(path.resolve(here, "..", "..", "..", "README.md"), "utf8");
   for (const name of ["findTenantBySlug()", "hasAnyTenant()", "isDbReady()", "rateLimitHit()", "auth_session_lookup()", "auth_challenge_lookup()", "recordAudit()",
     "oidcRecordUpsert()", "oidcRecordFind()", "oidcRecordFindByUid()", "oidcRecordConsume()", "oidcRecordDestroy()", "oidcRecordRevokeGrant()",
-    "findApplicationByKey()", "loadSigningKeys()", "rateLimitReached()", "oidcGrantOwner()", "oidcSourceOwner()"]) {
+    "findApplicationByKey()", "loadSigningKeys()", "rateLimitReached()", "oidcGrantOwner()", "oidcSourceOwner()",
+    "runtimeRoleProblems()"]) {
     assert.ok(readme.includes(`\`${name}\``), `README rule 1 names ${name}`);
   }
 });

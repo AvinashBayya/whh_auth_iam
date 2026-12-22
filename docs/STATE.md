@@ -15,9 +15,9 @@ Last updated: 2026-12-22, Claude Opus 5.5 in Claude Code (VS Code extension).
 | Brief | `docs/stage-4a-prompt.md` (the owner's file; untracked, never committed, like `docs/prompts/`) |
 | Phase | 0 (baseline, Stage 3 fixes, CI checks). Report to the owner before Phase 1 |
 | Branch | `stage-4a`, from `main` at `f0ff5c3` |
-| Last commit | The commit that adds this version: "docs: Stage 3 done in the roadmap; the internal trial runs alongside Stage 4a". Before it: `f0ff5c3` Merge pull request #4 |
+| Last commit | The commit that adds this version: "fix(F5): the service refuses to start as a role that can get round row level security". Before it: `5bea6d6` (roadmap) |
 | Pushed? | No |
-| Tests on last commit | Run on this tree, 22 December 2026: `npm test` exit 0; `npm run test:db` 227 of 227 in 19 files, 5 SQL tests, catalogue 55 pairs |
+| Tests on last commit | Run on this tree, 22 December 2026: `npm test` exit 0; `npm run test:db` 231 of 231 in 20 files, 5 SQL tests, catalogue 55 pairs; the same with a superuser owner 231 of 231 |
 
 ## Phase 0 baseline (21-22 December 2026)
 
@@ -34,18 +34,18 @@ Last updated: 2026-12-22, Claude Opus 5.5 in Claude Code (VS Code extension).
 | # | Item | State |
 |---|---|---|
 | 1 | Baseline | Done (above) |
-| 2 | Roadmap: Stage 3 done, trial alongside Stage 4a | Done in this commit |
+| 2 | Roadmap: Stage 3 done, trial alongside Stage 4a | Done, `5bea6d6` |
 | 3 | F1 (High): a new sign-in ends the session it replaces; a confirmed sign-out ends the session behind it | Waiting for the owner (below) |
 | 3 | F2 (Medium): product limits count only authenticated requests; IPv6 /64 per-address | Not started |
 | 3 | F3 (Low): refresh and userinfo apply the organisation's MFA policy | Not started |
 | 3 | F4 (Low): refreshed `amr`/`acr` reflect the factors still held | Not started |
-| 3 | F5 (Low): hosted/production refuses a superuser, table-owning or BYPASSRLS runtime role | Not started |
+| 3 | F5 (Low): hosted/production refuses a superuser, table-owning or BYPASSRLS runtime role | Done in this commit (decision 114) |
 | 4 | CI checks: ESLint (strict type-checked), knip, c8, gitleaks, OSV-Scanner, Semgrep CE, Playwright (Chromium, Firefox) | Not started |
 | 5 | `docs/STAGE-4A-AUDIT.md` | Not started |
 
 ## Next step
 
-Phase 0 items 3 (F5, F3, F4, F2 first, while F1 waits), 4 and 5, each test-first and in its own
+Phase 0 items 3 (F3, F4, F2, while F1 waits), 4 and 5, each test-first and in its own
 commit. Then report to the owner before Phase 1.
 
 ## Uncommitted work
@@ -75,6 +75,10 @@ Renewed by the Stage 4a brief (rule 5) for this stage only:
    security, provided every assertion stays the same or becomes stricter. Name each such change
    in the report.
 3. Any other change to an existing test needs the owner's approval first.
+
+Used so far (name each in the Phase 0 report): permission 1 in `stage1.followup.test.ts` test L-9,
+one entry in its list of direct pool queries (`db/runtime-role.ts: query`) and one name in its
+README list (`runtimeRoleProblems()`), for F5.
 
 What Stage 3 settled stays, with its tests: D-1 and D-2, automatic `offline_access` consent for
 first-party applications, the unused `oidc_clients` table (A-5), and the M-3 route checks.

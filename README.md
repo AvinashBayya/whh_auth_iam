@@ -99,7 +99,9 @@ docs/              decisions, API contracts, stage reports, runbooks, original r
    `oidcGrantOwner()`, which says whose grant a code or token belongs to, and `oidcSourceOwner()`,
    which says whose a code or token is, for the audit of a refused request), and two reads of
    platform-wide tables that hold no organisation's data (`findApplicationByKey()`,
-   `loadSigningKeys()`). The operator commands for
+   `loadSigningKeys()`). Stage 4a adds `runtimeRoleProblems()` in
+   `apps/api/src/db/runtime-role.ts`: once, at startup, it reads from the system catalogue what the
+   service's own role is (F5). The operator commands for
    applications, signing keys and prune (stage 3) connect as the database owner role with
    `connectAsOwner()`, never with the pool, and never in the server.
 2. Tenant isolation tests pass before any feature is merged.

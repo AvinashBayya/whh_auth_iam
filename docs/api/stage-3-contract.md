@@ -1216,4 +1216,7 @@ are refused. Decision 89.
   role) in its own settings, and `.env.example` puts it in the same file, so the database
   privilege split (decision 84) holds against requests but not against a compromise of the server
   process. Proposal: the server never reads the owner URL, and refuses to start with it in
-  production (decision 112).
+  production (decision 112). **Stage 4a (F5, decision 114):** in `hosted` mode and whenever
+  `NODE_ENV` is `production`, the server refuses to start when its own role is a superuser, can
+  bypass row level security, or owns a table (itself or through a role it can become). Its
+  settings still accept `MIGRATION_DATABASE_URL`, which the operator commands use.
