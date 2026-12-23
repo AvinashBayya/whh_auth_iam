@@ -15,9 +15,9 @@ Last updated: 2026-12-22, Claude Opus 5.5 in Claude Code (VS Code extension).
 | Brief | `docs/stage-4a-prompt.md` (the owner's file; untracked, never committed, like `docs/prompts/`) |
 | Phase | 0 (baseline, Stage 3 fixes, CI checks). Report to the owner before Phase 1 |
 | Branch | `stage-4a`, from `main` at `f0ff5c3` |
-| Last commit | The commit that adds this version: "lint: service code, core and demo clean under strict type-checked rules". Before it: `035ce9c` (coverage gate, gitleaks findings recorded, ESLint and knip set up) |
+| Last commit | The commit that adds this version: "docs: Stage 4a audit (Phase 0)". Before it: `047d6b3` (lint: service code, core and demo clean under strict type-checked rules), `035ce9c` (coverage gate, gitleaks findings recorded, ESLint and knip set up) |
 | Pushed? | `035ce9c` pushed; CI 50998940197 green, log read in full (gitleaks: 80 commits, no leaks; OSV: nothing High or Critical, three moderate dev-only advisories listed; coverage in CI lines 97.08%, branches 87.71%; 232 of 232 under each owner). This commit: not yet |
-| Tests on last commit | Run 23 December on this commit's code: `npm test` exit 0 (seven unit files, no-outside-calls check, type check); `npm run test:db:coverage` 232 of 232 in 21 files, 5 SQL files, catalogue 55 pairs, lines 96.85% (8,891 of 9,180), branches 87.84% (2,196 of 2,500), exit 0; superuser owner 232 of 232. ESLint clean on service, core, demo and scripts |
+| Tests on last commit | Documents only since `047d6b3`. Run 23 December on that commit's code: `npm test` exit 0 (seven unit files, no-outside-calls check, type check); `npm run test:db:coverage` 232 of 232 in 21 files, 5 SQL files, catalogue 55 pairs, lines 96.85% (8,891 of 9,180), branches 87.84% (2,196 of 2,500), exit 0; superuser owner 232 of 232. ESLint clean on service, core, demo and scripts |
 
 ## Phase 0 baseline (21-22 December 2026)
 
@@ -44,17 +44,19 @@ Last updated: 2026-12-22, Claude Opus 5.5 in Claude Code (VS Code extension).
 | 4 | CI checks: c8 | In CI (decision 117): baseline lines 96.73%, branches 87.64%; fails below 96.7% / 87.6%. CI 50998940197 measured 97.08% / 87.71% |
 | 4 | CI checks: ESLint (strict type-checked), knip | Set up in `035ce9c`. ESLint: service code, `packages/core`, demo and scripts clean in this commit (377 fixed, 19 per-line disables with reasons; decision 118) and checked in CI from this commit (step "Code rules"); 1,151 findings left, all in test files, waiting for the owner; they join the CI step when fixed. knip: left `revokeSession` (unused until F1) and six exports in two test helpers (test files); a CI step once those are settled |
 | 4 | CI checks: Semgrep CE, Playwright (Chromium, Firefox) | Waiting for the owner (rule licence; browser download on this machine) |
-| 5 | `docs/STAGE-4A-AUDIT.md` | Written; committed after this commit |
+| 5 | `docs/STAGE-4A-AUDIT.md` | Done, this commit |
 
 ## Next step
 
-Phase 0 item 5: `docs/STAGE-4A-AUDIT.md` (baseline, fixes, tool findings, anything unsafe,
-ranked). Then report to the owner before Phase 1, restating the questions below. F1, F2, F3,
-the test-file lint fixes, Semgrep and Playwright wait for the owner's answers.
+Phase 0's own work is done as far as it can go without the owner: the report before Phase 1
+restates the questions below. F1, F2, F3, the test-file lint fixes, Semgrep and Playwright wait
+for the owner's answers. Do not start Phase 1 before the owner answers the report. The audit
+(`docs/STAGE-4A-AUDIT.md`) adds B-1 to B-9 for the contract; B-9 (the coverage gate's margin)
+has a proposal that needs the owner's word too.
 
 ## Uncommitted work
 
-`docs/STAGE-4A-AUDIT.md`, written and committed next. `docs/prompts/` and `docs/stage-4a-prompt.md` are the owner's and are never
+None in the tree. `docs/prompts/` and `docs/stage-4a-prompt.md` are the owner's and are never
 committed. The F3 work, built and tested but waiting for the owner, was kept in the session
 scratchpad, which was emptied on 23 December (Docker Desktop had stopped too). The commands that built it
 (its test, its migration, its records) were recovered from the session transcript into
