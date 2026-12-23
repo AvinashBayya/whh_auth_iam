@@ -15,9 +15,9 @@ Last updated: 2026-12-22, Claude Opus 5.5 in Claude Code (VS Code extension).
 | Brief | `docs/stage-4a-prompt.md` (the owner's file; untracked, never committed, like `docs/prompts/`) |
 | Phase | 0 (baseline, Stage 3 fixes, CI checks). Report to the owner before Phase 1 |
 | Branch | `stage-4a`, from `main` at `f0ff5c3` |
-| Last commit | The commit that adds this version: "docs: STATE after CI 51268146648" (STATE.md only). Before it: `39fb4f1` (the audit), `047d6b3` (lint: service code, core and demo clean under strict type-checked rules), `035ce9c` (coverage gate, gitleaks findings recorded, ESLint and knip set up) |
-| Pushed? | `39fb4f1` (and `047d6b3` under it) pushed; CI 51268146648 green, log read in full: gitleaks 82 commits, no leaks; OSV nothing High or Critical, the same three moderate dev-only advisories; step "Code rules" (ESLint) clean; coverage in CI lines 97.2% (8,923 of 9,180), branches 87.87% (2,203 of 2,507); 232 of 232 under each owner; Stage 1 and 2 scripts 23 and 28; `npm audit` four moderate. One runner warning to act on later: the pinned `actions/setup-node` (v4) targets Node 20 and is forced to Node 24; move the pin to a release that targets Node 24. The commit that adds this row changes STATE.md only; its own CI run is not read |
-| Tests on last commit | Documents only since `047d6b3`. Run 23 December on that commit's code: `npm test` exit 0 (seven unit files, no-outside-calls check, type check); `npm run test:db:coverage` 232 of 232 in 21 files, 5 SQL files, catalogue 55 pairs, lines 96.85% (8,891 of 9,180), branches 87.84% (2,196 of 2,500), exit 0; superuser owner 232 of 232. ESLint clean on service, core, demo and scripts |
+| Last commit | The commit that adds this version: "ci: coverage gate at baseline minus 0.5 / 1.0; setup-node v7.2.0; owner's answers recorded". Before it: `526a17c` (STATE after CI 51268146648), `39fb4f1` (the audit), `047d6b3` (lint) |
+| Pushed? | `526a17c` pushed (CI 51268146648 green on `39fb4f1`, read in full; see decision 118 and the audit). This commit: not yet |
+| Tests on last commit | Run 23 December on this commit's tree: `npm test` exit 0; `npm run test:db:coverage` 232 of 232 in 21 files, 5 SQL files, catalogue 55 pairs, lines 96.85%, branches 87.83%, exit 0 (gate 96.23% / 86.64%); superuser owner 232 of 232 |
 
 ## Phase 0 baseline (21-22 December 2026)
 
@@ -35,15 +35,15 @@ Last updated: 2026-12-22, Claude Opus 5.5 in Claude Code (VS Code extension).
 |---|---|---|
 | 1 | Baseline | Done (above) |
 | 2 | Roadmap: Stage 3 done, trial alongside Stage 4a | Done, `5bea6d6` |
-| 3 | F1 (High): a new sign-in ends the session it replaces; a confirmed sign-out ends the session behind it | Waiting for the owner (below) |
-| 3 | F2 (Medium): product limits count only authenticated requests; IPv6 /64 per-address | Designed; waiting for the owner (below) |
-| 3 | F3 (Low): refresh and userinfo apply the organisation's MFA policy | Built and tested; waiting for the owner (below). The work itself was lost with the scratchpad; its build commands are recovered outside the repository (see Uncommitted work) |
+| 3 | F1 (High): a new sign-in ends the session it replaces; a confirmed sign-out ends the session behind it | Approved (approval 4); next after F3 |
+| 3 | F2 (Medium): product limits count only authenticated requests; IPv6 /64 per-address | Approved (approval 5); after F1 |
+| 3 | F3 (Low): refresh and userinfo apply the organisation's MFA policy | Approved (approval 6); next, rebuilt test-first from the recovered commands |
 | 3 | F4 (Low): refreshed `amr`/`acr` reflect the factors still held | Done, `0fc949e` (decision 115, migration 014) |
 | 3 | F5 (Low): hosted/production refuses a superuser, table-owning or BYPASSRLS runtime role | Done, `a555a7b` (decision 114) |
-| 4 | CI checks: gitleaks and OSV-Scanner | In CI (decision 116), green in CI 50998940197: no leaks; OSV nothing High or Critical. OSV's deprecated `--output` flag replaced by `--output-file` in this commit |
-| 4 | CI checks: c8 | In CI (decision 117): baseline lines 96.73%, branches 87.64%; fails below 96.7% / 87.6%. CI 50998940197 measured 97.08% / 87.71% |
-| 4 | CI checks: ESLint (strict type-checked), knip | Set up in `035ce9c`. ESLint: service code, `packages/core`, demo and scripts clean in this commit (377 fixed, 19 per-line disables with reasons; decision 118) and checked in CI from this commit (step "Code rules"); 1,151 findings left, all in test files, waiting for the owner; they join the CI step when fixed. knip: left `revokeSession` (unused until F1) and six exports in two test helpers (test files); a CI step once those are settled |
-| 4 | CI checks: Semgrep CE, Playwright (Chromium, Firefox) | Waiting for the owner (rule licence; browser download on this machine) |
+| 4 | CI checks: gitleaks and OSV-Scanner | In CI (decision 116), green in CI 50998940197: no leaks; OSV nothing High or Critical. OSV's deprecated `--output` flag replaced by `--output-file` in `047d6b3` |
+| 4 | CI checks: c8 | In CI (decision 117): baseline lines 96.73%, branches 87.64%. Gate from this commit (owner, B-9; decision 119): fails below 96.23% / 86.64%. CI 51268146648 measured 97.2% / 87.87% |
+| 4 | CI checks: ESLint (strict type-checked), knip | Set up in `035ce9c`. ESLint: service code, `packages/core`, demo and scripts clean in `047d6b3` (377 fixed, 19 per-line disables with reasons; decision 118) and checked in CI from `047d6b3` (step "Code rules"); 1,151 findings left, all in test files, waiting for the owner; they join the CI step when fixed. knip: left `revokeSession` (unused until F1) and six exports in two test helpers (test files); a CI step once those are settled. Test files approved (approval 7); then ESLint and knip become CI steps over all code |
+| 4 | CI checks: Semgrep CE, Playwright (Chromium, Firefox) | Approved by the owner (approvals 8 and 9); not yet built |
 | 5 | `docs/STAGE-4A-AUDIT.md` | Done, `39fb4f1` |
 
 ## Next step
@@ -66,40 +66,9 @@ again from the test, and its migration becomes `015_mfa_policy_for_products.sql`
 
 ## Waiting for the owner
 
-- **F1.** Ending the replaced session at the new sign-in (brief, F1(a)) also ends the sign-in
-  library's own session for that browser, so the authorization in progress can no longer finish:
-  a throwaway test showed "Sign-in error" (400) for the same person (`prompt=login`) and for a
-  different person. Proposed: after such a sign-in, the pages make the same authorization request
-  again (as Stage 3 already does after enrollment), without `login` in `prompt`, since the person
-  has just signed in. The "Someone else is signed in. Sign them out?" question then no longer
-  appears on that path, so `stage3.acceptance.test.ts` line 1243 ("another person signing in …
-  the first is signed out after a question") must change, which needs the owner's approval; and
-  the reviewer's F1b proof becomes an acceptance test without the question.
-- **F3.** The fix (a session is usable for products only while the routes would treat it as full)
-  is built and its test passes, but two existing test fixtures make organisations with no
-  `tenant_policies` row. The service treats a missing row as "a second factor is required"
-  (as `withAuth()` does; every real organisation gets a row at signup or bootstrap, default
-  `mfa_required = TRUE`), and the fixtures' users have none, so their grants are no longer live:
-  `db/tests/stage3_tables.sql` (K2 fails; it also fails Stage 2 test 28 and Stage 3 test 36, which
-  run the SQL files) and `apps/api/tests/stage3.adapter.test.ts` (4 tests). Proposed: one
-  `tenant_policies` row with `mfa_required = false` per fixture organisation (two in the SQL file,
-  one in the adapter test), and one new K8 case in the SQL file, "second factor required, none
-  held". Checked on throwaway copies: both then pass with F3, and the new K8 case fails without it.
-- **F2.** Three existing tests assert what F2 removes, so they must change: `stage3.wiring.test.ts`
-  "2.10: authorization limits per address and per client" (any address counts toward a product's
-  authorization limit) and "2.10: token limits …" (wrong secrets count toward the product's token
-  limit; a public product named in the body has its own count), and acceptance test 35 (the
-  product's sixth authorization is refused). Also the setting `RL_OIDC_AUTHORIZE_PER_CLIENT_PER_MIN`
-  goes, and with it one name in `packages/core/tests/config-stage3.test.ts`. Open design point:
-  what the product's failure bucket does when full (proposal: counted only, never refusing,
-  because refusing before the secret is checked would block the real product again).
-- **Item 4.** (1) May existing test files be edited for ESLint's findings (1,151 findings, mechanical,
-  no assertion changed), and may node:test's `test()` be named a known-safe call for
-  `no-floating-promises` (the option typescript-eslint documents for it) instead of 232 `void`s?
-  This also covers removing `export` from six unused test-helper exports (knip). (2) Are Semgrep's registry packs for TypeScript and Node "open rule sets"?
-  Their licence (Semgrep Rules License v1.0) allows scanning our own code but is not open source.
-  (3) May Playwright download Chromium and Firefox on this machine (about 300 MB, under
-  `%LOCALAPPDATA%\ms-playwright`, rule 14)? Otherwise the browser tests run in CI only.
+Nothing. The owner answered the Phase 0 report on 23 December 2026 (below, "Approvals in force"
+4 to 13). Phase 0 continues with F1, F2, F3, the test-file lint, ESLint and knip in CI, Semgrep and
+Playwright, then a report before Phase 1.
 
 ## Approvals in force
 
@@ -112,6 +81,43 @@ Renewed by the Stage 4a brief (rule 5) for this stage only:
    security, provided every assertion stays the same or becomes stricter. Name each such change
    in the report.
 3. Any other change to an existing test needs the owner's approval first.
+
+The owner's answers to the Phase 0 report (23 December 2026):
+
+4. **F1.** `stage3.acceptance.test.ts` line 1243 may change. Conditions: the repeated
+   authorization request keeps every other parameter unchanged, happens at most once (no loop),
+   and the ID token's `auth_time` is the new sign-in's. The F1b test must still prove that the
+   earlier person's session and grants end.
+5. **F2.** The two "2.10" tests in `stage3.wiring.test.ts`, acceptance test 35 and
+   `config-stage3.test.ts` may change, and `RL_OIDC_AUTHORIZE_PER_CLIENT_PER_MIN` is removed. If
+   that setting is still present at startup, a warning naming it is logged. The report shows the
+   old and new limits.
+6. **F3.** One `tenant_policies` row with `mfa_required = false` in each of the three fixtures
+   (two in `db/tests/stage3_tables.sql`, one in `stage3.adapter.test.ts`), and the new SQL case.
+7. **Lint in test files.** Existing test files may be edited for ESLint's findings with no
+   assertion value or text changed, in separate commits, both suites run before and after. The
+   six unused test-helper exports are un-exported. The `no-floating-promises` exception covers
+   only node:test's `test()`, `describe()` and their hooks, nothing else. Then ESLint and knip
+   become CI steps over all code including tests (closes B-8).
+8. **Semgrep.** The registry packs under the Semgrep Rules License are acceptable for scanning this
+   code in CI. No rule is copied into the repository; no account or token is used.
+9. **Playwright.** A pinned development dependency; it downloads Chromium and Firefox to
+   `%LOCALAPPDATA%\ms-playwright` on this machine. That location and how to remove it are recorded
+   in `docs/DECISIONS.md`.
+10. **Audit, for Phase 2.** B-1: `oidc_service_session_usable()` uses `user_has_second_factor()`
+    like the other four places. B-2: removing a factor downgrades only sessions whose recorded
+    method was that factor; a test proves that removing the app leaves a passkey session
+    untouched. B-3: recovery codes are created with the first second factor of any kind and kept
+    when factors are added or replaced; they are removed only when the last factor is removed, or
+    by an administrator's reset. B-4, B-5, B-6: fixed in Phase 2 as the brief says; the unused
+    `WEBAUTHN_*` settings are removed, so the relying party comes only from the issuer setting
+    (this covers the change to `packages/core/tests/config.test.ts` lines 94 to 100). B-7: verified
+    at install; metadata fetching is off; any outbound call fails the no-outside-calls check.
+11. **B-9.** The coverage gate is the recorded baseline minus 0.5 percentage points for lines and
+    1.0 for branches, recorded in `docs/DECISIONS.md`. A drop below that still fails CI.
+12. **CI.** `actions/setup-node` moves to a release that targets Node 24, pinned by commit hash.
+13. **Working rule.** Unfinished work is never kept only in a temporary folder. Park it as a
+    commit on a local branch.
 
 Used so far (name each in the Phase 0 report): permission 1 in `stage1.followup.test.ts` test L-9,
 one entry in its list of direct pool queries (`db/runtime-role.ts: query`) and one name in its

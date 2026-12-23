@@ -3,6 +3,6 @@
   "include": ["apps/api/src/**", "packages/core/src/**"],
   "reporter": ["text-summary"],
   "check-coverage": true,
-  "lines": 96.7,
-  "branches": 87.6
+  "lines": 96.23,
+  "branches": 86.64
 }
