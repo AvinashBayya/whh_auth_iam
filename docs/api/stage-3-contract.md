@@ -1207,6 +1207,8 @@ are refused. Decision 89.
   can still refresh and call userinfo, though a new authorization goes to enrollment. The policy
   can only be changed in the database today, so this is Low until a policy setting ships.
   Proposal: apply the same effective-scope rule in `oidc_record_live` (decision 112).
+  **Stage 4a (F3, decision 120):** done in `oidc_service_session_usable()` (migration 015), so
+  refresh and userinfo give such a user nothing.
 - **G-9 (review F4, Low).** After `DELETE /me/mfa` the session and its grants stay, and a refresh
   checks section 2.4 conditions 6 to 8 only, so a refreshed ID token for a `require_mfa`
   application still says `acr` `urn:whh:acr:mfa` and `amr` with `otp`. Proposal: on refresh,

@@ -43,6 +43,8 @@ const otherUserId = randomUUID();
 const sessionA = randomUUID();
 const sessionOther = randomUUID();
 await q("INSERT INTO tenants (id, slug, name, status) VALUES ($1, 'adapter-org', 'Adapter', 'active')", [tenantId]);
+// The organisation does not require a second factor (a missing row means it does, as in withAuth()).
+await q("INSERT INTO tenant_policies (tenant_id, mfa_required) VALUES ($1, false)", [tenantId], tenantId);
 await q("INSERT INTO users (id, tenant_id, email, role, status) VALUES ($1, $2, 'a@adapter.test', 'member', 'active'), ($3, $2, 'b@adapter.test', 'member', 'active')",
   [userId, tenantId, otherUserId], tenantId);
 for (const [id, uid] of [[sessionA, userId], [sessionOther, otherUserId]]) {

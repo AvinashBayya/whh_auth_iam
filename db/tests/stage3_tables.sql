@@ -20,6 +20,8 @@ INSERT INTO application_roles (application_id, role_key) VALUES
   ('e0000000-0000-0000-0000-000000000002', 'reader');
 
 SELECT set_config('app.tenant_id', 'aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa', true);
+-- The organisation does not require a second factor (a missing row means it does, as in withAuth()).
+INSERT INTO tenant_policies (tenant_id, mfa_required) VALUES ('aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa', false);
 INSERT INTO users (id, tenant_id, email, role, status) VALUES
   ('a1a1a1a1-0000-0000-0000-000000000001', 'aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa', 'alice@a.test', 'owner', 'active'),
   ('a1a1a1a1-0000-0000-0000-000000000002', 'aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa', 'amy@a.test', 'member', 'active');
@@ -33,6 +35,7 @@ INSERT INTO sessions (id, tenant_id, user_id, token_hash, idle_expires_at, absol
   ('5e550000-0000-0000-0000-0000000000a2', 'aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa', 'a1a1a1a1-0000-0000-0000-000000000002', '\xa2', now() + interval '1 hour', now() + interval '1 day');
 
 SELECT set_config('app.tenant_id', 'bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb', true);
+INSERT INTO tenant_policies (tenant_id, mfa_required) VALUES ('bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb', false);
 INSERT INTO users (id, tenant_id, email, role, status) VALUES
   ('b1b1b1b1-0000-0000-0000-000000000001', 'bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb', 'bob@b.test', 'owner', 'active');
 INSERT INTO application_entitlements (tenant_id, application_id) VALUES
@@ -218,6 +221,9 @@ INSERT INTO k8 VALUES
                        $$UPDATE users SET password_reset_required_at = NULL WHERE id = 'a1a1a1a1-0000-0000-0000-000000000001'$$),
   ('org suspended',    $$UPDATE tenants SET status = 'suspended' WHERE id = 'aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa'$$,
                        $$UPDATE tenants SET status = 'active' WHERE id = 'aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa'$$),
+  ('second factor required, none held',
+                       $$UPDATE tenant_policies SET mfa_required = true WHERE tenant_id = 'aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa'$$,
+                       $$UPDATE tenant_policies SET mfa_required = false WHERE tenant_id = 'aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa'$$),
   ('second factor enrolled, no check',
                        $$INSERT INTO mfa_enrollments (tenant_id, user_id, secret_ciphertext, secret_nonce, key_version, confirmed_at)
                          VALUES ('aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa', 'a1a1a1a1-0000-0000-0000-000000000001', '\x00', '\x00', 1, now())$$,

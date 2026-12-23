@@ -15,9 +15,9 @@ Last updated: 2026-12-22, Claude Opus 5.5 in Claude Code (VS Code extension).
 | Brief | `docs/stage-4a-prompt.md` (the owner's file; untracked, never committed, like `docs/prompts/`) |
 | Phase | 0 (baseline, Stage 3 fixes, CI checks). Report to the owner before Phase 1 |
 | Branch | `stage-4a`, from `main` at `f0ff5c3` |
-| Last commit | The commit that adds this version: "ci: coverage gate at baseline minus 0.5 / 1.0; setup-node v7.2.0; owner's answers recorded". Before it: `526a17c` (STATE after CI 51268146648), `39fb4f1` (the audit), `047d6b3` (lint) |
-| Pushed? | `526a17c` pushed (CI 51268146648 green on `39fb4f1`, read in full; see decision 118 and the audit). This commit: not yet |
-| Tests on last commit | Run 23 December on this commit's tree: `npm test` exit 0; `npm run test:db:coverage` 232 of 232 in 21 files, 5 SQL files, catalogue 55 pairs, lines 96.85%, branches 87.83%, exit 0 (gate 96.23% / 86.64%); superuser owner 232 of 232 |
+| Last commit | The commit that adds this version: "fix(F3): refresh and userinfo apply the organisation's MFA policy". Before it: `56f926b` (coverage gate, setup-node, owner's answers) |
+| Pushed? | `56f926b` pushed; CI 51318715321 green (conclusion read; the full log is read with this branch's next report). This commit: not yet |
+| Tests on last commit | Run 23 December on this commit's tree: `npm test` exit 0; `npm run test:db:coverage` 233 of 233 in 21 files, 5 SQL files, catalogue 55 pairs, lines 96.85%, branches 87.83%, exit 0; superuser owner 233 of 233 |
 
 ## Phase 0 baseline (21-22 December 2026)
 
@@ -35,9 +35,9 @@ Last updated: 2026-12-22, Claude Opus 5.5 in Claude Code (VS Code extension).
 |---|---|---|
 | 1 | Baseline | Done (above) |
 | 2 | Roadmap: Stage 3 done, trial alongside Stage 4a | Done, `5bea6d6` |
-| 3 | F1 (High): a new sign-in ends the session it replaces; a confirmed sign-out ends the session behind it | Approved (approval 4); next after F3 |
+| 3 | F1 (High): a new sign-in ends the session it replaces; a confirmed sign-out ends the session behind it | Approved (approval 4); next |
 | 3 | F2 (Medium): product limits count only authenticated requests; IPv6 /64 per-address | Approved (approval 5); after F1 |
-| 3 | F3 (Low): refresh and userinfo apply the organisation's MFA policy | Approved (approval 6); next, rebuilt test-first from the recovered commands |
+| 3 | F3 (Low): refresh and userinfo apply the organisation's MFA policy | Done in this commit (decision 120, migration 015) |
 | 3 | F4 (Low): refreshed `amr`/`acr` reflect the factors still held | Done, `0fc949e` (decision 115, migration 014) |
 | 3 | F5 (Low): hosted/production refuses a superuser, table-owning or BYPASSRLS runtime role | Done, `a555a7b` (decision 114) |
 | 4 | CI checks: gitleaks and OSV-Scanner | In CI (decision 116), green in CI 50998940197: no leaks; OSV nothing High or Critical. OSV's deprecated `--output` flag replaced by `--output-file` in `047d6b3` |
@@ -57,12 +57,8 @@ has a proposal that needs the owner's word too.
 ## Uncommitted work
 
 None in the tree. `docs/prompts/` and `docs/stage-4a-prompt.md` are the owner's and are never
-committed. The F3 work, built and tested but waiting for the owner, was kept in the session
-scratchpad, which was emptied on 23 December (Docker Desktop had stopped too). The commands that built it
-(its test, its migration, its records) were recovered from the session transcript into
-`D:\iam-service-stage0\stage4a-parked\f3-recovery\` (outside the repository; `INDEX.txt` lists them in
-order). They were written on top of `a555a7b`, before F4, so the rebuild after approval starts
-again from the test, and its migration becomes `015_mfa_policy_for_products.sql`.
+committed. F3 is rebuilt and committed (decision 120); its recovered commands stay outside the
+repository until Phase 0 is reported.
 
 ## Waiting for the owner
 
