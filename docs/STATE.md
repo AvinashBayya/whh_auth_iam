@@ -15,8 +15,8 @@ Last updated: 2026-12-22, Claude Opus 5.5 in Claude Code (VS Code extension).
 | Brief | `docs/stage-4a-prompt.md` (the owner's file; untracked, never committed, like `docs/prompts/`) |
 | Phase | 0 (baseline, Stage 3 fixes, CI checks). Report to the owner before Phase 1 |
 | Branch | `stage-4a`, from `main` at `f0ff5c3` |
-| Last commit | The commit that adds this version: "docs: Stage 4a audit (Phase 0)". Before it: `047d6b3` (lint: service code, core and demo clean under strict type-checked rules), `035ce9c` (coverage gate, gitleaks findings recorded, ESLint and knip set up) |
-| Pushed? | `035ce9c` pushed; CI 50998940197 green, log read in full (gitleaks: 80 commits, no leaks; OSV: nothing High or Critical, three moderate dev-only advisories listed; coverage in CI lines 97.08%, branches 87.71%; 232 of 232 under each owner). This commit: not yet |
+| Last commit | The commit that adds this version: "docs: STATE after CI 51268146648" (STATE.md only). Before it: `39fb4f1` (the audit), `047d6b3` (lint: service code, core and demo clean under strict type-checked rules), `035ce9c` (coverage gate, gitleaks findings recorded, ESLint and knip set up) |
+| Pushed? | `39fb4f1` (and `047d6b3` under it) pushed; CI 51268146648 green, log read in full: gitleaks 82 commits, no leaks; OSV nothing High or Critical, the same three moderate dev-only advisories; step "Code rules" (ESLint) clean; coverage in CI lines 97.2% (8,923 of 9,180), branches 87.87% (2,203 of 2,507); 232 of 232 under each owner; Stage 1 and 2 scripts 23 and 28; `npm audit` four moderate. One runner warning to act on later: the pinned `actions/setup-node` (v4) targets Node 20 and is forced to Node 24; move the pin to a release that targets Node 24. The commit that adds this row changes STATE.md only; its own CI run is not read |
 | Tests on last commit | Documents only since `047d6b3`. Run 23 December on that commit's code: `npm test` exit 0 (seven unit files, no-outside-calls check, type check); `npm run test:db:coverage` 232 of 232 in 21 files, 5 SQL files, catalogue 55 pairs, lines 96.85% (8,891 of 9,180), branches 87.84% (2,196 of 2,500), exit 0; superuser owner 232 of 232. ESLint clean on service, core, demo and scripts |
 
 ## Phase 0 baseline (21-22 December 2026)
@@ -44,7 +44,7 @@ Last updated: 2026-12-22, Claude Opus 5.5 in Claude Code (VS Code extension).
 | 4 | CI checks: c8 | In CI (decision 117): baseline lines 96.73%, branches 87.64%; fails below 96.7% / 87.6%. CI 50998940197 measured 97.08% / 87.71% |
 | 4 | CI checks: ESLint (strict type-checked), knip | Set up in `035ce9c`. ESLint: service code, `packages/core`, demo and scripts clean in this commit (377 fixed, 19 per-line disables with reasons; decision 118) and checked in CI from this commit (step "Code rules"); 1,151 findings left, all in test files, waiting for the owner; they join the CI step when fixed. knip: left `revokeSession` (unused until F1) and six exports in two test helpers (test files); a CI step once those are settled |
 | 4 | CI checks: Semgrep CE, Playwright (Chromium, Firefox) | Waiting for the owner (rule licence; browser download on this machine) |
-| 5 | `docs/STAGE-4A-AUDIT.md` | Done, this commit |
+| 5 | `docs/STAGE-4A-AUDIT.md` | Done, `39fb4f1` |
 
 ## Next step
 
