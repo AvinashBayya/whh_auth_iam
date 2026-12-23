@@ -80,13 +80,13 @@ class Jar {
     const sc = res.headers["set-cookie"];
     for (const line of Array.isArray(sc) ? sc : sc ? [String(sc)] : []) {
       const [pair, ...attrs] = line.split(";").map((s) => s.trim());
-      const name = pair!.slice(0, pair!.indexOf("="));
-      const value = pair!.slice(pair!.indexOf("=") + 1);
+      const name = pair.slice(0, pair.indexOf("="));
+      const value = pair.slice(pair.indexOf("=") + 1);
       let path = "/";
       let gone = value === "";
       for (const a of attrs) {
         const [k, v = ""] = a.split("=");
-        const key = k!.toLowerCase();
+        const key = k.toLowerCase();
         if (key === "path") path = v;
         if (key === "max-age" && Number(v) <= 0) gone = true;
         if (key === "expires" && Date.parse(v) <= Date.now()) gone = true;
@@ -140,12 +140,12 @@ async function startInteraction(app: App, jar: Jar, a: AppDef, over: Record<stri
   assert.equal(res.statusCode, 303, res.body);
   const m = /^\/interaction\/([A-Za-z0-9_-]+)$/.exec(local(res.headers.location));
   assert.ok(m, `sent to the pages: ${String(res.headers.location)}`);
-  return { uid: m[1]!, page: await get(app, jar, `/interaction/${m[1]}`) };
+  return { uid: m[1], page: await get(app, jar, `/interaction/${m[1]}`) };
 }
 const csrfOf = (res: Res): string => {
   const m = /<input type="hidden" name="csrf" value="([^"]+)">/.exec(res.body);
   assert.ok(m, `the page has a form: ${res.body}`);
-  return m[1]!;
+  return m[1];
 };
 const titleOf = (res: Res): string => /<title>([^<]*)<\/title>/.exec(res.body)?.[1] ?? "";
 

@@ -1041,7 +1041,7 @@ test("23. log scan finds no password, token, or cookie value", async () => {
   process.stdout.write = ((chunk: unknown, ...rest: unknown[]) => {
     capturedStdout.push(String(chunk));
     return origWrite(chunk as string, ...(rest as []));
-  }) as typeof process.stdout.write;
+  });
 
   try {
     const sentinelPw = "super-unique-sentinel-passphrase-7741";

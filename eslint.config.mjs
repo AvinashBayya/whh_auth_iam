@@ -40,6 +40,16 @@ export default tseslint.config(
     languageOptions: { parserOptions: { projectService: true, tsconfigRootDir: import.meta.dirname } },
   },
   {
+    // Test files (the owner's approval 7, Stage 4a): node:test's test(), describe() and their hooks
+    // need not be awaited, because the runner waits for them. Nothing else may float.
+    files: ["apps/*/tests/**/*.ts", "packages/*/tests/**/*.ts"],
+    rules: {
+      "@typescript-eslint/no-floating-promises": ["error", {
+        allowForKnownSafeCalls: [{ from: "package", package: "node:test", name: ["test", "describe", "before", "after", "beforeEach", "afterEach"] }],
+      }],
+    },
+  },
+  {
     files: ["**/*.mjs"],
     extends: [tseslint.configs.strict],
   },

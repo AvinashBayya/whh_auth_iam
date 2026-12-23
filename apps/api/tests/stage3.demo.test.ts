@@ -32,7 +32,7 @@ async function freePort(): Promise<number> {
   const s = createServer();
   await new Promise<void>((resolve) => s.listen(0, "127.0.0.1", resolve));
   const { port } = s.address() as AddressInfo;
-  await new Promise<void>((resolve) => s.close(() => resolve()));
+  await new Promise<void>((resolve) => s.close(() => { resolve(); }));
   return port;
 }
 
@@ -84,17 +84,17 @@ const unescapeHtml = (s: string): string =>
 const field = (res: HttpRes, name: string): string => {
   const m = new RegExp(`name="${name}" value="([^"]*)"`).exec(res.body);
   assert.ok(m, `${name} in ${res.body}`);
-  return unescapeHtml(m[1]!);
+  return unescapeHtml(m[1]);
 };
 const shown = (res: HttpRes, id: string): string => {
   const m = new RegExp(`id="${id}">([^<]*)<`).exec(res.body);
   assert.ok(m, `${id} in ${res.body}`);
-  return unescapeHtml(m[1]!);
+  return unescapeHtml(m[1]);
 };
 const claimsOf = (res: HttpRes): Record<string, unknown> => {
   const m = /<pre id="claims">([\s\S]*?)<\/pre>/.exec(res.body);
   assert.ok(m, res.body);
-  return JSON.parse(unescapeHtml(m[1]!)) as Record<string, unknown>;
+  return JSON.parse(unescapeHtml(m[1])) as Record<string, unknown>;
 };
 /** The service's pages a person saw on the way (answers with a page, not redirects). */
 const pagesOf = (b: HttpBrowser, issuer: string, from: number): string[] =>
@@ -158,7 +158,7 @@ after(async () => {
 
 async function setRoles(roles: string[]): Promise<void> {
   const s = await loginSession(service!.app, org.slug, org.ownerEmail, PASSWORD);
-  const appId = (await owner.query<{ id: string }>("SELECT id FROM applications WHERE key = $1", [DEMO])).rows[0]!.id;
+  const appId = (await owner.query<{ id: string }>("SELECT id FROM applications WHERE key = $1", [DEMO])).rows[0].id;
   const res = await service!.app.inject({
     method: "PUT", url: `/users/${s.userId}/applications/${appId}/roles`, headers: sess(s), payload: { roles, current_password: PASSWORD },
   });
@@ -243,7 +243,7 @@ test("2. the demo product completes the code flow; signature, issuer, audience, 
       const ob = new HttpBrowser();
       const start = await ob.send("GET", `http://127.0.0.1:${port}/login`);
       const login = await ob.go("GET", String(start.headers.location));
-      const uid = /\/interaction\/([A-Za-z0-9_-]+)$/.exec(new URL(login.url).pathname)![1]!;
+      const uid = /\/interaction\/([A-Za-z0-9_-]+)$/.exec(new URL(login.url).pathname)![1];
       const refused = await ob.go("POST", `${ISSUER}/interaction/${uid}/login`, { csrf: field(login, "csrf"), org: org.slug, email: org.ownerEmail, password: PASSWORD });
       assert.equal(refused.status, 400, v.name);
       assert.equal(title(refused), "Sign-in failed", v.name);
@@ -318,8 +318,8 @@ test("24. after iam keys rotate, new tokens use the new key, old tokens still ve
 
   // Before: an ID token from the active key, and a product signed in with a refresh token.
   const [active, next] = await keys();
-  const old = await tokensFor(service!.app as never, ISSUER, client, await new Browser(service!.app as never, ISSUER).signIn(client, who));
-  assert.equal((await readIdToken(service!.app as never, ISSUER, old.id_token)).kid, active!.kid);
+  const old = await tokensFor(service!.app, ISSUER, client, await new Browser(service!.app, ISSUER).signIn(client, who));
+  assert.equal((await readIdToken(service!.app, ISSUER, old.id_token)).kid, active.kid);
   const b = new HttpBrowser();
   const { page } = await signIn(b, "/login?offline=1");
   assert.equal(shown(page, "refresh_token"), "yes");
@@ -328,14 +328,14 @@ test("24. after iam keys rotate, new tokens use the new key, old tokens still ve
   const printed = await runKeysCommand(["rotate"], cfg);
   assert.match(printed.join("\n"), /Restart every running instance/);
   const rotated = (await owner.query<{ action: string; outcome: string; metadata: Record<string, unknown> }>(
-    "SELECT action, outcome, metadata FROM platform_audit_events ORDER BY chain_seq DESC LIMIT 1")).rows[0]!;
-  assert.deepEqual([rotated.action, rotated.outcome, rotated.metadata.old, rotated.metadata.new], ["platform.key.rotate", "success", active!.kid, next!.kid]);
+    "SELECT action, outcome, metadata FROM platform_audit_events ORDER BY chain_seq DESC LIMIT 1")).rows[0];
+  assert.deepEqual([rotated.action, rotated.outcome, rotated.metadata.old, rotated.metadata.new], ["platform.key.rotate", "success", active.kid, next.kid]);
   await startService();
 
   // New tokens use the new key; the old ID token still verifies against the published keys.
-  const fresh = await tokensFor(service!.app as never, ISSUER, client, await new Browser(service!.app as never, ISSUER).signIn(client, who));
-  assert.equal((await readIdToken(service!.app as never, ISSUER, fresh.id_token)).kid, next!.kid);
-  assert.equal((await readIdToken(service!.app as never, ISSUER, old.id_token)).kid, active!.kid, "the old token still verifies");
+  const fresh = await tokensFor(service!.app, ISSUER, client, await new Browser(service!.app, ISSUER).signIn(client, who));
+  assert.equal((await readIdToken(service!.app, ISSUER, fresh.id_token)).kid, next.kid);
+  assert.equal((await readIdToken(service!.app, ISSUER, old.id_token)).kid, active.kid, "the old token still verifies");
   // The product's refresh token from before the rotation still works, and the product validates
   // the new ID token, signed with the new key.
   const refreshed = await b.go("POST", `${demoUrl}/refresh`, { csrf: field(page, "csrf") });
@@ -350,7 +350,7 @@ test("24. after iam keys rotate, new tokens use the new key, old tokens still ve
   await owner.query("UPDATE signing_keys SET published_until = now() - interval '1 second' WHERE state = 'retired'");
   await startService();
   const jwks = (await service!.app.inject({ method: "GET", url: "/oidc/jwks", headers: { host: new URL(ISSUER).host } })).json() as { keys: Array<{ kid: string }> };
-  assert.ok(!jwks.keys.some((k) => k.kid === active!.kid));
+  assert.ok(!jwks.keys.some((k) => k.kid === active.kid));
 
   // No active key: the protocol answers 503, and the server refuses to start. (Put back afterwards.)
   const now = await keys();
@@ -370,6 +370,6 @@ test("24. after iam keys rotate, new tokens use the new key, old tokens still ve
     assert.equal(run.status, 1, run.stderr);
     assert.match(run.stderr, /No active signing key/);
   } finally {
-    await owner.query("UPDATE signing_keys SET state = 'active', retired_at = NULL, published_until = NULL WHERE kid = $1", [now[0]!.kid]);
+    await owner.query("UPDATE signing_keys SET state = 'active', retired_at = NULL, published_until = NULL WHERE kid = $1", [now[0].kid]);
   }
 });

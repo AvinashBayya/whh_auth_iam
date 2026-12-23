@@ -31,13 +31,13 @@ export class Jar {
     const sc = res.headers["set-cookie"];
     for (const line of Array.isArray(sc) ? sc : sc ? [String(sc)] : []) {
       const [pair, ...attrs] = line.split(";").map((s) => s.trim());
-      const name = pair!.slice(0, pair!.indexOf("="));
-      const value = pair!.slice(pair!.indexOf("=") + 1);
+      const name = pair.slice(0, pair.indexOf("="));
+      const value = pair.slice(pair.indexOf("=") + 1);
       let path = "/";
       let gone = value === "";
       for (const a of attrs) {
         const [k, v = ""] = a.split("=");
-        const key = k!.toLowerCase();
+        const key = k.toLowerCase();
         if (key === "path") path = v;
         if (key === "max-age" && Number(v) <= 0) gone = true;
         if (key === "expires" && Date.parse(v) <= Date.now()) gone = true;
@@ -122,7 +122,7 @@ export class Browser {
     assert.equal(res.statusCode, 303, res.body);
     const m = /^\/interaction\/([A-Za-z0-9_-]+)$/.exec(this.local(res.headers.location));
     assert.ok(m, `sent to the pages: ${String(res.headers.location)}`);
-    return { uid: m[1]!, page: await this.get(`/interaction/${m[1]}`) };
+    return { uid: m[1], page: await this.get(`/interaction/${m[1]}`) };
   }
   /** A page answer that ends the interaction: to the library, then back to the application. */
   async resume(res: Res): Promise<Res> {
@@ -153,7 +153,7 @@ export const titleOf = (res: Res): string => /<title>([^<]*)<\/title>/.exec(res.
 export function csrfOf(res: Res): string {
   const m = /<input type="hidden" name="csrf" value="([^"]+)">/.exec(res.body);
   assert.ok(m, `the page has a form: ${res.body}`);
-  return m[1]!;
+  return m[1];
 }
 
 /** The redirect to the application; its parameters. */
@@ -214,5 +214,5 @@ export async function readIdToken(app: App, issuer: string, idToken: string): Pr
   const published = (await call(app, { method: "GET", url: "/oidc/jwks", headers: { host: new URL(issuer).host } })).json() as JSONWebKeySet;
   const { payload, protectedHeader } = await jwtVerify(idToken, createLocalJWKSet(published), { algorithms: ["RS256"], issuer });
   assert.ok(protectedHeader.kid, "signed with a named key");
-  return { kid: protectedHeader.kid, claims: payload as Record<string, unknown> };
+  return { kid: protectedHeader.kid, claims: payload };
 }

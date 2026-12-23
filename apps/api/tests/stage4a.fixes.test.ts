@@ -87,7 +87,7 @@ const freePort = (): Promise<number> => new Promise((resolve, reject) => {
   s.once("error", reject);
   s.listen(0, "127.0.0.1", () => {
     const { port } = s.address() as { port: number };
-    s.close(() => resolve(port));
+    s.close(() => { resolve(port); });
   });
 });
 /** Starts the service and waits for it to say it is listening; then stops it. */
@@ -99,7 +99,7 @@ async function startsAndListens(env: Record<string, string | undefined>): Promis
     await new Promise<void>((resolve, reject) => {
       child.stdout.on("data", (d: Buffer) => { out += d.toString(); if (out.includes("iam api listening")) resolve(); });
       child.stderr.on("data", (d: Buffer) => { err += d.toString(); });
-      child.once("exit", (code) => reject(new Error(`the service stopped (exit ${code}): ${err}`)));
+      child.once("exit", (code) => { reject(new Error(`the service stopped (exit ${code}): ${err}`)); });
     });
   } finally {
     child.kill();
@@ -110,9 +110,9 @@ async function startsAndListens(env: Record<string, string | undefined>): Promis
 test("F5: the check reads what a role is and what it can become", async () => {
   // The owner of this run is a superuser in CI's superuser run, and the non-superuser owner otherwise.
   const ownerIsSuperuser = await withClient(ownerUrl.toString(), async (db) =>
-    (await db.query<{ s: string }>("SELECT current_setting('is_superuser') AS s")).rows[0]!.s === "on");
+    (await db.query<{ s: string }>("SELECT current_setting('is_superuser') AS s")).rows[0].s === "on");
   const problemsAs = (url: string) => withClient(url, async (db) =>
-    roleProblems((await db.query<Parameters<typeof roleProblems>[0]>(ROLE_FACTS_SQL)).rows[0]!));
+    roleProblems((await db.query<Parameters<typeof roleProblems>[0]>(ROLE_FACTS_SQL)).rows[0]));
   assert.deepEqual(await problemsAs(ownerUrl.toString()),
     ownerIsSuperuser ? ["is a superuser", "can bypass row level security", "owns tables"] : ["owns tables"]);
   assert.deepEqual(await problemsAs(urlAs(OWNS)), ["owns tables"]);

@@ -60,7 +60,7 @@ test("r4-1: a client that closes the connection before the answer still causes t
         () => { sock.destroy(); },
       );
     });
-    sock.on("close", () => resolve());
+    sock.on("close", () => { resolve(); });
     sock.on("error", reject);
   });
 

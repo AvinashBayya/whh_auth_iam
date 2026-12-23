@@ -42,7 +42,7 @@ const refuses = (env: Record<string, string | undefined>, needle: string): void 
   const p = problems(env);
   assert.ok(p.some((x) => x.includes(needle)), `expected a problem containing "${needle}", got: ${JSON.stringify(p)}`);
 };
-const accepts = (env: Record<string, string | undefined>): void => assert.deepEqual(problems(env), []);
+const accepts = (env: Record<string, string | undefined>): void => { assert.deepEqual(problems(env), []); };
 
 // ---- D-1: http for the issuer only on this machine, only in development and test (hosted mode)
 for (const nodeEnv of ["development", "test"] as const) {

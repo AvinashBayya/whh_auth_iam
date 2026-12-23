@@ -120,7 +120,7 @@ test("the library's cookies: its names, HttpOnly, SameSite=Lax, signed", async (
   const res = await A.inject({ method: "GET", url: authUrl(), headers: HOST });
   assert.equal(res.statusCode, 303);
   const cookies = [res.headers["set-cookie"]].flat().map(String);
-  const names = cookies.map((c) => c.split("=")[0]!).sort();
+  const names = cookies.map((c) => c.split("=")[0]).sort();
   assert.deepEqual(names, ["_interaction", "_interaction.sig", "_interaction_resume", "_interaction_resume.sig"]);
   for (const c of cookies) {
     assert.match(c, /;\s*httponly/i, c.split("=")[0]);

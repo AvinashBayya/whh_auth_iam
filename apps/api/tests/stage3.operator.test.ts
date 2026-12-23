@@ -105,8 +105,8 @@ const secrets: string[] = [];   // every client secret printed
 const secretFrom = (lines: string[]): string => {
   const m = /: ([A-Za-z0-9_-]{43})$/.exec(lines.find((l) => /secret/i.test(l)) ?? "");
   assert.ok(m, `a secret line was expected in ${JSON.stringify(lines)}`);
-  secrets.push(m[1]!);
-  return m[1]!;
+  secrets.push(m[1]);
+  return m[1];
 };
 
 // ---------- the owner role is required ----------
@@ -144,18 +144,18 @@ test("app create: a web application gets a secret, printed once and stored seale
   const [a] = await q<{ id: string; name: string; type: string; require_mfa: boolean; status: string; owner_tenant_id: string | null }>(
     "SELECT id, name, type, require_mfa, status, owner_tenant_id FROM applications WHERE key = 'crm'");
   assert.deepEqual({ ...a, id: undefined }, { id: undefined, name: "CRM <b>", type: "web", require_mfa: true, status: "active", owner_tenant_id: null });
-  assert.equal(event.resource_id, a!.id);
-  assert.deepEqual((await q("SELECT kind, uri FROM application_redirect_uris WHERE application_id = $1 ORDER BY kind, uri", [a!.id])),
+  assert.equal(event.resource_id, a.id);
+  assert.deepEqual((await q("SELECT kind, uri FROM application_redirect_uris WHERE application_id = $1 ORDER BY kind, uri", [a.id])),
     [{ kind: "login", uri: "http://localhost:3001/cb" }, { kind: "login", uri: "https://crm.example.org/cb" }, { kind: "post_logout", uri: "https://crm.example.org/bye" }]);
 
   const [s] = await q<{ secret_ciphertext: Buffer; secret_nonce: Buffer; key_version: number }>(
-    "SELECT secret_ciphertext, secret_nonce, key_version FROM application_secrets WHERE application_id = $1", [a!.id]);
-  assert.ok(!s!.secret_ciphertext.includes(Buffer.from(secret)), "not stored as plaintext");
-  assert.ok(!s!.secret_ciphertext.includes(Buffer.from(secret, "base64url")), "not stored as its bytes");
-  const sealed = { masterKeys: cfg.keys.byVersion, keyVersion: s!.key_version, ciphertext: s!.secret_ciphertext, nonce: s!.secret_nonce };
-  assert.equal(openFor({ ...sealed, purpose: "application-secret", id: a!.id }).toString("utf8"), secret);
+    "SELECT secret_ciphertext, secret_nonce, key_version FROM application_secrets WHERE application_id = $1", [a.id]);
+  assert.ok(!s.secret_ciphertext.includes(Buffer.from(secret)), "not stored as plaintext");
+  assert.ok(!s.secret_ciphertext.includes(Buffer.from(secret, "base64url")), "not stored as its bytes");
+  const sealed = { masterKeys: cfg.keys.byVersion, keyVersion: s.key_version, ciphertext: s.secret_ciphertext, nonce: s.secret_nonce };
+  assert.equal(openFor({ ...sealed, purpose: "application-secret", id: a.id }).toString("utf8"), secret);
   assert.throws(() => openFor({ ...sealed, purpose: "application-secret", id: randomUUID() }), "another application's id does not open it");
-  assert.throws(() => openFor({ ...sealed, purpose: "signing-key", id: a!.id }), "another purpose does not open it");
+  assert.throws(() => openFor({ ...sealed, purpose: "signing-key", id: a.id }), "another purpose does not open it");
 });
 
 test("app create: a public application has no secret; loopback http is refused outside local mode, development and test", async () => {
@@ -164,7 +164,7 @@ test("app create: a public application has no secret; loopback http is refused o
   printed.push(...lines!);
   assert.ok(!lines!.some((l) => /secret/i.test(l)), lines!.join("\n"));
   const [a] = await q<{ id: string }>("SELECT id FROM applications WHERE key = 'wiki'");
-  assert.equal((await q("SELECT 1 FROM application_secrets WHERE application_id = $1", [a!.id])).length, 0);
+  assert.equal((await q("SELECT 1 FROM application_secrets WHERE application_id = $1", [a.id])).length, 0);
 
   const staging = { ...cfg, nodeEnv: "staging" } as AppConfig;
   const event = await refused(() => runAppCommand(["create", "--key", "staged", "--name", "S", "--type", "public",
@@ -193,7 +193,7 @@ test("app create: refused addresses, bad arguments and an existing key are refus
 
   const event = await refused(() => app("create", "--key", "crm", "--name", "Again", "--type", "public", "--redirect-uri", "https://x.test/cb"), "exists");
   assert.equal(event.metadata.application, "crm");
-  assert.equal((await q<{ name: string }>("SELECT name FROM applications WHERE key = 'crm'"))[0]!.name, "CRM <b>", "the existing one is unchanged");
+  assert.equal((await q<{ name: string }>("SELECT name FROM applications WHERE key = 'crm'"))[0].name, "CRM <b>", "the existing one is unchanged");
 });
 
 test("app list and show: never a secret", async () => {
@@ -217,15 +217,15 @@ test("app update: a list given replaces the stored list; only the changed fields
     "--redirect-uri", "https://wiki.example.org/other", "--require-mfa", "true", "--name", "Wiki 2"));
   assert.deepEqual(event.metadata, { application: "wiki", changed: ["name", "redirect_uris", "require_mfa"] });
   const [a] = await q<{ id: string; name: string; require_mfa: boolean }>("SELECT id, name, require_mfa FROM applications WHERE key = 'wiki'");
-  assert.equal(a!.name, "Wiki 2");
-  assert.equal(a!.require_mfa, true);
-  assert.deepEqual((await q<{ uri: string }>("SELECT uri FROM application_redirect_uris WHERE application_id = $1 ORDER BY uri", [a!.id])).map((r) => r.uri),
+  assert.equal(a.name, "Wiki 2");
+  assert.equal(a.require_mfa, true);
+  assert.deepEqual((await q<{ uri: string }>("SELECT uri FROM application_redirect_uris WHERE application_id = $1 ORDER BY uri", [a.id])).map((r) => r.uri),
     ["https://wiki.example.org/new", "https://wiki.example.org/other"]);
   await refused(() => app("update", "--app", "wiki"), "bad_arguments");
   await refused(() => app("update", "--app", "wiki", "--status", "disabled"), "bad_arguments");
   await refused(() => app("update", "--app", "wiki", "--require-mfa", "yes"), "bad_arguments");
   await refused(() => app("update", "--app", "wiki", "--redirect-uri", "http://wiki.example.org/cb"), "address_refused");
-  assert.equal((await q("SELECT 1 FROM application_redirect_uris WHERE application_id = $1", [a!.id])).length, 2, "a refused update changed nothing");
+  assert.equal((await q("SELECT 1 FROM application_redirect_uris WHERE application_id = $1", [a.id])).length, 2, "a refused update changed nothing");
 });
 
 test("app rotate-secret: a new secret, printed once; the stored one is replaced; refused for a public application", async () => {
@@ -237,10 +237,10 @@ test("app rotate-secret: a new secret, printed once; the stored one is replaced;
   assert.equal(event.action, "platform.application.secret_rotate");
   assert.deepEqual(event.metadata, { application: "crm" });
   const rows = await q<{ secret_ciphertext: Buffer; secret_nonce: Buffer; key_version: number }>(
-    "SELECT secret_ciphertext, secret_nonce, key_version FROM application_secrets WHERE application_id = $1", [a!.id]);
+    "SELECT secret_ciphertext, secret_nonce, key_version FROM application_secrets WHERE application_id = $1", [a.id]);
   assert.equal(rows.length, 1, "one secret per application");
-  assert.equal(openFor({ masterKeys: cfg.keys.byVersion, keyVersion: rows[0]!.key_version, ciphertext: rows[0]!.secret_ciphertext,
-    nonce: rows[0]!.secret_nonce, purpose: "application-secret", id: a!.id }).toString("utf8"), secret);
+  assert.equal(openFor({ masterKeys: cfg.keys.byVersion, keyVersion: rows[0].key_version, ciphertext: rows[0].secret_ciphertext,
+    nonce: rows[0].secret_nonce, purpose: "application-secret", id: a.id }).toString("utf8"), secret);
   await refused(() => app("rotate-secret", "--app", "wiki"), "public_application");
 });
 
@@ -275,14 +275,14 @@ test("app role add/remove and enable/revoke: removing a key or revoking an entit
   for (const org of [orgA, orgB]) {
     for (const [i, u] of org.userIds.entries()) {
       await q("INSERT INTO user_application_roles (tenant_id, user_id, application_id, role_key) VALUES ($1, $2, $3, $4)",
-        [org.id, u, crm!.id, i === 0 ? "staff" : "partner"], org.id);
+        [org.id, u, crm.id, i === 0 ? "staff" : "partner"], org.id);
     }
   }
   // Each count names the organisation: an owner role that bypasses row level security (a
   // superuser) would otherwise see every organisation's rows.
   const count = async (org: { id: string }, role?: string) => (await q(
     `SELECT 1 FROM user_application_roles WHERE tenant_id = $1 AND application_id = $2 ${role ? "AND role_key = $3" : ""}`,
-    role ? [org.id, crm!.id, role] : [org.id, crm!.id], org.id)).length;
+    role ? [org.id, crm.id, role] : [org.id, crm.id], org.id)).length;
 
   const { event: removed } = await oneEvent(() => app("role", "remove", "--app", "crm", "--role", "staff"));
   assert.deepEqual(removed.metadata, { application: "crm", role: "staff", assignments_removed: 2 });
@@ -302,12 +302,12 @@ test("app disable: the application's records stop at once; other applications' r
   await q("SELECT oidc_record_upsert('Interaction', $1, $2, 600, NULL, NULL, NULL)", [hash("disable-2"), JSON.stringify({ clientId: "crm" })]);
   const { event } = await oneEvent(() => app("disable", "--app", "wiki"));
   assert.deepEqual(event.metadata, { application: "wiki", records_removed: 1 });
-  assert.equal((await q<{ status: string }>("SELECT status FROM applications WHERE key = 'wiki'"))[0]!.status, "disabled");
+  assert.equal((await q<{ status: string }>("SELECT status FROM applications WHERE key = 'wiki'"))[0].status, "disabled");
   assert.equal((await q("SELECT 1 FROM oidc_record_find('Interaction', $1)", [hash("disable-1")])).length, 0);
   assert.equal((await q("SELECT 1 FROM oidc_record_find('Interaction', $1)", [hash("disable-2")])).length, 1);
   const { event: back } = await oneEvent(() => app("update", "--app", "wiki", "--status", "active"));
   assert.deepEqual(back.metadata.changed, ["status"]);
-  assert.equal((await q<{ status: string }>("SELECT status FROM applications WHERE key = 'wiki'"))[0]!.status, "active");
+  assert.equal((await q<{ status: string }>("SELECT status FROM applications WHERE key = 'wiki'"))[0].status, "active");
 });
 
 // ---------- signing keys ----------
@@ -415,7 +415,7 @@ test("iam prune: deletes what section 8.1 lists, one hour after it stopped being
   }
   for (const [i, exp] of [later, ago("2 hours"), ago("30 minutes")].entries()) {   // one pending enrollment per user
     await q(`INSERT INTO mfa_pending_enrollments (tenant_id, user_id, secret_ciphertext, secret_nonce, key_version, expires_at)
-             VALUES ($1, $2, '\\x00', '\\x00', 1, ${exp})`, [org.id, org.userIds[i]!], org.id);
+             VALUES ($1, $2, '\\x00', '\\x00', 1, ${exp})`, [org.id, org.userIds[i]], org.id);
   }
   for (const [k, start] of [["live", "now()"], ["24h", ago("24 hours 30 minutes")], ["26h", ago("26 hours")]] as const) {
     await q(`INSERT INTO rate_limits (bucket_key, window_start, hits) VALUES ($1, ${start}, 1)`, [`prune-test:${tag}:${k}`]);
@@ -447,7 +447,7 @@ test("iam prune: deletes what section 8.1 lists, one hour after it stopped being
   assert.deepEqual(Object.keys(counts).sort(), ["email_verification_tokens", "invitations", "mfa_challenges", "mfa_pending_enrollments",
     "oidc_records", "password_reset_tokens", "rate_limits", "sessions"]);
   for (const [table, n] of Object.entries(due)) assert.equal(counts[table], n, table);
-  assert.ok(counts.password_reset_tokens! >= 2 && counts.email_verification_tokens! >= 2 && counts.invitations! >= 2 && counts.mfa_pending_enrollments! >= 1, JSON.stringify(counts));
+  assert.ok(counts.password_reset_tokens >= 2 && counts.email_verification_tokens >= 2 && counts.invitations >= 2 && counts.mfa_pending_enrollments >= 1, JSON.stringify(counts));
 
   // What was due is gone; what is still usable, or ended less than an hour ago, stays.
   const left = async (sql: string, params: unknown[] = [], t?: string) => (await q(sql, params, t)).length;
@@ -495,11 +495,11 @@ test("the iam command prints one line of result or one line of error, exit 1", (
 // ---------- every chain verifies, and nothing secret is in any event ----------
 
 test("operator: the operator chain and the organisations' chains verify; no secret or private key in any event", async () => {
-  assert.equal((await q<{ broken: string | null }>("SELECT platform_audit_verify_chain() AS broken"))[0]!.broken, null);
+  assert.equal((await q<{ broken: string | null }>("SELECT platform_audit_verify_chain() AS broken"))[0].broken, null);
   for (const t of await q<{ id: string }>("SELECT id FROM tenants")) {
     // Through the runtime role, as the function is meant to be called: it walks the chain that
     // row level security shows, which for an owner role that bypasses it is every organisation's.
-    assert.equal((await withTenant(t.id, (db) => db.query<{ broken: string | null }>("SELECT audit_verify_chain() AS broken"))).rows[0]!.broken, null);
+    assert.equal((await withTenant(t.id, (db) => db.query<{ broken: string | null }>("SELECT audit_verify_chain() AS broken"))).rows[0].broken, null);
   }
   let allEvents = JSON.stringify(await platformEvents());
   for (const t of await q<{ id: string }>("SELECT id FROM tenants")) allEvents += JSON.stringify(await orgEvents(t.id));

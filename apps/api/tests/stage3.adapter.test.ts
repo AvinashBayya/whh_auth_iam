@@ -107,14 +107,14 @@ test("adapter: a library session follows the service session it was linked to; f
   current = undefined;
   await A("Session").upsert(anon, { jti: anon, uid: "uid-anon", kind: "Session" }, 600);
   assert.equal((await A("Session").find(anon))?.uid, "uid-anon", "before sign-in: no user, found");
-  assert.equal((await row("Session", anon))!.session_id, null);
+  assert.equal((await row("Session", anon)).session_id, null);
 
   const id = newId();
   current = sessionA;
   await A("Session").upsert(id, { jti: id, uid: "uid-a", accountId: userId, kind: "Session", authorizations: {} }, 3600);
   const stored = await row("Session", id);
-  assert.deepEqual([stored!.tenant_id, stored!.user_id, stored!.session_id], [tenantId, userId, sessionA]);
-  assert.deepEqual(stored!.uid_hash, sha256("uid-a"));
+  assert.deepEqual([stored.tenant_id, stored.user_id, stored.session_id], [tenantId, userId, sessionA]);
+  assert.deepEqual(stored.uid_hash, sha256("uid-a"));
   assert.equal((await A("Session").find(id))?.jti, id);
   const byUid = await A("Session").findByUid("uid-a");
   assert.equal(byUid?.accountId, userId);
@@ -123,7 +123,7 @@ test("adapter: a library session follows the service session it was linked to; f
   // Saved again by a request made with another user's service session: the link stays.
   current = sessionOther;
   await A("Session").upsert(id, { jti: id, uid: "uid-a", accountId: userId, kind: "Session", authorizations: { crm: {} } }, 3600);
-  assert.equal((await row("Session", id))!.session_id, sessionA);
+  assert.equal((await row("Session", id)).session_id, sessionA);
 
   await q("UPDATE sessions SET revoked_at = now() WHERE id = $1", [sessionA]);
   assert.equal(await A("Session").find(id), undefined, "gone with its service session");
@@ -142,8 +142,8 @@ test("adapter: codes and tokens take their owner from their grant; revoking the 
   await A("AccessToken").upsert(at, { jti: at, grantId: grant, accountId: userId, clientId: "crm", kind: "AccessToken" }, 600);
   await A("RefreshToken").upsert(rt, { jti: rt, grantId: grant, accountId: userId, clientId: "crm", kind: "RefreshToken" }, 3600);
   const stored = await row("AccessToken", at);
-  assert.deepEqual([stored!.tenant_id, stored!.user_id, stored!.session_id], [tenantId, userId, sessionA]);
-  assert.deepEqual(stored!.grant_hash, sha256(grant));
+  assert.deepEqual([stored.tenant_id, stored.user_id, stored.session_id], [tenantId, userId, sessionA]);
+  assert.deepEqual(stored.grant_hash, sha256(grant));
   assert.equal((await A("AccessToken").find(at))?.grantId, grant);
 
   await A("AccessToken").revokeByGrantId(grant);
@@ -167,7 +167,7 @@ test("adapter: a grant is not linked to a service session of another user", asyn
   current = sessionOther;
   await A("Grant").upsert(grant, { jti: grant, accountId: userId, clientId: "crm" }, 3600);
   assert.equal(await A("Grant").find(grant), undefined);
-  assert.equal((await row("Grant", grant))!.session_id, null);
+  assert.equal((await row("Grant", grant)).session_id, null);
 });
 
 test("adapter: consume is single-use; a second use answers invalid_grant and revokes what the first use produced", async () => {
@@ -216,7 +216,7 @@ test("adapter: an expired record is not found (time moved in the database, no sl
 test("adapter: a client is read from the applications; disabled or unknown is not found; the secret is opened in memory", async () => {
   const lines = await runAppCommand(["create", "--key", "adapter-web", "--name", "Web", "--type", "web",
     "--redirect-uri", "https://web.example.org/cb", "--post-logout-uri", "https://web.example.org/bye"], cfg);
-  const secret = /: ([A-Za-z0-9_-]{43})$/.exec(lines.find((l) => /secret/i.test(l))!)![1]!;
+  const secret = /: ([A-Za-z0-9_-]{43})$/.exec(lines.find((l) => /secret/i.test(l))!)![1];
   await runAppCommand(["create", "--key", "adapter-spa", "--name", "SPA", "--type", "public", "--redirect-uri", "http://localhost:3005/cb"], cfg);
 
   const web = await A("Client").find("adapter-web");
@@ -228,10 +228,10 @@ test("adapter: a client is read from the applications; disabled or unknown is no
   });
   const spa = await A("Client").find("adapter-spa");
   assert.equal(spa?.token_endpoint_auth_method, "none");
-  assert.equal("client_secret" in spa!, false);
+  assert.equal("client_secret" in spa, false);
 
   // A rotated secret is what the next lookup sees.
-  const rotated = /: ([A-Za-z0-9_-]{43})$/.exec((await runAppCommand(["rotate-secret", "--app", "adapter-web"], cfg))[0]!)![1]!;
+  const rotated = /: ([A-Za-z0-9_-]{43})$/.exec((await runAppCommand(["rotate-secret", "--app", "adapter-web"], cfg))[0])![1];
   assert.equal((await A("Client").find("adapter-web"))?.client_secret, rotated);
 
   await runAppCommand(["disable", "--app", "adapter-web"], cfg);

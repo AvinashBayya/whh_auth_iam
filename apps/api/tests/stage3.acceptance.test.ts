@@ -192,8 +192,8 @@ test("1. discovery and the published keys are correct; the issuer is the setting
   await runKeysCommand(["rotate"], cfg);
   const second = await rows();
   assert.deepEqual(second.map((r) => r.state), ["active", "next", "retired"]);
-  assert.equal(second[0]!.kid, first[1]!.kid, "the next key became the active one");
-  assert.equal(second[2]!.kid, first[0]!.kid, "the active key was retired");
+  assert.equal(second[0].kid, first[1].kid, "the next key became the active one");
+  assert.equal(second[2].kid, first[0].kid, "the active key was retired");
   assert.deepEqual((await published(await startApp())).map((k) => k.kid), second.map((r) => r.kid));
   await owner.query("UPDATE signing_keys SET published_until = now() - interval '1 second' WHERE state = 'retired'");
   assert.deepEqual((await published(await startApp())).map((k) => k.kid), second.slice(0, 2).map((r) => r.kid));
@@ -350,7 +350,7 @@ const web = (): Client => ({ key: WEB.key, redirect: WEB.redirect, secret: webSe
 const pub = (): Client => ({ key: PUB.key, redirect: PUB.redirect });
 const strict = (): Client => ({ key: STRICT.key, redirect: STRICT.redirect, secret: strictSecret });
 const who = (org: Org, email = org.ownerEmail, password = org.ownerPassword): Person => ({ org: org.slug, email, password });
-const browser = (app: App = P) => new Browser(app as never, ISSUER);
+const browser = (app: App = P) => new Browser(app, ISSUER);
 
 /** The owner role, inside one transaction, with the organisation set when given (row level security). */
 async function asOwner(sql: string, params: unknown[] = [], tenantId?: string): Promise<void> {
@@ -386,8 +386,8 @@ async function newOrg(app: App, sent: SentMail[], slug: string, mfaRequired = fa
   return org;
 }
 async function idOf(c: Client, code: string, app: App = P) {
-  const tokens = await tokensFor(app as never, ISSUER, c, code);
-  const { kid, claims } = await readIdToken(app as never, ISSUER, tokens.id_token);
+  const tokens = await tokensFor(app, ISSUER, c, code);
+  const { kid, claims } = await readIdToken(app, ISSUER, tokens.id_token);
   return { tokens, kid, claims };
 }
 /** Enrollment on the pages, from the enrollment page of `uid`; returns the answer to Continue. */
@@ -447,7 +447,7 @@ const logoutFormTokens = new Set<string>();
 const note = (value: unknown, set: Set<string>): void => { if (typeof value === "string" && value.length > 0) set.add(value); };
 function noteAsked(o: Record<string, unknown>): void {
   const url = new URL(String(o.url ?? "/"), ISSUER);
-  for (const m of url.pathname.matchAll(/\/(?:interaction|oidc\/auth)\/([A-Za-z0-9_-]{10,})/g)) interactionIds.add(m[1]!);
+  for (const m of url.pathname.matchAll(/\/(?:interaction|oidc\/auth)\/([A-Za-z0-9_-]{10,})/g)) interactionIds.add(m[1]);
   const hint = url.searchParams.get("id_token_hint");
   if (hint && /^[\w-]+\.[\w-]+\.[\w-]+$/.test(hint)) seen.tokens.add(hint); // a token, not a made-up value of test 26
   const h = (o.headers ?? {}) as Record<string, string | undefined>;
@@ -476,11 +476,11 @@ function noteAnswered(res: Res): void {
     } catch { /* not JSON after all */ }
   }
   if (type.startsWith("text/html")) {
-    for (const m of res.body.matchAll(/<p class="secret">([A-Z2-7]+)<\/p>/g)) seen.totpSecrets.add(m[1]!);
-    for (const m of res.body.matchAll(/<ul class="codes">([\s\S]*?)<\/ul>/g)) for (const li of m[1]!.matchAll(/<li>([^<]+)<\/li>/g)) seen.recoveryCodes.add(li[1]!);
+    for (const m of res.body.matchAll(/<p class="secret">([A-Z2-7]+)<\/p>/g)) seen.totpSecrets.add(m[1]);
+    for (const m of res.body.matchAll(/<ul class="codes">([\s\S]*?)<\/ul>/g)) for (const li of m[1].matchAll(/<li>([^<]+)<\/li>/g)) seen.recoveryCodes.add(li[1]);
     for (const m of res.body.matchAll(/name="(csrf|xsrf)" value="([^"]+)"/g)) {
-      seen.tokens.add(m[2]!);
-      if (m[1] === "xsrf") logoutFormTokens.add(m[2]!);
+      seen.tokens.add(m[2]);
+      if (m[1] === "xsrf") logoutFormTokens.add(m[2]);
     }
   }
 }
@@ -499,14 +499,14 @@ test("32 (record): from here on, every code, token and form value that crosses t
 
 test("3 (build item 6). PKCE: a wrong or missing verifier is refused at the token endpoint", async () => {
   const b = browser();
-  const wrong = await redeem(P as never, ISSUER, web(), await b.signIn(web(), who(one)), "a".repeat(43));
+  const wrong = await redeem(P, ISSUER, web(), await b.signIn(web(), who(one)), "a".repeat(43));
   assert.equal(wrong.statusCode, 400, wrong.body);
   assert.equal(wrong.json().error, "invalid_grant");
-  const missing = await redeem(P as never, ISSUER, web(), await b.silent(web()), "");
+  const missing = await redeem(P, ISSUER, web(), await b.silent(web()), "");
   assert.equal(missing.statusCode, 400, missing.body);
   assert.ok(["invalid_grant", "invalid_request"].includes(missing.json().error), missing.body);
   // The right verifier, for comparison.
-  assert.equal((await redeem(P as never, ISSUER, web(), await b.silent(web()), VERIFIER)).statusCode, 200);
+  assert.equal((await redeem(P, ISSUER, web(), await b.silent(web()), VERIFIER)).statusCode, 200);
 });
 
 test("7 (build item 6). a scope that is not one of the four is never granted", async () => {
@@ -518,17 +518,17 @@ test("7 (build item 6). a scope that is not one of the four is never granted", a
 test("5. a code works once; a second use fails and revokes the first use's tokens; of 16 concurrent redemptions exactly one succeeds", async () => {
   const b = browser();
   const code = await b.signIn(web(), who(one));
-  const first = await tokensFor(P as never, ISSUER, web(), code);
-  assert.equal((await userinfo(P as never, ISSUER, first.access_token)).statusCode, 200);
-  const second = await redeem(P as never, ISSUER, web(), code);
+  const first = await tokensFor(P, ISSUER, web(), code);
+  assert.equal((await userinfo(P, ISSUER, first.access_token)).statusCode, 200);
+  const second = await redeem(P, ISSUER, web(), code);
   assert.equal(second.statusCode, 400, second.body);
   assert.equal(second.json().error, "invalid_grant");
-  const revoked = await userinfo(P as never, ISSUER, first.access_token);
+  const revoked = await userinfo(P, ISSUER, first.access_token);
   assert.equal(revoked.statusCode, 401, "the first use's access token is revoked");
   assert.match(String(revoked.headers["www-authenticate"]), /invalid_token/);
 
   const contested = await b.silent(web());
-  const all = await Promise.all(Array.from({ length: 16 }, () => redeem(P as never, ISSUER, web(), contested)));
+  const all = await Promise.all(Array.from({ length: 16 }, () => redeem(P, ISSUER, web(), contested)));
   assert.equal(all.filter((r) => r.statusCode === 200).length, 1, all.map((r) => r.statusCode).join(","));
   for (const r of all.filter((x) => x.statusCode !== 200)) {
     assert.equal(r.statusCode, 400);
@@ -540,18 +540,18 @@ test("6. a code cannot be redeemed by another client, with a wrong secret, or af
   const b = browser();
   const code = await b.signIn(web(), who(one));
   // Another client: the public application, which authenticates as itself.
-  const other = await redeem(P as never, ISSUER, { key: PUB.key, redirect: WEB.redirect }, code);
+  const other = await redeem(P, ISSUER, { key: PUB.key, redirect: WEB.redirect }, code);
   assert.equal(other.statusCode, 400, other.body);
   assert.equal(other.json().error, "invalid_grant");
   // The right client with a wrong secret.
-  const wrongSecret = await redeem(P as never, ISSUER, web(), await b.silent(web()), VERIFIER, basic(WEB.key, "x".repeat(43)));
+  const wrongSecret = await redeem(P, ISSUER, web(), await b.silent(web()), VERIFIER, basic(WEB.key, "x".repeat(43)));
   assert.equal(wrongSecret.statusCode, 401, wrongSecret.body);
   assert.equal(wrongSecret.json().error, "invalid_client");
   // After 60 seconds: the stored code's expiry is moved into the past (no sleep).
   const late = await b.silent(web());
   await asOwner("UPDATE oidc_records SET expires_at = now() - interval '1 second' WHERE kind = 'AuthorizationCode' AND id_hash = $1",
     [sha256(late)], one.tenantId);
-  const expired = await redeem(P as never, ISSUER, web(), late);
+  const expired = await redeem(P, ISSUER, web(), late);
   assert.equal(expired.statusCode, 400, expired.body);
   assert.equal(expired.json().error, "invalid_grant");
 });
@@ -582,7 +582,7 @@ test("9. an enrolled user never gets a code with the password alone; amr and acr
 
   const r = browser();
   const rs = await signInTo(r);
-  const rcode = codeOf(await r.resume(await r.post(`/interaction/${rs.uid}/mfa`, { csrf: rs.csrf, org: two.org.slug, recovery_code: p.recoveryCodes[0]! })), web());
+  const rcode = codeOf(await r.resume(await r.post(`/interaction/${rs.uid}/mfa`, { csrf: rs.csrf, org: two.org.slug, recovery_code: p.recoveryCodes[0] })), web());
   const withRecovery = (await idOf(web(), rcode)).claims;
   assert.deepEqual(withRecovery.amr, ["pwd", "mfa"]);
   assert.equal(withRecovery.acr, "urn:whh:acr:mfa");
@@ -740,7 +740,7 @@ test("14. stage 1 and 2 limits hold through the pages: five wrong passwords lock
   }
   assert.equal(wrong, 10);
   const blockedRow = (await rows<{ blocked: boolean }>(morg.tenantId,
-    "SELECT password_reset_required_at IS NOT NULL AS blocked FROM users WHERE id = $1", [mo.userId]))[0]!;
+    "SELECT password_reset_required_at IS NOT NULL AS blocked FROM users WHERE id = $1", [mo.userId]))[0];
   assert.equal(blockedRow.blocked, true, "the password is blocked");
   const { uid: u3, page: p3 } = await mb.interaction(web());
   const blocked = await mb.post(`/interaction/${u3}/login`, { csrf: csrfOf(p3), org: morg.slug, email: mo.email, password: mo.password });
@@ -780,7 +780,7 @@ test("15. no entitlement or no role: access_denied, no token", async () => {
   const r = browser();
   const issued = await r.signIn(web(), who(org));
   await runAppCommand(["revoke", "--slug", org.slug, "--app", WEB.key], cfg);
-  const exchange = await redeem(P as never, ISSUER, web(), issued);
+  const exchange = await redeem(P, ISSUER, web(), issued);
   assert.equal(exchange.statusCode, 400, exchange.body);
   assert.equal(exchange.json().error, "invalid_grant");
   assert.equal(errorOf(await r.authorize(web(), { prompt: "none" }), web()), "access_denied");
@@ -791,13 +791,13 @@ test("15. no entitlement or no role: access_denied, no token", async () => {
   const before = await x.signIn(web(), who(roleless));
   await rows(roleless.tenantId, "DELETE FROM user_application_roles WHERE tenant_id = $1 AND user_id = $2",
     [roleless.tenantId, await userIdByEmail(roleless.tenantId, roleless.ownerEmail)]);
-  assert.equal((await redeem(P as never, ISSUER, web(), before)).json().error, "invalid_grant");
+  assert.equal((await redeem(P, ISSUER, web(), before)).json().error, "invalid_grant");
   assert.equal(errorOf(await x.authorize(web(), { prompt: "none" }), web()), "access_denied");
 });
 
 test("16. roles holds only the requesting application's keys; nothing of organisation B reaches a user of A; org cannot change whose identity is issued", async () => {
   const oneOwnerId = await userIdByEmail(one.tenantId, one.ownerEmail);
-  const activeKid = (await owner.query<{ kid: string }>("SELECT kid FROM signing_keys WHERE state = 'active'")).rows[0]!.kid;
+  const activeKid = (await owner.query<{ kid: string }>("SELECT kid FROM signing_keys WHERE state = 'active'")).rows[0].kid;
   const b = browser();
   const { tokens, kid, claims } = await idOf(web(), await b.signIn(web(), who(one), { scope: "openid email profile" }));
   assert.equal(kid, activeKid, "signed with the active key");
@@ -814,7 +814,7 @@ test("16. roles holds only the requesting application's keys; nothing of organis
   assert.equal(claims.email, undefined, "email is a userinfo claim");
   assert.equal(claims.name, undefined);
 
-  const info = await userinfo(P as never, ISSUER, tokens.access_token);
+  const info = await userinfo(P, ISSUER, tokens.access_token);
   assert.equal(info.statusCode, 200, info.body);
   // No sid, acr, amr or auth_time in userinfo: those belong to the ID token.
   assert.deepEqual(info.json(), {
@@ -871,7 +871,7 @@ test("17. the role API enforces its role rules and step-up; a cross-organisation
   const auditorId = await userIdByEmail(org.tenantId, auditor.email);
   const plainId = await userIdByEmail(org.tenantId, plain.email);
   const beeOwnerId = await userIdByEmail(bee.tenantId, bee.ownerEmail);
-  const appId = async (key: string) => (await owner.query<{ id: string }>("SELECT id FROM applications WHERE key = $1", [key])).rows[0]!.id;
+  const appId = async (key: string) => (await owner.query<{ id: string }>("SELECT id FROM applications WHERE key = $1", [key])).rows[0].id;
   const [webId, pubId, strictId] = [await appId(WEB.key), await appId(PUB.key), await appId(STRICT.key)];
 
   type S = { cookie: string; csrf: string };
@@ -996,7 +996,7 @@ test("18 (build item 7). a role change reaches the product at its next authoriza
   const member = { org: org.slug, email: "member@acc-roles-next.test", password: "copper-meadow-violin-27" };
   await addUser(P, sentP, os, org.slug, member.email, "member", member.password);
   const memberId = await userIdByEmail(org.tenantId, member.email);
-  const webId = (await owner.query<{ id: string }>("SELECT id FROM applications WHERE key = $1", [WEB.key])).rows[0]!.id;
+  const webId = (await owner.query<{ id: string }>("SELECT id FROM applications WHERE key = $1", [WEB.key])).rows[0].id;
   const put = (roles: string[]) =>
     P.inject({ method: "PUT", url: `/users/${memberId}/applications/${webId}/roles`, headers: sess(os), payload: { roles } });
 
@@ -1008,7 +1008,7 @@ test("18 (build item 7). a role change reaches the product at its next authoriza
   // A code issued before the last role was removed gives no token; the next authorization is refused.
   const issued = await b.silent(web());
   assert.equal((await put([])).statusCode, 200);
-  assert.equal((await redeem(P as never, ISSUER, web(), issued)).json().error, "invalid_grant");
+  assert.equal((await redeem(P, ISSUER, web(), issued)).json().error, "invalid_grant");
   assert.equal(errorOf(await b.authorize(web(), { prompt: "none" }), web()), "access_denied");
 });
 
@@ -1019,7 +1019,7 @@ test("18 (build item 7). a role change reaches the product at its next authoriza
 /** offline_access needs prompt=consent (owner's decision before the build); no page for these applications. */
 const OFFLINE = { scope: "openid offline_access", prompt: "consent" };
 const refresh = (c: Client, refreshToken: string) =>
-  clientTokenRequest(P as never, ISSUER, c, { grant_type: "refresh_token", refresh_token: refreshToken });
+  clientTokenRequest(P, ISSUER, c, { grant_type: "refresh_token", refresh_token: refreshToken });
 async function refreshed(c: Client, refreshToken: string): Promise<Tokens> {
   const res = await refresh(c, refreshToken);
   assert.equal(res.statusCode, 200, res.body);
@@ -1034,17 +1034,17 @@ const endSession = (params: Record<string, string>) => `/oidc/session/end?${new 
 const xsrfOf = (res: Awaited<ReturnType<Browser["get"]>>): string => {
   const m = /<input type="hidden" name="xsrf" value="([^"]+)"\/>/.exec(res.body);
   assert.ok(m, res.body);
-  return m[1]!;
+  return m[1];
 };
 
 test("8. refresh rotates; reuse of an old refresh token revokes the grant", async () => {
   const b = browser();
   // offline_access without prompt=consent: no refresh token.
-  const plain = await tokensFor(P as never, ISSUER, web(), await b.signIn(web(), who(one), { scope: "openid offline_access" }));
+  const plain = await tokensFor(P, ISSUER, web(), await b.signIn(web(), who(one), { scope: "openid offline_access" }));
   assert.equal(plain.refresh_token, undefined);
   assert.doesNotMatch(plain.scope, /offline_access/);
   // With prompt=consent: a refresh token, and no consent page (silent() fails on any page).
-  const first = await tokensFor(P as never, ISSUER, web(), await b.silent(web(), OFFLINE));
+  const first = await tokensFor(P, ISSUER, web(), await b.silent(web(), OFFLINE));
   assert.ok(first.refresh_token);
   assert.match(first.scope, /offline_access/);
 
@@ -1055,15 +1055,15 @@ test("8. refresh rotates; reuse of an old refresh token revokes the grant", asyn
   assert.ok(second.refresh_token);
   assert.notEqual(second.refresh_token, first.refresh_token);
   assert.notEqual(second.access_token, first.access_token);
-  assert.equal((await readIdToken(P as never, ISSUER, second.id_token)).claims.sub, await userIdByEmail(one.tenantId, one.ownerEmail));
-  assert.equal((await userinfo(P as never, ISSUER, second.access_token)).statusCode, 200);
+  assert.equal((await readIdToken(P, ISSUER, second.id_token)).claims.sub, await userIdByEmail(one.tenantId, one.ownerEmail));
+  assert.equal((await userinfo(P, ISSUER, second.access_token)).statusCode, 200);
 
   // The first one again: refused, and the whole grant with it.
   await refreshRefused(web(), first.refresh_token, "reused");
-  await refreshRefused(web(), second.refresh_token!, "the newest refresh token of the revoked grant");
-  assert.equal((await userinfo(P as never, ISSUER, second.access_token)).statusCode, 401);
+  await refreshRefused(web(), second.refresh_token, "the newest refresh token of the revoked grant");
+  assert.equal((await userinfo(P, ISSUER, second.access_token)).statusCode, 401);
   // The sign-in itself is not ended: the next authorization gets a new grant without a page.
-  const again = await tokensFor(P as never, ISSUER, web(), await b.silent(web(), OFFLINE));
+  const again = await tokensFor(P, ISSUER, web(), await b.silent(web(), OFFLINE));
   assert.ok((await refreshed(web(), again.refresh_token!)).refresh_token);
 });
 
@@ -1074,34 +1074,34 @@ test("18 (build item 8). a role change reaches the product at its next refresh; 
   const member = { org: org.slug, email: "member@acc-roles-refresh.test", password: "copper-meadow-violin-27" };
   await addUser(P, sentP, os, org.slug, member.email, "member", member.password);
   const memberId = await userIdByEmail(org.tenantId, member.email);
-  const webId = (await owner.query<{ id: string }>("SELECT id FROM applications WHERE key = $1", [WEB.key])).rows[0]!.id;
-  const put = async (roles: string[]) => assert.equal((await P.inject({
+  const webId = (await owner.query<{ id: string }>("SELECT id FROM applications WHERE key = $1", [WEB.key])).rows[0].id;
+  const put = async (roles: string[]) => { assert.equal((await P.inject({
     method: "PUT", url: `/users/${memberId}/applications/${webId}/roles`, headers: sess(os), payload: { roles },
-  })).statusCode, 200);
+  })).statusCode, 200); };
 
   await put(["viewer"]);
   const b = browser();
-  const tokens = await tokensFor(P as never, ISSUER, web(), await b.signIn(web(), member, OFFLINE));
-  assert.deepEqual((await readIdToken(P as never, ISSUER, tokens.id_token)).claims.roles, ["viewer"]);
+  const tokens = await tokensFor(P, ISSUER, web(), await b.signIn(web(), member, OFFLINE));
+  assert.deepEqual((await readIdToken(P, ISSUER, tokens.id_token)).claims.roles, ["viewer"]);
 
   await put(["editor", "viewer"]);
   const next = await refreshed(web(), tokens.refresh_token!);
-  assert.deepEqual((await readIdToken(P as never, ISSUER, next.id_token)).claims.roles, ["editor", "viewer"]);
-  assert.deepEqual((await userinfo(P as never, ISSUER, next.access_token)).json().roles, ["editor", "viewer"]);
+  assert.deepEqual((await readIdToken(P, ISSUER, next.id_token)).claims.roles, ["editor", "viewer"]);
+  assert.deepEqual((await userinfo(P, ISSUER, next.access_token)).json().roles, ["editor", "viewer"]);
 
   await put([]);
   await refreshRefused(web(), next.refresh_token!, "no role left");
-  assert.equal((await userinfo(P as never, ISSUER, next.access_token)).statusCode, 401);
+  assert.equal((await userinfo(P, ISSUER, next.access_token)).statusCode, 401);
 });
 
 test("refresh (build item 8): the service session's idle expiry moves, at most once a minute, never beyond its absolute expiry", async () => {
   const org = await newOrg(P, sentP, "acc-idle");
   const b = browser();
-  let tokens = await tokensFor(P as never, ISSUER, web(), await b.signIn(web(), who(org), OFFLINE));
+  let tokens = await tokensFor(P, ISSUER, web(), await b.signIn(web(), who(org), OFFLINE));
   const sessionId = (await whoAmI(P, b.jar.get("sid")!)).sessionId;
   type Times = { idle: Date; absolute: Date };
   const times = async (): Promise<Times> => (await rows<Times>(org.tenantId,
-    "SELECT idle_expires_at AS idle, absolute_expires_at AS absolute FROM sessions WHERE id = $1", [sessionId]))[0]!;
+    "SELECT idle_expires_at AS idle, absolute_expires_at AS absolute FROM sessions WHERE id = $1", [sessionId]))[0];
   // The library reads the system clock, so the session's stored times are moved.
   const set = (sql: string) => asOwner(`UPDATE sessions SET ${sql} WHERE id = $1`, [sessionId], org.tenantId);
 
@@ -1141,13 +1141,13 @@ test("22. logout, session revocation, password reset, an administrator's reset a
     await addUser(P, sentP, os, org.slug, person.email, "member", person.password);
     await grant(org, person.email, WEB.key, ["viewer"]);
     const b = browser();
-    const tokens = await tokensFor(P as never, ISSUER, web(), await b.signIn(web(), person, OFFLINE));
+    const tokens = await tokensFor(P, ISSUER, web(), await b.signIn(web(), person, OFFLINE));
     assert.ok(tokens.refresh_token);
     return { person, b, tokens, s: await whoAmI(P, b.jar.get("sid")!), userId: await userIdByEmail(org.tenantId, person.email) };
   }
   async function ended(x: Awaited<ReturnType<typeof signedIn>>, what: string) {
     await refreshRefused(web(), x.tokens.refresh_token!, what);
-    assert.equal((await userinfo(P as never, ISSUER, x.tokens.access_token)).statusCode, 401, what);
+    assert.equal((await userinfo(P, ISSUER, x.tokens.access_token)).statusCode, 401, what);
     assert.equal(errorOf(await x.b.authorize(web(), { prompt: "none" }), web()), "login_required", what);
   }
 
@@ -1181,8 +1181,8 @@ test("22. logout, session revocation, password reset, an administrator's reset a
 test("23. RP-initiated logout ends the service session; an unregistered post-logout address is refused", async () => {
   const org = await newOrg(P, sentP, "acc-rp");
   const b = browser();
-  let webTokens = await tokensFor(P as never, ISSUER, web(), await b.signIn(web(), who(org), OFFLINE));
-  const pubTokens = await tokensFor(P as never, ISSUER, pub(), await b.silent(pub(), OFFLINE));
+  let webTokens = await tokensFor(P, ISSUER, web(), await b.signIn(web(), who(org), OFFLINE));
+  const pubTokens = await tokensFor(P, ISSUER, pub(), await b.silent(pub(), OFFLINE));
   const sessionId = (await whoAmI(P, b.jar.get("sid")!)).sessionId;
 
   // An address not registered as a post-logout address of the application: the plain error page
@@ -1217,13 +1217,13 @@ test("23. RP-initiated logout ends the service session; an unregistered post-log
   assert.equal(done.statusCode, 303, done.body);
   assert.equal(done.headers.location, `${WEB.postLogout}?state=s-23`);
   assert.match(String(done.headers["set-cookie"]), new RegExp(`(^|,)\\s*${cfg.session.cookieName}=;`));
-  const row = (await rows<{ revoked_reason: string | null }>(org.tenantId, "SELECT revoked_reason FROM sessions WHERE id = $1", [sessionId]))[0]!;
+  const row = (await rows<{ revoked_reason: string | null }>(org.tenantId, "SELECT revoked_reason FROM sessions WHERE id = $1", [sessionId]))[0];
   assert.equal(row.revoked_reason, "rp_logout");
   assert.ok(hasAudit(await auditOf(org.tenantId), "oidc.logout", "success", { application: WEB.key }));
   // Every product of that session: no refresh, no userinfo, no single sign-on.
   await refreshRefused(web(), webTokens.refresh_token!, "web after logout");
   await refreshRefused(pub(), pubTokens.refresh_token!, "the other product after logout");
-  assert.equal((await userinfo(P as never, ISSUER, pubTokens.access_token)).statusCode, 401);
+  assert.equal((await userinfo(P, ISSUER, pubTokens.access_token)).statusCode, 401);
   assert.equal(errorOf(await b.authorize(web(), { prompt: "none" }), web()), "login_required");
 
   // No session in this browser: the same confirmation page, no script (the library's own would
@@ -1257,7 +1257,7 @@ test("another person signing in on the pages of a browser where someone is signe
   // in this browser ended too, and nobody is asked to sign them out. The same authorization is
   // made again, without login; it needs no page, and ends with a code for the second person.
   const ended = (await rows<{ revoked_reason: string | null }>(first.tenantId,
-    "SELECT revoked_reason FROM sessions WHERE id = $1 AND tenant_id = $2", [firstSession, first.tenantId]))[0]!;
+    "SELECT revoked_reason FROM sessions WHERE id = $1 AND tenant_id = $2", [firstSession, first.tenantId]))[0];
   assert.equal(ended.revoked_reason, "replaced");
   const again = await b.resume(signedIn);
   assert.equal(again.statusCode, 303, again.body);
@@ -1273,7 +1273,7 @@ test("another person signing in on the pages of a browser where someone is signe
 // Build item 9: the protocol's audit and the event catalogue
 // ------------------------------------------------------------------------------------------
 
-type LogLine = { msg?: string; event?: string; outcome?: string; reason?: string; client_id?: string | null };
+type LogLine = { msg?: string; event?: string; outcome?: string; reason?: string; client_id?: string | null; ip?: string };
 const logLines = (): LogLine[] => capturedLogs().split("\n").filter(Boolean).map((l) => JSON.parse(l) as LogLine);
 const protocolLogged = (event: string, outcome: string, reason: string, clientId?: string): boolean =>
   logLines().some((l) => l.msg === "protocol event" && l.event === event && l.outcome === outcome && l.reason === reason
@@ -1311,39 +1311,39 @@ test("31. every protocol outcome is audited, failures included; every chain veri
   assert.equal(issued.resource_type, "application");
 
   // ---- code exchange
-  assert.equal((await redeem(P as never, ISSUER, web(), viaPages)).statusCode, 200);
+  assert.equal((await redeem(P, ISSUER, web(), viaPages)).statusCode, 200);
   await audited(org, "oidc.token.issue", "success", { application: WEB.key, scopes: ["openid"], refresh_token: false, roles: ["viewer"] });
   const exchange = (await eventsOf(org, "oidc.token.issue")).at(-1)!;
   assert.deepEqual([exchange.actor_user_id, exchange.resource_type, exchange.resource_id], [ownerId, "session", sid]);
-  assert.equal((await redeem(P as never, ISSUER, web(), viaPages)).statusCode, 400);
+  assert.equal((await redeem(P, ISSUER, web(), viaPages)).statusCode, 400);
   await audited(org, "oidc.token.issue", "failure", { application: WEB.key, reason: "code_reused" });
-  assert.equal((await redeem(P as never, ISSUER, pub(), silentCode)).statusCode, 200);
+  assert.equal((await redeem(P, ISSUER, pub(), silentCode)).statusCode, 200);
 
   const c3 = await b.silent(web());
-  assert.equal((await redeem(P as never, ISSUER, pub(), c3)).statusCode, 400);
+  assert.equal((await redeem(P, ISSUER, pub(), c3)).statusCode, 400);
   await audited(org, "oidc.token.issue", "failure", { application: WEB.key, reason: "wrong_client" });
-  const otherAddress = await clientTokenRequest(P as never, ISSUER, web(), { grant_type: "authorization_code", code: c3, redirect_uri: `${WEB.redirect}/other`, code_verifier: VERIFIER });
+  const otherAddress = await clientTokenRequest(P, ISSUER, web(), { grant_type: "authorization_code", code: c3, redirect_uri: `${WEB.redirect}/other`, code_verifier: VERIFIER });
   assert.equal(otherAddress.statusCode, 400, otherAddress.body);
   await audited(org, "oidc.token.issue", "failure", { reason: "wrong_redirect_uri" });
-  assert.equal((await redeem(P as never, ISSUER, web(), c3, "b".repeat(43))).statusCode, 400);
+  assert.equal((await redeem(P, ISSUER, web(), c3, "b".repeat(43))).statusCode, 400);
   await audited(org, "oidc.token.issue", "failure", { reason: "pkce_failed" });
   const c4 = await b.silent(web());
   await expire("AuthorizationCode", c4);
-  assert.equal((await redeem(P as never, ISSUER, web(), c4)).statusCode, 400);
+  assert.equal((await redeem(P, ISSUER, web(), c4)).statusCode, 400);
   await audited(org, "oidc.token.issue", "failure", { reason: "code_expired" });
   const c5 = await b.silent(web());
   await roles([]);
-  assert.equal((await redeem(P as never, ISSUER, web(), c5)).statusCode, 400);
+  assert.equal((await redeem(P, ISSUER, web(), c5)).statusCode, 400);
   await audited(org, "oidc.token.issue", "failure", { reason: "no_role" });
   await roles(["viewer"]);
   // Nobody's code, and a client that cannot authenticate: the log only.
-  assert.equal((await redeem(P as never, ISSUER, web(), "no-such-code")).statusCode, 400);
+  assert.equal((await redeem(P, ISSUER, web(), "no-such-code")).statusCode, 400);
   assert.ok(protocolLogged("oidc.token.issue", "failure", "unknown_code", WEB.key));
-  assert.equal((await redeem(P as never, ISSUER, web(), await b.silent(web()), VERIFIER, `Basic ${Buffer.from(`${WEB.key}:wrong`).toString("base64")}`)).statusCode, 401);
+  assert.equal((await redeem(P, ISSUER, web(), await b.silent(web()), VERIFIER, `Basic ${Buffer.from(`${WEB.key}:wrong`).toString("base64")}`)).statusCode, 401);
   assert.ok(protocolLogged("oidc.client_auth", "failure", "invalid_client", WEB.key));
 
   // ---- refresh
-  let tokens = await tokensFor(P as never, ISSUER, web(), await b.silent(web(), OFFLINE));
+  let tokens = await tokensFor(P, ISSUER, web(), await b.silent(web(), OFFLINE));
   await audited(org, "oidc.token.issue", "success", { refresh_token: true, scopes: ["openid", "offline_access"] });
   const first = tokens.refresh_token!;
   tokens = await refreshed(web(), first);
@@ -1359,13 +1359,13 @@ test("31. every protocol outcome is audited, failures included; every chain veri
 
   // ---- userinfo
   await roles(["viewer"]);
-  assert.equal((await userinfo(P as never, ISSUER, tokens.access_token)).statusCode, 200);
+  assert.equal((await userinfo(P, ISSUER, tokens.access_token)).statusCode, 200);
   await audited(org, "oidc.userinfo", "success", { application: WEB.key, scopes: ["openid", "offline_access"] });
   await roles([]);
-  assert.equal((await userinfo(P as never, ISSUER, tokens.access_token)).statusCode, 401);
+  assert.equal((await userinfo(P, ISSUER, tokens.access_token)).statusCode, 401);
   await audited(org, "oidc.userinfo", "failure", { application: WEB.key, reason: "no_role" });
   await roles(["viewer"]);
-  assert.equal((await userinfo(P as never, ISSUER, "no-such-token")).statusCode, 401);
+  assert.equal((await userinfo(P, ISSUER, "no-such-token")).statusCode, 401);
   assert.ok(protocolLogged("oidc.userinfo", "failure", "unknown_token"));
 
   // ---- refresh: an expired one, a reused one (test 8's audit event), nobody's
@@ -1373,7 +1373,7 @@ test("31. every protocol outcome is audited, failures included; every chain veri
   await expire("RefreshToken", live.refresh_token!);
   await refreshRefused(web(), live.refresh_token!, "expired");
   await audited(org, "oidc.token.refresh", "failure", { reason: "expired" });
-  const again = await tokensFor(P as never, ISSUER, web(), await b.silent(web(), OFFLINE));
+  const again = await tokensFor(P, ISSUER, web(), await b.silent(web(), OFFLINE));
   const rotated = await refreshed(web(), again.refresh_token!);
   await refreshRefused(web(), again.refresh_token!, "reused");
   await audited(org, "oidc.refresh.reuse", "failure", { application: WEB.key });
@@ -1407,15 +1407,15 @@ test("31. every protocol outcome is audited, failures included; every chain veri
 
   // ---- the session ends: a code, a refresh token and an access token of it are refused as such
   const x = browser();
-  const xTokens = await tokensFor(P as never, ISSUER, web(), await x.signIn(web(), who(org), OFFLINE));
+  const xTokens = await tokensFor(P, ISSUER, web(), await x.signIn(web(), who(org), OFFLINE));
   const pending = await x.silent(web());
   const xs = await whoAmI(P, x.jar.get("sid")!);
   assert.equal((await P.inject({ method: "POST", url: "/auth/logout", headers: sess(xs, false) })).statusCode, 204);
-  assert.equal((await redeem(P as never, ISSUER, web(), pending)).statusCode, 400);
+  assert.equal((await redeem(P, ISSUER, web(), pending)).statusCode, 400);
   await audited(org, "oidc.token.issue", "failure", { reason: "session_ended" });
   await refreshRefused(web(), xTokens.refresh_token!, "session ended");
   await audited(org, "oidc.token.refresh", "failure", { reason: "session_ended" });
-  assert.equal((await userinfo(P as never, ISSUER, xTokens.access_token)).statusCode, 401);
+  assert.equal((await userinfo(P, ISSUER, xTokens.access_token)).statusCode, 401);
   assert.ok(protocolLogged("oidc.userinfo", "failure", "session_ended", WEB.key));
 
   // ---- logout with nobody to sign out: the log only
@@ -1432,7 +1432,7 @@ test("31. every protocol outcome is audited, failures included; every chain veri
 
   // Every chain of the run verifies: each organisation's, and the operator chain.
   for (const { id } of (await pool.query<{ id: string }>("SELECT id FROM tenants")).rows) {
-    assert.equal((await rows<{ broken: unknown }>(id, "SELECT audit_verify_chain() AS broken"))[0]!.broken, null, `chain of ${id}`);
+    assert.equal((await rows<{ broken: unknown }>(id, "SELECT audit_verify_chain() AS broken"))[0].broken, null, `chain of ${id}`);
   }
   assert.equal((await owner.query("SELECT platform_audit_verify_chain() AS broken")).rows[0].broken, null);
 });
@@ -1463,14 +1463,14 @@ test("29. GET /audit/events enforces permission and organisation, and pages in s
   assert.ok(length >= 10, `${length} events`);
 
   // Permission audit:read: owner, admin and auditor; not a member; nobody without a session.
-  for (const role of ["owner", "admin", "auditor"]) assert.equal((await read(s[role]!)).statusCode, 200, role);
-  const refused = await read(s.member!);
+  for (const role of ["owner", "admin", "auditor"]) assert.equal((await read(s[role])).statusCode, 200, role);
+  const refused = await read(s.member);
   assert.equal(refused.statusCode, 403);
   assert.equal(refused.json().error.code, "forbidden");
   assert.equal((await P.inject({ method: "GET", url: "/audit/events" })).statusCode, 401);
 
   // The whole chain in one page: every event of this organisation, in sequence order, each field as documented.
-  const whole = (await read(s.auditor!, "?limit=500")).json() as { events: ReadEvent[]; next_after_seq: number | null };
+  const whole = (await read(s.auditor, "?limit=500")).json() as { events: ReadEvent[]; next_after_seq: number | null };
   assert.deepEqual(whole.events.map((e) => e.seq), Array.from({ length }, (_, i) => i + 1));
   assert.equal(whole.next_after_seq, null, "not a full page");
   assert.deepEqual(whole.events.map((e) => e.action), (await auditOf(org.tenantId)).map((e) => e.action));
@@ -1488,7 +1488,7 @@ test("29. GET /audit/events enforces permission and organisation, and pages in s
   let after = 0;
   for (let pages = 0; ; pages++) {
     assert.ok(pages < 100);
-    const page = (await read(s.admin!, `?limit=3&after_seq=${after}`)).json() as { events: ReadEvent[]; next_after_seq: number | null };
+    const page = (await read(s.admin, `?limit=3&after_seq=${after}`)).json() as { events: ReadEvent[]; next_after_seq: number | null };
     assert.ok(page.events.length <= 3);
     assert.equal(page.next_after_seq, page.events.length === 3 ? page.events.at(-1)!.seq : null);
     paged.push(...page.events);
@@ -1504,31 +1504,31 @@ test("29. GET /audit/events enforces permission and organisation, and pages in s
   assert.deepEqual(beeEvents.map((e) => e.action), (await auditOf(bee.tenantId)).map((e) => e.action));
   const ours = new Set([...(await rows<{ id: string }>(org.tenantId, "SELECT id FROM users WHERE tenant_id = $1", [org.tenantId])).map((r) => r.id)]);
   assert.ok(whole.events.every((e) => e.actor_user_id === null || ours.has(e.actor_user_id)));
-  const named = await read(s.auditor!, `?limit=500&org=${bee.slug}&tenant_id=${bee.tenantId}`, { "x-tenant-id": bee.tenantId, "x-org": bee.slug });
+  const named = await read(s.auditor, `?limit=500&org=${bee.slug}&tenant_id=${bee.tenantId}`, { "x-tenant-id": bee.tenantId, "x-org": bee.slug });
   assert.equal(named.statusCode, 200);
   assert.deepEqual(named.json().events.map((e: ReadEvent) => e.seq), whole.events.map((e) => e.seq));
 
   // Filters: action, actor, and a time range (since inclusive, until exclusive).
-  const logins = (await read(s.owner!, "?limit=500&action=auth.login.success")).json().events as ReadEvent[];
+  const logins = (await read(s.owner, "?limit=500&action=auth.login.success")).json().events as ReadEvent[];
   assert.deepEqual(logins.map((e) => e.seq), whole.events.filter((e) => e.action === "auth.login.success").map((e) => e.seq));
   assert.ok(logins.length >= 4);
-  const adminId = s.admin!.userId;
-  const byAdmin = (await read(s.owner!, `?limit=500&actor=${adminId}`)).json().events as ReadEvent[];
+  const adminId = s.admin.userId;
+  const byAdmin = (await read(s.owner, `?limit=500&actor=${adminId}`)).json().events as ReadEvent[];
   assert.ok(byAdmin.length > 0);
   assert.deepEqual(byAdmin.map((e) => e.seq), whole.events.filter((e) => e.actor_user_id === adminId).map((e) => e.seq));
-  const middle = whole.events[Math.floor(length / 2)]!;
-  const since = (await read(s.owner!, `?limit=500&since=${encodeURIComponent(middle.time)}`)).json().events as ReadEvent[];
-  const until = (await read(s.owner!, `?limit=500&until=${encodeURIComponent(middle.time)}`)).json().events as ReadEvent[];
-  assert.equal(since[0]!.seq, middle.seq, "since is inclusive");
+  const middle = whole.events[Math.floor(length / 2)];
+  const since = (await read(s.owner, `?limit=500&since=${encodeURIComponent(middle.time)}`)).json().events as ReadEvent[];
+  const until = (await read(s.owner, `?limit=500&until=${encodeURIComponent(middle.time)}`)).json().events as ReadEvent[];
+  assert.equal(since[0].seq, middle.seq, "since is inclusive");
   assert.ok(until.every((e) => e.seq < middle.seq), "until is exclusive");
   assert.deepEqual([...until, ...since].map((e) => e.seq), whole.events.map((e) => e.seq));
   // An offset other than Z means the same instant.
   const shifted = new Date(Date.parse(middle.time)).toISOString().replace("Z", "+00:00");
-  assert.equal((await read(s.owner!, `?limit=1&since=${encodeURIComponent(shifted)}`)).statusCode, 200);
+  assert.equal((await read(s.owner, `?limit=1&since=${encodeURIComponent(shifted)}`)).statusCode, 200);
 
   // Malformed queries.
   for (const q of ["?limit=0", "?limit=501", "?after_seq=-1", "?after_seq=x", "?actor=nobody", "?since=2026-12-17", "?until=yesterday", "?action="]) {
-    const bad = await read(s.owner!, q);
+    const bad = await read(s.owner, q);
     assert.equal(bad.statusCode, 400, q);
     assert.equal(bad.json().error.code, "invalid_request", q);
   }
@@ -1566,12 +1566,12 @@ test("30. an export verifies with iam audit verify; a changed, removed or reorde
     assert.equal(l.org_id, org.tenantId);
     assert.match(l.time as string, MICRO_TIME);
   }
-  assert.equal(parsed[0]!.prev_hash, null);
+  assert.equal(parsed[0].prev_hash, null);
   const dbHashes = (await rows<{ h: string }>(org.tenantId, "SELECT encode(hash, 'hex') AS h FROM audit_events WHERE tenant_id = $1 ORDER BY chain_seq", [org.tenantId])).map((r) => r.h);
   assert.deepEqual(parsed.map((l) => l.hash), dbHashes.slice(0, before), "the database's own hashes");
   const probe = parsed.findIndex((l) => l.reason === "probe");
   assert.ok(probe > 0 && probe < lines.length - 1, `${probe} of ${lines.length}`);
-  assert.ok(lines[probe]!.includes(`"bb": [1.50, 100, 0.0, 12345678901234567890123, 0.000001, -7]`), lines[probe]);
+  assert.ok(lines[probe].includes(`"bb": [1.50, 100, 0.0, 12345678901234567890123, 0.000001, -7]`), lines[probe]);
   assert.equal(parsed.find((l) => l.action === "auth.login.failure")!.reason, "bad_password");
 
   // Intact, by the function and by the command, which needs no database and no settings.
@@ -1599,7 +1599,7 @@ test("30. an export verifies with iam audit verify; a changed, removed or reorde
     ["a changed action", join_(lines.map((l, i) => (i === 2 ? l.replace(/"action":"[^"]+"/, '"action":"auth.logout"') : l))), "broken at seq 3: hash"],
     ["a changed time", join_(lines.map((l, i) => (i === 1 ? l.replace(/\.(\d{6})Z/, (_m, us: string) => `.${String((Number(us) + 1) % 1e6).padStart(6, "0")}Z`) : l))), "broken at seq 2: hash"],
     ["a removed line", join_(lines.filter((_, i) => i !== probe)), `broken at seq ${k + 1}: sequence`],
-    ["two lines swapped", join_(lines.map((l, i) => (i === probe ? lines[probe + 1]! : i === probe + 1 ? lines[probe]! : l))), `broken at seq ${k + 1}: sequence`],
+    ["two lines swapped", join_(lines.map((l, i) => (i === probe ? lines[probe + 1] : i === probe + 1 ? lines[probe] : l))), `broken at seq ${k + 1}: sequence`],
     ["a changed prev_hash", join_(lines.map((l, i) => (i === probe ? l.replace(/"prev_hash":"[0-9a-f]+"/, `"prev_hash":"${"0".repeat(64)}"`) : l))), `broken at seq ${k}: prev_hash`],
     ["a changed hash", join_(lines.map((l, i) => (i === probe ? l.replace(/"hash":"[0-9a-f]+"}$/, `"hash":"${"1".repeat(64)}"}`) : l))), `broken at seq ${k}: hash`],
     ["a line that is not JSON", join_(lines.map((l, i) => (i === probe ? "not json" : l))), `broken at seq ${k}: unreadable line`],
@@ -1614,13 +1614,13 @@ test("30. an export verifies with iam audit verify; a changed, removed or reorde
   await owner.query("SELECT set_config('app.tenant_id', $1, true)", [org.tenantId]);
   const rehashed = (await owner.query<{ h: string }>(
     `SELECT encode(audit_event_digest(prev_hash, tenant_id, chain_seq, actor_user_id, 'auth.logout', resource_type, resource_id,
-            outcome, metadata, created_at), 'hex') AS h FROM audit_events WHERE tenant_id = $1 AND chain_seq = 3`, [org.tenantId])).rows[0]!.h;
+            outcome, metadata, created_at), 'hex') AS h FROM audit_events WHERE tenant_id = $1 AND chain_seq = 3`, [org.tenantId])).rows[0].h;
   await owner.query("COMMIT");
   variants.push(["a changed line with its hash recomputed", join_(lines.map((l, i) => (i === 2
     ? l.replace(/"action":"[^"]+"/, '"action":"auth.logout"').replace(/"hash":"[0-9a-f]+"}$/, `"hash":"${rehashed}"}`) : l))), "broken at seq 4: prev_hash"]);
   for (const [what, content, expected] of variants) assert.equal(verifyMessage(verifyExport(content)), expected, what);
   const tampered = join(dir, "tampered.jsonl");
-  await writeFile(tampered, variants[3]![1]);
+  await writeFile(tampered, variants[3][1]);
   const broken = cli(tampered);
   assert.equal(broken.status, 1, "exit 1");
   assert.equal(broken.stdout.trim(), `broken at seq ${k + 1}: sequence`);
@@ -1632,8 +1632,8 @@ test("30. an export verifies with iam audit verify; a changed, removed or reorde
   await runAuditExport(["--slug", org.slug, "--since-seq", String(m), "--out", part], cfg);
   const partText = await readFile(part, "utf8");
   const partLines = partText.trimEnd().split("\n").map((l) => JSON.parse(l) as Record<string, unknown>);
-  assert.equal(partLines[0]!.seq, m + 1);
-  assert.equal(partLines[0]!.prev_hash, parsed[m - 1]!.hash);
+  assert.equal(partLines[0].seq, m + 1);
+  assert.equal(partLines[0].prev_hash, parsed[m - 1].hash);
   assert.equal(partLines.length, before + 1 - m, "the first export's own event is in the second");
   assert.equal(verifyMessage(verifyExport(partText)), `intact: ${before + 1 - m} events, seq ${m + 1} to ${before + 1}`);
   assert.deepEqual((await auditOf(org.tenantId)).at(-1)!.metadata, { via: "operator", since_seq: m, last_seq: before + 1, count: before + 1 - m });
@@ -1645,7 +1645,7 @@ test("30. an export verifies with iam audit verify; a changed, removed or reorde
   assert.deepEqual((await auditOf(org.tenantId)).at(-1)!.metadata, { via: "operator", since_seq: 0, reason: "exists" });
   await assert.rejects(runAuditExport(["--slug", "no-such-org", "--out", join(dir, "x.jsonl")], cfg), (e: Error & { reason?: string }) => e.reason === "unknown_organisation");
   const op = (await owner.query<{ action: string; outcome: string; metadata: Record<string, unknown> }>(
-    "SELECT action, outcome, metadata FROM platform_audit_events ORDER BY chain_seq DESC LIMIT 1")).rows[0]!;
+    "SELECT action, outcome, metadata FROM platform_audit_events ORDER BY chain_seq DESC LIMIT 1")).rows[0];
   assert.deepEqual([op.action, op.outcome, op.metadata.reason], ["audit.export", "failure", "unknown_organisation"]);
   for (const bad of [["--since-seq", "-1"], ["--since-seq", "x"], ["--since-seq", "01"]]) {
     await assert.rejects(runAuditExport(["--slug", org.slug, ...bad, "--out", join(dir, "y.jsonl")], cfg), (e: Error & { reason?: string }) => e.reason === "bad_arguments");
@@ -1653,7 +1653,7 @@ test("30. an export verifies with iam audit verify; a changed, removed or reorde
   await assert.rejects(runAuditExport(["--slug", org.slug], cfg), (e: Error & { reason?: string }) => e.reason === "bad_arguments");
 
   // The organisation's chain still verifies in the database.
-  assert.equal((await rows<{ broken: unknown }>(org.tenantId, "SELECT audit_verify_chain() AS broken"))[0]!.broken, null);
+  assert.equal((await rows<{ broken: unknown }>(org.tenantId, "SELECT audit_verify_chain() AS broken"))[0].broken, null);
 });
 
 // Keep this test the last of the file: it reads everything the file's run wrote. Every other test
@@ -1671,7 +1671,7 @@ function pageRules(res: Res, what: string): void {
   assert.match(String(res.headers["content-type"]), /^text\/html/, what);
   assert.doesNotMatch(res.body, /<script|javascript:|<iframe|<object|<embed|\son[a-z]+\s*=/i, `${what}: no script`);
   for (const m of res.body.matchAll(/\b(?:href|src|action|formaction)="([^"]*)"/gi)) {
-    assert.equal(new URL(m[1]!.replace(/&amp;/g, "&"), ISSUER).origin, ISSUER, `${what}: ${m[1]} is on the service`);
+    assert.equal(new URL(m[1].replace(/&amp;/g, "&"), ISSUER).origin, ISSUER, `${what}: ${m[1]} is on the service`);
   }
   assert.equal(res.headers["content-security-policy"], PAGE_CSP, `${what}: Content-Security-Policy`);
   assert.equal(res.headers["cache-control"], "no-store", `${what}: Cache-Control`);
@@ -1690,23 +1690,23 @@ const serviceSessionAlive = async (sid: string): Promise<boolean> =>
 
 test("the tests' ID token reader (readIdToken) accepts the service's ID token and refuses a changed signature or payload, another key's signature, and alg none", async () => {
   const org = await newOrg(P, sentP, "acc-reader");
-  const tokens = await tokensFor(P as never, ISSUER, web(), await browser().signIn(web(), who(org)));
-  const good = await readIdToken(P as never, ISSUER, tokens.id_token);
+  const tokens = await tokensFor(P, ISSUER, web(), await browser().signIn(web(), who(org)));
+  const good = await readIdToken(P, ISSUER, tokens.id_token);
   assert.equal(good.claims.iss, ISSUER);
   assert.equal(good.claims.aud, WEB.key);
   const [h, p, s] = tokens.id_token.split(".") as [string, string, string];
   // The signature changed on the way.
-  await assert.rejects(readIdToken(P as never, ISSUER, `${h}.${p}.${s.slice(0, -2)}${s.endsWith("AA") ? "BB" : "AA"}`), /signature/i);
+  await assert.rejects(readIdToken(P, ISSUER, `${h}.${p}.${s.slice(0, -2)}${s.endsWith("AA") ? "BB" : "AA"}`), /signature/i);
   // The claims changed under the service's signature.
   const otherClaims = Buffer.from(JSON.stringify({ ...good.claims, sub: "someone-else" })).toString("base64url");
-  await assert.rejects(readIdToken(P as never, ISSUER, `${h}.${otherClaims}.${s}`), /signature/i);
+  await assert.rejects(readIdToken(P, ISSUER, `${h}.${otherClaims}.${s}`), /signature/i);
   // Signed with a key the service does not publish, under a key id it does.
   const { privateKey } = generateKeyPairSync("rsa", { modulusLength: 2048 });
   const forged = await new SignJWT(good.claims).setProtectedHeader({ alg: "RS256", kid: good.kid }).sign(privateKey);
-  await assert.rejects(readIdToken(P as never, ISSUER, forged), /signature/i);
+  await assert.rejects(readIdToken(P, ISSUER, forged), /signature/i);
   // No signature at all.
   const none = `${Buffer.from(JSON.stringify({ alg: "none", kid: good.kid })).toString("base64url")}.${p}.`;
-  await assert.rejects(readIdToken(P as never, ISSUER, none));
+  await assert.rejects(readIdToken(P, ISSUER, none));
 });
 
 test("25. no page contains a script; every page has the page headers; every form post without a valid Origin or CSRF token is refused", async () => {
@@ -1767,9 +1767,9 @@ test("25. no page contains a script; every page has the page headers; every form
     refusedForm(await b.post(url, { csrf: foreignCsrf, ...fields }), `${url}, another interaction's form token`);
     refusedForm(await b.post(url, { csrf: "x".repeat(43), ...fields }), `${url}, a made-up form token`);
   }
-  pages.push(["refused form", await b.post(forms[0]![0], forms[0]![1])]);
+  pages.push(["refused form", await b.post(forms[0][0], forms[0][1])]);
   // The same form as the page posts it: the sign-in goes through.
-  codeOf(await b.resume(await b.post(forms[0]![0], { csrf, ...forms[0]![1] })), web());
+  codeOf(await b.resume(await b.post(forms[0][0], { csrf, ...forms[0][1] })), web());
 
   // The sign-out question posts to the library's own address: the same Origin check, and the
   // library's own form token. Nothing ends until both are right.
@@ -1869,7 +1869,7 @@ function ownLocation(res: Res, registered: readonly string[], what: string): voi
     assert.match(to.pathname, /^\/(?:interaction\/[A-Za-z0-9_-]+|oidc\/auth\/[A-Za-z0-9_-]+|oidc\/session\/end\/success)$/, `${what}: ${String(loc)}`);
     return;
   }
-  assert.ok(registered.includes(String(loc).split(/[?#]/)[0]!), `${what}: ${String(loc)}`);
+  assert.ok(registered.includes(String(loc).split(/[?#]/)[0]), `${what}: ${String(loc)}`);
 }
 
 test("27. no request parameter can make the browser leave for an address the library did not generate", async () => {
@@ -1944,7 +1944,7 @@ test("33. the no-outside-calls check passes, and request_uri, jwks_uri or sector
       assert.ok(res.statusCode < 500, `${JSON.stringify(over)}: ${res.statusCode}`);
       ownLocation(res, [WEB.redirect], JSON.stringify(over));
     }
-    const viaToken = await clientTokenRequest(P as never, ISSUER, web(), {
+    const viaToken = await clientTokenRequest(P, ISSUER, web(), {
       grant_type: "authorization_code", code: "no-such-code", redirect_uri: WEB.redirect, code_verifier: VERIFIER,
       request_uri: lure, jwks_uri: lure, sector_identifier_uri: lure,
     });
@@ -1957,7 +1957,7 @@ test("33. the no-outside-calls check passes, and request_uri, jwks_uri or sector
     const signOut = await b.get(endSession({ client_id: WEB.key, post_logout_redirect_uri: lure, request_uri: lure }), BROWSER_ACCEPT);
     assert.ok(signOut.statusCode < 500);
   } finally {
-    await new Promise<void>((resolve) => trap.close(() => resolve()));
+    await new Promise<void>((resolve) => trap.close(() => { resolve(); }));
   }
   assert.deepEqual(connections, [], "no request made the service connect anywhere");
 });
@@ -1972,12 +1972,12 @@ test("34. forwarded headers count only from TRUSTED_PROXIES; from any other peer
   const viaProxy = await behind.inject({ method: "GET", url: "/.well-known/openid-configuration", headers: { host: "10.0.0.5:3000", ...forwarded }, remoteAddress: PROXY });
   const d = viaProxy.json() as Record<string, string>;
   assert.equal(d.issuer, ISSUER, "the issuer is the setting, whoever asks");
-  for (const k of ENDPOINTS) assert.ok(d[k]!.startsWith("https://id.example.test/oidc/"), `${k}: ${d[k]}`);
+  for (const k of ENDPOINTS) assert.ok(d[k].startsWith("https://id.example.test/oidc/"), `${k}: ${d[k]}`);
   // From any other peer: the same headers are ignored.
   const direct = await behind.inject({ method: "GET", url: "/.well-known/openid-configuration", headers: { ...HOST, ...forwarded }, remoteAddress: "203.0.113.34" });
   const e = direct.json() as Record<string, string>;
   assert.equal(e.issuer, ISSUER);
-  for (const k of ENDPOINTS) assert.ok(e[k]!.startsWith(`${ISSUER}/oidc/`), `${k}: ${e[k]}`);
+  for (const k of ENDPOINTS) assert.ok(e[k].startsWith(`${ISSUER}/oidc/`), `${k}: ${e[k]}`);
 
   // The client address the protocol records: the forwarded one only through the proxy.
   for (const [peer, clientId, expected] of [[PROXY, "acc-34-proxied", "198.51.100.34"], ["203.0.113.34", "acc-34-direct", "203.0.113.34"]] as const) {
@@ -1986,7 +1986,7 @@ test("34. forwarded headers count only from TRUSTED_PROXIES; from any other peer
       headers: { ...HOST, ...BROWSER_ACCEPT, ...forwarded }, remoteAddress: peer,
     });
     assert.equal(res.statusCode, 400);
-    const line = logLines().filter((l) => l.event === "oidc.authorize" && l.client_id === clientId).at(-1) as (LogLine & { ip?: string }) | undefined;
+    const line = logLines().filter((l) => l.event === "oidc.authorize" && l.client_id === clientId).at(-1);
     assert.ok(line, `a log line for ${clientId}`);
     assert.equal(line.ip, expected, `${clientId}: the address recorded`);
   }
@@ -2060,7 +2060,7 @@ test("36. db/tests/rls_isolation.sql and db/tests/audit_tamper.sql pass, with ev
   // Every table a stage 3 migration creates is exercised by at least one database test.
   const created = new Set<string>();
   for (const f of (await readdir(join(ROOT, "db", "migrations"))).filter((n) => /^(009|01\d)_.*\.sql$/.test(n))) {
-    for (const m of (await readFile(join(ROOT, "db", "migrations", f), "utf8")).matchAll(/CREATE TABLE (?:IF NOT EXISTS )?([a-z_]+)/g)) created.add(m[1]!);
+    for (const m of (await readFile(join(ROOT, "db", "migrations", f), "utf8")).matchAll(/CREATE TABLE (?:IF NOT EXISTS )?([a-z_]+)/g)) created.add(m[1]);
   }
   assert.deepEqual([...created].sort(), ["application_entitlements", "application_redirect_uris", "application_roles", "application_secrets",
     "applications", "oidc_records", "platform_audit_chain_head", "platform_audit_events", "signing_keys", "user_application_roles"]);
@@ -2112,7 +2112,7 @@ test("32. a scan of the run's log, audit metadata, email and token table finds n
   for (const url of ["/.well-known/openid-configuration", "/oidc/jwks", "/signin/style.css"]) assert.equal((await get(url)).statusCode, 200, url);
   // The pages and the library (GET /oidc/auth, /interaction/:uid and its login, /oidc/auth/:uid), with a refresh token.
   const b = browser();
-  const tokens = await tokensFor(P as never, ISSUER, web(), await b.signIn(web(), who(org), OFFLINE));
+  const tokens = await tokensFor(P, ISSUER, web(), await b.signIn(web(), who(org), OFFLINE));
   const fresh = await refreshed(web(), tokens.refresh_token!);
   for (const method of ["GET", "POST"] as const) {
     const ui = await P.inject({ method, url: "/oidc/userinfo", headers: { ...HOST, authorization: `Bearer ${fresh.access_token}` } });
@@ -2140,7 +2140,7 @@ test("32. a scan of the run's log, audit metadata, email and token table finds n
   await codeAfterContinue(e, (await enrollOnPages(e, ei.uid, ecsrf)).cont, web());
   // The tenant API for roles, and the audit read API.
   const s = await loginSession(P, org.slug, org.ownerEmail, org.ownerPassword);
-  const appId = (await owner.query<{ id: string }>("SELECT id FROM applications WHERE key = $1", [WEB.key])).rows[0]!.id;
+  const appId = (await owner.query<{ id: string }>("SELECT id FROM applications WHERE key = $1", [WEB.key])).rows[0].id;
   assert.equal((await P.inject({ method: "GET", url: "/applications", headers: sess(s, false) })).statusCode, 200);
   assert.equal((await P.inject({ method: "GET", url: `/users/${s.userId}/applications`, headers: sess(s, false) })).statusCode, 200);
   const put = await P.inject({ method: "PUT", url: `/users/${s.userId}/applications/${appId}/roles`, headers: sess(s), payload: { roles: ["editor", "viewer"], current_password: org.ownerPassword } });
@@ -2181,7 +2181,7 @@ test("32. a scan of the run's log, audit metadata, email and token table finds n
   for (const t of seen.tokens) add(t, "code, token or secret");
   // Interaction ids are in the addresses by design (and in the library's _interaction cookies,
   // whose .sig cookie is what protects them): every id any app was asked for is set aside.
-  for (const r of answered) for (const m of r.url.matchAll(/\/(?:interaction|oidc\/auth)\/([A-Za-z0-9_-]{10,})/g)) interactionIds.add(m[1]!);
+  for (const r of answered) for (const m of r.url.matchAll(/\/(?:interaction|oidc\/auth)\/([A-Za-z0-9_-]{10,})/g)) interactionIds.add(m[1]);
   for (const c of seen.cookies) if (!interactionIds.has(c)) add(c, "cookie value");
   for (const t of seen.totpSecrets) {
     const raw = Buffer.from(base32Decode(t));
@@ -2267,8 +2267,8 @@ test("28. every action written during the run is in the catalogue; the document 
   const table = doc.slice(doc.indexOf("## Catalogue"));
   const documented = new Map<string, string[]>();
   for (const m of table.matchAll(/^\| `([a-z_.]+)` \| ([a-z, ]+) \|/gm)) {
-    assert.ok(!documented.has(m[1]!), `${m[1]} is documented once`);
-    documented.set(m[1]!, m[2]!.split(",").map((c) => c.trim()));
+    assert.ok(!documented.has(m[1]), `${m[1]} is documented once`);
+    documented.set(m[1], m[2].split(",").map((c) => c.trim()));
   }
   const constant = new Map(Object.entries(AUDIT_CATALOGUE).map(([name, chains]) => [name, [...chains]]));
   assert.deepEqual([...documented.keys()].sort(), [...constant.keys()].sort(), "the same names");
@@ -2301,7 +2301,7 @@ test("28. every action written during the run is in the catalogue; the document 
   for (const file of (await readdir(src, { recursive: true })).filter((f) => f.endsWith(".ts"))) {
     for (const m of (await readFile(new URL(file.replaceAll("\\", "/"), src), "utf8")).matchAll(/\bevent: "([a-z_.]+)"/g)) {
       literals += 1;
-      assert.ok(on("log").has(m[1]!) || OPERATIONAL.has(m[1]!), `${m[1]} (logged in ${file}) is in the catalogue`);
+      assert.ok(on("log").has(m[1]) || OPERATIONAL.has(m[1]), `${m[1]} (logged in ${file}) is in the catalogue`);
     }
   }
   assert.ok(literals >= 11, `the scan found the code's log lines (${literals})`);

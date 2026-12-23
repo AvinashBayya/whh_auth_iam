@@ -15,9 +15,9 @@ Last updated: 2026-12-23, Claude Opus 5.5 in Claude Code (VS Code extension).
 | Brief | `docs/stage-4a-prompt.md` (the owner's file; untracked, never committed, like `docs/prompts/`) |
 | Phase | 0 (baseline, Stage 3 fixes, CI checks). Report to the owner before Phase 1 |
 | Branch | `stage-4a`, from `main` at `f0ff5c3` |
-| Last commit | The commit that adds this version: "fix(F2): a product's limits count only requests that authenticated as it; addresses by IPv6 /64". Before it: `8191466` (F1) |
-| Pushed? | `8191466` pushed. This commit: not yet |
-| Tests on last commit | Run on this commit's tree: `npm test` exit 0; `npm run test:db:coverage` 239/239 pass, lines 96.96%, branches 88.42% (gate 96.23 / 86.64); the superuser run 239/239; SQL tests all pass; `tsc`, ESLint and the no-outside-calls check clean |
+| Last commit | The commit that adds this version: "lint(tests): node:test's test() and hooks may float; ESLint's own fixes". Before it: `7eb66f6` (F2) |
+| Pushed? | `7eb66f6` pushed. This commit: not yet |
+| Tests on last commit | Run on this commit's tree: `npm test` exit 0; `npm run test:db:coverage` 239/239 pass, lines 96.96%, branches 88.43% (gate 96.23 / 86.64); the superuser run 239/239; SQL tests all pass; `tsc` and ESLint (service code) clean. Before the lint work, the same suites on `7eb66f6`: the same counts |
 
 ## Phase 0 baseline (21-22 December 2026)
 
@@ -48,13 +48,13 @@ and 51318715321 (`56f926b`): success (conclusion only).
 | 1 | Baseline | Done (above) |
 | 2 | Roadmap: Stage 3 done, trial alongside Stage 4a | Done, `5bea6d6` |
 | 3 | F1 (High): a new sign-in ends the session it replaces; a confirmed sign-out ends the session behind it | Done, `8191466` (decision 121, migration 016; approval 4 used for `stage3.acceptance.test.ts`) |
-| 3 | F2 (Medium): product limits count only authenticated requests; IPv6 /64 per-address | Done in this commit (decision 122; approval 5 used, see below) |
+| 3 | F2 (Medium): product limits count only authenticated requests; IPv6 /64 per-address | Done, `7eb66f6` (decision 122; approval 5 used, see below) |
 | 3 | F3 (Low): refresh and userinfo apply the organisation's MFA policy | Done, `984a10e` (decision 120, migration 015) |
 | 3 | F4 (Low): refreshed `amr`/`acr` reflect the factors still held | Done, `0fc949e` (decision 115, migration 014) |
 | 3 | F5 (Low): hosted/production refuses a superuser, table-owning or BYPASSRLS runtime role | Done, `a555a7b` (decision 114) |
 | 4 | CI checks: gitleaks and OSV-Scanner | In CI (decision 116), green in CI 50998940197: no leaks; OSV nothing High or Critical. OSV's deprecated `--output` flag replaced by `--output-file` in `047d6b3` |
 | 4 | CI checks: c8 | In CI (decision 117): baseline lines 96.73%, branches 87.64%. Gate from this commit (owner, B-9; decision 119): fails below 96.23% / 86.64%. CI 51268146648 measured 97.2% / 87.87% |
-| 4 | CI checks: ESLint (strict type-checked), knip | Set up in `035ce9c`. ESLint: service code, `packages/core`, demo and scripts clean in `047d6b3` (377 fixed, 19 per-line disables with reasons; decision 118) and checked in CI from `047d6b3` (step "Code rules"); 1,151 findings left, all in test files, waiting for the owner; they join the CI step when fixed. knip: left `revokeSession` (unused until F1) and six exports in two test helpers (test files); a CI step once those are settled. Test files approved (approval 7); then ESLint and knip become CI steps over all code |
+| 4 | CI checks: ESLint (strict type-checked), knip | Service code, `packages/core`, demo and scripts clean in `047d6b3` and checked in CI (step "Code rules"; decision 118). Test files (approval 7), in separate commits with both suites before and after, no assertion value or text changed: (A) this commit, the node:test exception (`test()`, `describe()` and their hooks only, test files only) and ESLint's own fixes, 1,214 findings to 559; (B) next, the rest by hand; then the six unused test-helper exports; then ESLint and knip as CI steps over all code (closes B-8) |
 | 4 | CI checks: Semgrep CE, Playwright (Chromium, Firefox) | Approved by the owner (approvals 8 and 9); not yet built |
 | 5 | `docs/STAGE-4A-AUDIT.md` | Done, `39fb4f1` |
 
@@ -69,9 +69,7 @@ the report before Phase 1. Do not start Phase 1 before the owner answers that re
 
 None in the tree after this commit. `docs/prompts/` and `docs/stage-4a-prompt.md` are the owner's
 and are never committed. F3 is committed (decision 120); its recovered commands stay outside the
-repository until Phase 0 is reported. F1 is `8191466`; F2 is committed in this commit (decision
-122). Local branch `park/f2-wip` holds F2 as it was before its mutants were run (working rule,
-approval 13); it is the same tree as this commit and can be deleted once this commit is pushed.
+repository until Phase 0 is reported. F1 is `8191466`, F2 `7eb66f6`.
 
 ## Waiting for the owner
 

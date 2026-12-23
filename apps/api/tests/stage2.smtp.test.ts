@@ -144,7 +144,7 @@ async function smtpStub(startTls?: { key: string; cert: string }): Promise<Stub>
     lines,
     close: () => new Promise<void>((resolve) => {
       for (const s of sockets) s.destroy();
-      server.close(() => resolve());
+      server.close(() => { resolve(); });
     }),
   };
 }

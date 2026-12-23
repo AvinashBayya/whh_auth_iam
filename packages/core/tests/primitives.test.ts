@@ -11,7 +11,7 @@ const k512 = Buffer.from("123456789012345678901234567890123456789012345678901234
 
 // RFC 4226 Appendix D
 ["755224", "287082", "359152", "969429", "338314", "254676", "287922", "162583", "399871", "520489"]
-  .forEach((e, i) => assert.equal(hotp(k1, i), e));
+  .forEach((e, i) => { assert.equal(hotp(k1, i), e); });
 
 // RFC 6238 Appendix B (all 3 algorithms, 8 digits)
 const v: Array<[number, string, string, string]> = [

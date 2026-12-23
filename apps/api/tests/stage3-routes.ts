@@ -56,8 +56,8 @@ export function routeTable(app: { printRoutes(opts: { commonPrefix: boolean }): 
   for (const line of app.printRoutes({ commonPrefix: false }).split("\n")) {
     const m = /^((?:[│ ] {3}|[├└]── )+)(\S+)(?: \(([A-Z, ]+)\))?$/.exec(line);
     if (!m) continue;
-    path.length = m[1]!.length / 4 - 1;
-    path.push(m[2]!);
+    path.length = m[1].length / 4 - 1;
+    path.push(m[2]);
     for (const method of (m[3] ?? "").split(", ")) if (method && method !== "HEAD") out.push(`${method} ${path.join("")}`);
   }
   return out.sort();

@@ -1517,8 +1517,8 @@ test("27. a scan of all test-run logs and all audit metadata finds no code, secr
   };
   const consoleApp = await buildApp({ config: cfgA, blocklist: shared.blocklist, dummyHash: shared.dummyHash, clock });
   const org = await createOrg(A, sentA, { slug: "scan-org", mfaRequired: false });
-  process.stdout.write = tap("out") as typeof process.stdout.write;
-  process.stderr.write = tap("err") as typeof process.stderr.write;
+  process.stdout.write = tap("out");
+  process.stderr.write = tap("err");
   try {
     const res = await consoleApp.inject({ method: "POST", url: `/t/${org.slug}/auth/password/forgot`, headers: json, payload: { email: org.ownerEmail } });
     assert.equal(res.statusCode, 202);

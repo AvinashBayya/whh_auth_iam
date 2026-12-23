@@ -382,7 +382,7 @@ test("r3-3: the warning email is sent after the answer, never delays it, and use
         return (send as (...a: unknown[]) => Promise<void>)(...args);
       };
     },
-  }) as Mailer;
+  });
   // The send timeout is a timer in the service. Here the test owns it: nothing sleeps.
   const expire: Array<() => void> = [];
   const timeout = (_ms: number) => {
@@ -405,7 +405,7 @@ test("r3-3: the warning email is sent after the answer, never delays it, and use
   //    mail server this request would never be answered; two seconds after the email was
   //    started the test gives up on it.)
   const mark = capturedLogs().length;
-  const gaveUp = firstCall.then(() => new Promise<"no answer">((resolve) => { setTimeout(() => resolve("no answer"), 2000).unref(); }));
+  const gaveUp = firstCall.then(() => new Promise<"no answer">((resolve) => { setTimeout(() => { resolve("no answer"); }, 2000).unref(); }));
   const first = await Promise.race([wrong(), gaveUp]);
   assert.notEqual(first, "no answer", "the answer must not wait for the mail server");
   expectError(first as Awaited<ReturnType<typeof wrong>>, 401, "mfa_verification_failed");
@@ -478,5 +478,5 @@ test("r3-4: wrong step-up codes do not count toward the account lock at all", as
   assert.equal(countAudit(await auditOf(org.tenantId), "auth.step_up", "failure", "replayed_code"), 1);
   assert.deepEqual(await counts(), [0, 0, null], "a replayed step-up code is not counted on the account either");
   assert.equal((await mfaLogin(S, org.slug, owner.email, owner.password, owner.secret)).scope, "full", "the account holder can still sign in");
-  void loginSession;
+  loginSession;
 });

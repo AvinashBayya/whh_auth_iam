@@ -27,7 +27,7 @@ test("H-1: more concurrent POST /invitations than pool connections all complete"
     const all = Promise.all(Array.from({ length: n }, (_, i) =>
       app.inject({ method: "POST", url: "/invitations", headers: authed(owner), payload: { email: `u${i}@pool.test`, role: "member" } })));
     let timer: NodeJS.Timeout | undefined;
-    const timedOut = new Promise<"timeout">((resolve) => { timer = setTimeout(() => resolve("timeout"), 20_000); });
+    const timedOut = new Promise<"timeout">((resolve) => { timer = setTimeout(() => { resolve("timeout"); }, 20_000); });
     const res = await Promise.race([all, timedOut]);
     clearTimeout(timer);
     if (res === "timeout") {

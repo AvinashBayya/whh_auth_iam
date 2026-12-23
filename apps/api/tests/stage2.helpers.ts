@@ -370,7 +370,7 @@ export function failAsDeadlockVictim(match: RegExp, times: number) {
     }
     return run();
   });
-  return { injected: (): number => injected, restore: (): void => tap.restore() };
+  return { injected: (): number => injected, restore: (): void => { tap.restore(); } };
 }
 
 /**

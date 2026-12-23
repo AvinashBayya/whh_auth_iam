@@ -184,7 +184,7 @@ test("r2-2a: the first wrong code after a correct password emails the user, at m
   await wrongCodes(A, org.slug, owner, 1);
   assert.equal(mailsTo(sentA, "password_known", owner.email), 2);
   assert.equal(countAudit(await auditOf(org.tenantId), "auth.password.exposed", "failure"), 2);
-  void s;
+  s;
 });
 
 test("r2-2b: a password reset lifts the block but leaves 3 attempts; only a completed second-factor sign-in clears the count", async () => {
@@ -317,7 +317,7 @@ test("r2-4: an unexpected error is logged with its class and kind, never its mes
   assert.equal(line.level, 50);
   assert.deepEqual(line.err, { name: "Error", code: "23505" });
   assert.equal(capturedLogs().slice(mark).includes(marker), false, "the message of the error is not in the log");
-  void org;
+  org;
 });
 
 // ---------- iam unlock-user ----------
@@ -383,5 +383,5 @@ test("unlock 2: iam unlock-user refuses hosted mode, unknown users and an accoun
   const operatorToken = tokenOf((await runRecoverOwner({ slug: org.slug }, local, clock)).resetLink);
   await assert.rejects(runUnlockUser({ slug: org.slug, email: owner.email }, local, clock), /recover-owner/);
   assert.equal((await resetPassword(A, org.slug, operatorToken, NEW_PW)).statusCode, 200);
-  void ALT_PW; void cookieFrom;
+  ALT_PW; cookieFrom;
 });
