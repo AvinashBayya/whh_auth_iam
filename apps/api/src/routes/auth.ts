@@ -16,6 +16,7 @@ export type AuthDeps = {
 export function authRoutes(deps: AuthDeps): FastifyPluginAsyncZod {
   const { config: cfg } = deps;
 
+  // eslint-disable-next-line @typescript-eslint/require-await -- Fastify's async plugin form; it only registers routes
   return async (app) => {
     app.post(
       "/t/:slug/auth/login",

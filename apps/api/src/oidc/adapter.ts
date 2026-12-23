@@ -91,7 +91,8 @@ export function makeAdapter(deps: AdapterDeps) {
       if (kind === "Interaction") {
         if (typeof stored.returnTo === "string") stored.returnTo = stored.returnTo.split(id).join(ID_PLACEHOLDER);
         if (stored.session && typeof stored.session === "object") {
-          const { cookie: _cookie, ...session } = stored.session as Record<string, unknown>;
+          const session = { ...(stored.session as Record<string, unknown>) };
+          delete session.cookie;
           stored.session = session;
         }
       }
@@ -125,8 +126,8 @@ export function makeAdapter(deps: AdapterDeps) {
       return { ...rec.payload, jti: `uid:${sha256(uid).toString("base64url")}` };
     }
 
-    async findByUserCode(): Promise<undefined> {
-      return undefined; // the device flow is off
+    findByUserCode(): Promise<undefined> {
+      return Promise.resolve(undefined); // the device flow is off
     }
 
     async consume(id: string): Promise<void> {

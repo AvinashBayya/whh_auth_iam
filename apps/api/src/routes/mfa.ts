@@ -20,6 +20,7 @@ export type MfaDeps = { config: AppConfig; mailer: FullMailer; dummyHash: string
 export function mfaRoutes(deps: MfaDeps): FastifyPluginAsyncZod {
   const { config: cfg, mailer, clock } = deps;
 
+  // eslint-disable-next-line @typescript-eslint/require-await -- Fastify's async plugin form; it only registers routes
   return async (app) => {
     // Status only. The secret is never returned by any GET.
     app.get("/me/mfa", async (req, reply) => {

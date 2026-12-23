@@ -34,7 +34,7 @@ export async function oidcRecordFindByUid(uidHash: Buffer): Promise<StoredRecord
 /** True for the one caller that consumed the record; false for every other. */
 export async function oidcRecordConsume(kind: string, idHash: Buffer): Promise<boolean> {
   const r = await pool.query<{ ok: boolean }>("SELECT oidc_record_consume($1, $2) AS ok", [kind, idHash]);
-  return r.rows[0]?.ok === true;
+  return r.rows.at(0)?.ok === true;
 }
 
 export async function oidcRecordDestroy(kind: string, idHash: Buffer): Promise<void> {
@@ -53,7 +53,7 @@ export async function oidcRecordRevokeGrant(grantHash: Buffer): Promise<void> {
 export async function oidcGrantOwner(grantHash: Buffer): Promise<{ tenantId: string; userId: string; sessionId: string } | undefined> {
   const r = await pool.query<{ tenant_id: string; user_id: string; session_id: string }>(
     "SELECT tenant_id, user_id, session_id FROM oidc_grant_owner($1)", [grantHash]);
-  const row = r.rows[0];
+  const row = r.rows.at(0);
   return row?.tenant_id && row.user_id && row.session_id
     ? { tenantId: row.tenant_id, userId: row.user_id, sessionId: row.session_id }
     : undefined;
@@ -74,7 +74,7 @@ export type SourceOwner = {
 export async function oidcSourceOwner(kind: "AuthorizationCode" | "AccessToken" | "RefreshToken", idHash: Buffer): Promise<SourceOwner | undefined> {
   const r = await pool.query<{ tenant_id: string | null; user_id: string | null; session_id: string | null; client_id: string | null; expired: boolean; live: boolean }>(
     "SELECT tenant_id, user_id, session_id, client_id, expired, live FROM oidc_source_owner($1, $2)", [kind, idHash]);
-  const row = r.rows[0];
+  const row = r.rows.at(0);
   return row?.tenant_id && row.user_id
     ? { tenantId: row.tenant_id, userId: row.user_id, sessionId: row.session_id, clientId: row.client_id, expired: row.expired, live: row.live }
     : undefined;

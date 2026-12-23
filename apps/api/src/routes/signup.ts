@@ -93,6 +93,7 @@ export function signupRoutes(deps: SignupDeps): FastifyPluginAsyncZod {
       },
     );
 
+    // eslint-disable-next-line @typescript-eslint/require-await -- Fastify's async plugin form; it only registers routes
     const verifyHandler = (mode: "hosted" | "local"): FastifyPluginAsyncZod => async (app) => {
       const path = mode === "hosted" ? "/t/:slug/signup/verify" : "/t/:slug/setup/verify";
       app.post(
@@ -126,14 +127,14 @@ export function signupRoutes(deps: SignupDeps): FastifyPluginAsyncZod {
                 const found = (await db.query<{ user_id: string }>(
                   "SELECT user_id FROM email_verification_tokens WHERE tenant_id = $1 AND token_hash = $2",
                   [tenant.id, tokenHash],
-                )).rows[0];
+                )).rows.at(0);
                 if (!found) {
                   throw invalidToken();
                 }
                 const user = (await db.query<{ email: string }>(
                   "SELECT email FROM users WHERE id = $1 AND tenant_id = $2 FOR NO KEY UPDATE",
                   [found.user_id, tenant.id],
-                )).rows[0];
+                )).rows.at(0);
                 // Read again under the lock: the token may have been used while this request waited.
                 const tok = (await db.query<{ id: string; user_id: string; expires_at: Date; used_at: Date | null }>(
                   `SELECT id, user_id, expires_at, used_at
@@ -141,7 +142,7 @@ export function signupRoutes(deps: SignupDeps): FastifyPluginAsyncZod {
                     WHERE tenant_id = $1 AND token_hash = $2 AND user_id = $3
                     FOR UPDATE`,
                   [tenant.id, tokenHash, found.user_id],
-                )).rows[0];
+                )).rows.at(0);
                 if (!user || !tok) {
                   throw invalidToken();
                 }
@@ -208,7 +209,7 @@ export function signupRoutes(deps: SignupDeps): FastifyPluginAsyncZod {
                   }
                   return null;
                 },
-                onAuditError: (event, err) => auditWriteFailed(req.log, event.action, err),
+                onAuditError: (event, err) => { auditWriteFailed(req.log, event.action, err); },
               },
             );
           } catch (err) {

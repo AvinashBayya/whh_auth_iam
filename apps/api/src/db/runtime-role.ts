@@ -23,5 +23,5 @@ export const roleProblems = (r: RoleFacts): string[] => [
 /** The check of the service's own role (DATABASE_URL), at startup. */
 export async function runtimeRoleProblems(): Promise<string[]> {
   const { rows: [r] } = await pool.query<RoleFacts>(ROLE_FACTS_SQL);
-  return roleProblems(r!);
+  return roleProblems(r); // one row: an aggregate without GROUP BY
 }

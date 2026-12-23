@@ -69,7 +69,7 @@ export const messages = {
   }),
   recoveryCodeUsed: (remaining: number): Message => ({
     subject: "A recovery code was used to sign in to your account",
-    text: `A recovery code was used to sign in to your account. You have ${remaining} recovery code${remaining === 1 ? "" : "s"} left.\n\n${CONTACT}`,
+    text: `A recovery code was used to sign in to your account. You have ${String(remaining)} recovery code${remaining === 1 ? "" : "s"} left.\n\n${CONTACT}`,
   }),
   passwordChanged: (): Message => ({
     subject: "Your password was changed",
@@ -119,6 +119,7 @@ export const messages = {
  *    and nothing else.
  */
 export function smtpTransportOptions(cfg: AppConfig) {
+  // eslint-disable-next-line @typescript-eslint/no-non-null-assertion -- loadConfig refuses EMAIL_PROVIDER=smtp without the SMTP settings
   const smtp = cfg.email.smtp!;
   const implicitTls = smtp.port === 465;
   return {
@@ -144,9 +145,9 @@ export function createMailer(cfg: AppConfig): FullMailer {
     // The console provider prints one-time links in development only, so a link never reaches
     // the logs of a test run, a staging server or production.
     const dev = cfg.nodeEnv === "development";
-    deliver = async (_to, m, kind, devLink) => {
-      if (!dev) return;
-      console.log(`[mail:console] ${kind}: ${devLink ?? m.subject}`);
+    deliver = (_to, m, kind, devLink) => {
+      if (dev) console.log(`[mail:console] ${kind}: ${devLink ?? m.subject}`);
+      return Promise.resolve();
     };
   }
 
@@ -197,7 +198,7 @@ export function completeMailer(m: Mailer & Partial<SecurityMailer>, onMissing: (
     const own = m[name];
     (filled as Record<string, unknown>)[name] = typeof own === "function"
       ? (own as (...a: unknown[]) => Promise<void>).bind(m)
-      : async () => { onMissing(name); };
+      : () => { onMissing(name); return Promise.resolve(); };
   }
   return {
     sendVerification: (...a) => m.sendVerification(...a),
@@ -214,8 +215,9 @@ type ErrorLog = { error: (obj: object, msg: string) => void };
  * the kind of email only: no address, no content.
  */
 export function notify(log: ErrorLog, kind: string, send: () => Promise<void>): void {
-  const failed = (err: unknown) =>
-    log.error({ event: "mail.send_failed", mail: kind, err: { name: (err as Error)?.name } }, "email could not be sent");
+  const failed = (err: unknown) => {
+    log.error({ event: "mail.send_failed", mail: kind, err: { name: (err as { name?: unknown } | null | undefined)?.name } }, "email could not be sent");
+  };
   try {
     void send().catch(failed);
   } catch (err) {

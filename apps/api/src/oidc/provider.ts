@@ -56,7 +56,7 @@ export function openSigningKeys(records: readonly SigningKeyRecord[], keys: AppC
       ciphertext: r.private_ciphertext, nonce: r.private_nonce,
     });
     const jwk = createPrivateKey({ key: der, format: "der", type: "pkcs8" }).export({ format: "jwk" });
-    return { ...jwk, kid: r.kid, alg: "RS256", use: "sig" } as JWK;
+    return { ...jwk, kid: r.kid, alg: "RS256", use: "sig" };
   });
 }
 
@@ -66,7 +66,7 @@ export function openSigningKeys(records: readonly SigningKeyRecord[], keys: AppC
  */
 function cookieKeys(keys: AppConfig["keys"]): Buffer[] {
   const versions = [keys.activeVersion, ...Object.keys(keys.byVersion).map(Number).filter((v) => v !== keys.activeVersion)];
-  return versions.map((v) => deriveKey(keys.byVersion[v]!, "oidc-cookies|v1"));
+  return versions.map((v) => deriveKey(keys.byVersion[v], "oidc-cookies|v1"));
 }
 
 const pageHeaders = (ctx: KoaContextWithOIDC): void => {
@@ -74,14 +74,14 @@ const pageHeaders = (ctx: KoaContextWithOIDC): void => {
 };
 
 /** The plain error page (section 5.6): a title and one sentence, no link built from the request. */
-async function renderError(ctx: KoaContextWithOIDC, out: ErrorOut): Promise<void> {
+function renderError(ctx: KoaContextWithOIDC, out: ErrorOut): void {
   pageHeaders(ctx);
   ctx.type = "html";
   const sentence = typeof out.error_description === "string" && out.error_description ? out.error_description : "The request could not be completed.";
   ctx.body = errorPage("Sign-in error", sentence);
 }
 
-async function logoutSource(ctx: KoaContextWithOIDC, form: string): Promise<void> {
+function logoutSource(ctx: KoaContextWithOIDC, form: string): void {
   pageHeaders(ctx);
   ctx.type = "html";
   const name = ctx.oidc.client?.clientName;
@@ -89,16 +89,14 @@ async function logoutSource(ctx: KoaContextWithOIDC, form: string): Promise<void
   ctx.body = renderPage("Sign out", `<p>${question}</p>\n${form}\n<button type="submit" form="op.logoutForm" name="logout" value="yes">Sign out</button>`);
 }
 
-async function postLogoutSuccessSource(ctx: KoaContextWithOIDC): Promise<void> {
+function postLogoutSuccessSource(ctx: KoaContextWithOIDC): void {
   pageHeaders(ctx);
   ctx.type = "html";
   ctx.body = renderPage("Signed out", "<p>You are signed out.</p>");
 }
 
 /** The library may never fetch anything (rule 15). Nothing it could fetch is configured either. */
-const refuseFetch = async (): Promise<Response> => {
-  throw new Error("outbound requests are refused");
-};
+const refuseFetch = (): Promise<Response> => Promise.reject(new Error("outbound requests are refused"));
 
 /**
  * Whether this authorization asks for a second factor (section 2.6): the application has
@@ -107,6 +105,12 @@ const refuseFetch = async (): Promise<Response> => {
 export async function wantsSecondFactor(clientId: string, acrValues: unknown): Promise<boolean> {
   if (typeof acrValues === "string" && acrValues.split(" ").includes(ACR_MFA)) return true;
   return (await findApplicationByKey(clientId))?.require_mfa === true;
+}
+
+/** The product of an authorization request. */
+function clientIdOf(ctx: KoaContextWithOIDC): string {
+  // eslint-disable-next-line @typescript-eslint/no-non-null-assertion -- the library has found the product before its policy runs
+  return ctx.oidc.client!.clientId;
 }
 
 /**
@@ -118,6 +122,7 @@ export async function wantsSecondFactor(clientId: string, acrValues: unknown): P
 function policy() {
   const { base, Check } = interactionPolicy;
   const p = base();
+  // eslint-disable-next-line @typescript-eslint/no-non-null-assertion -- the library's base policy always has its login prompt
   const login = p.get("login")!;
   // Conditions 1 to 5: the session cookie names a usable service session of the same user, who is
   // not locked. An enroll_only session is left to the next check.
@@ -135,7 +140,7 @@ function policy() {
     const accountId = ctx.oidc.session?.accountId;
     if (!accountId || !s || s.userId !== accountId) return Check.NO_NEED_TO_PROMPT;
     if (s.scope === "enroll_only") return Check.REQUEST_PROMPT;
-    if (!s.mfa && (await wantsSecondFactor(ctx.oidc.client!.clientId, ctx.oidc.params?.acr_values))) return Check.REQUEST_PROMPT;
+    if (!s.mfa && (await wantsSecondFactor(clientIdOf(ctx), ctx.oidc.params?.acr_values))) return Check.REQUEST_PROMPT;
     return Check.NO_NEED_TO_PROMPT;
   }));
   // Conditions 7 and 8: the organisation has the application and the user holds one of its role
@@ -144,7 +149,7 @@ function policy() {
     const s = currentOidcContext()?.productSession;
     const accountId = ctx.oidc.session?.accountId;
     if (!accountId || !s || s.userId !== accountId) return Check.NO_NEED_TO_PROMPT;
-    const access = await applicationAccess(s.tenantId, s.userId, ctx.oidc.client!.clientId);
+    const access = await applicationAccess(s.tenantId, s.userId, clientIdOf(ctx));
     return access.ok ? Check.NO_NEED_TO_PROMPT : Check.REQUEST_PROMPT;
   }));
   return p;
@@ -232,7 +237,7 @@ export function createProvider({ config, signingKeys }: CreateProviderOptions): 
       webMessageResponseMode: off,
       externalSigningSupport: off,
       attestClientAuth: off,
-    } as Configuration["features"],
+    },
   };
 
   const provider = new Provider(config.origins.app, configuration);
@@ -259,15 +264,17 @@ export function createProvider({ config, signingKeys }: CreateProviderOptions): 
   provider.use(async (ctx, next) => {
     await next();
     if (ctx.method !== "GET" || ctx.status !== 200 || typeof ctx.body !== "string") return;
-    const logout = ctx.path === OIDC_PATHS.end_session && !ctx.oidc?.session?.accountId;
+    const oidc = ctx.oidc as KoaContextWithOIDC["oidc"] | undefined;
+    const logout = ctx.path === OIDC_PATHS.end_session && !oidc?.session?.accountId;
     const otherPerson = ctx.path.startsWith(`${OIDC_PATHS.authorization}/`);
     if (!logout && !otherPerson) return;
-    const secret = (ctx.oidc?.session?.state as { secret?: unknown } | undefined)?.secret;
-    const action = ctx.oidc!.urlFor("end_session_confirm");
+    const secret = (oidc?.session?.state as { secret?: unknown } | undefined)?.secret;
+    // eslint-disable-next-line @typescript-eslint/no-non-null-assertion -- both paths are the library's own, which make ctx.oidc first
+    const action = oidc!.urlFor("end_session_confirm");
     if (typeof secret !== "string" || !ctx.body.includes(`action="${action}"`)) return;
     const form = `<form id="op.logoutForm" method="post" action="${escapeHtml(action)}"><input type="hidden" name="xsrf" value="${escapeHtml(secret)}"/></form>`;
     if (logout) {
-      await logoutSource(ctx as KoaContextWithOIDC, form);
+      logoutSource(ctx as KoaContextWithOIDC, form);
       return;
     }
     pageHeaders(ctx as KoaContextWithOIDC);

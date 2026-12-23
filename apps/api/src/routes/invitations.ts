@@ -50,6 +50,7 @@ const isDuplicateUserEmail = (err: unknown): boolean => {
 export function invitationRoutes(deps: InvitationDeps): FastifyPluginAsyncZod {
   const { config: cfg, mailer, blocklist, clock } = deps;
 
+  // eslint-disable-next-line @typescript-eslint/require-await -- Fastify's async plugin form; it only registers routes
   return async (app) => {
     app.post(
       "/invitations",
@@ -274,7 +275,7 @@ export function invitationRoutes(deps: InvitationDeps): FastifyPluginAsyncZod {
                 FOR UPDATE`,
               [tenant.id, tokenHash],
             );
-            const inv = invRes.rows[0];
+            const inv = invRes.rows.at(0);
             if (!inv || inv.accepted_at !== null || inv.expires_at.getTime() <= clock().getTime()) {
               throw invalidToken();
             }
@@ -337,7 +338,7 @@ export function invitationRoutes(deps: InvitationDeps): FastifyPluginAsyncZod {
                   outcome: "failure", ip, userAgent: ua, metadata: { reason: "already_member" },
                 }
               : null,
-            onAuditError: (event, err) => auditWriteFailed(req.log, event.action, err),
+            onAuditError: (event, err) => { auditWriteFailed(req.log, event.action, err); },
           });
         } catch (err) {
           if (err instanceof AlreadyMember) throw alreadyMember();

@@ -22,8 +22,9 @@ export type MfaAuthDeps = { config: AppConfig; mailer: FullMailer; clock: Clock 
 const STEP_UP_MAX_FAILURES = 5;
 
 export function mfaAuthRoutes(deps: MfaAuthDeps): FastifyPluginAsyncZod {
-  const { config: cfg, mailer, clock } = deps;
+  const { config: cfg, clock } = deps;
 
+  // eslint-disable-next-line @typescript-eslint/require-await -- Fastify's async plugin form; it only registers routes
   return async (app) => {
     app.post(
       "/t/:slug/auth/mfa/verify",
@@ -89,7 +90,7 @@ export function mfaAuthRoutes(deps: MfaAuthDeps): FastifyPluginAsyncZod {
                       WHERE id = $1 AND tenant_id = $2 RETURNING step_up_failures`,
                     [ctx.sessionId, ctx.tenantId],
                   );
-                  if ((counted.rows[0]?.step_up_failures ?? 0) >= STEP_UP_MAX_FAILURES) {
+                  if ((counted.rows.at(0)?.step_up_failures ?? 0) >= STEP_UP_MAX_FAILURES) {
                     await db.query(
                       "UPDATE sessions SET revoked_at = now(), revoked_reason = 'step_up_failures' WHERE id = $1 AND tenant_id = $2",
                       [ctx.sessionId, ctx.tenantId],

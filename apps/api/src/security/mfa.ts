@@ -68,7 +68,7 @@ export async function loadConfirmedEnrollment(db: PoolClient, owner: Owner): Pro
       WHERE tenant_id = $1 AND user_id = $2 AND type = 'totp' AND confirmed_at IS NOT NULL`,
     [owner.tenantId, owner.userId],
   );
-  return r.rows[0] ?? null;
+  return r.rows.at(0) ?? null;
 }
 
 /**

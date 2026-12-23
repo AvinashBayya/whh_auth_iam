@@ -13,6 +13,7 @@
 import { Readable } from "node:stream";
 import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
 import type Provider from "oidc-provider";
+import type { KoaContextWithOIDC } from "oidc-provider";
 import type { AppConfig } from "../../../../packages/core/src/config.ts";
 import { rateLimitHit, rateLimitReached } from "../db/tenant-db.ts";
 import { requireAllowedOrigin, sha256Hex } from "../http/guards.ts";
@@ -44,7 +45,7 @@ const OIDC_ROUTES: ReadonlyArray<readonly ["GET" | "POST" | "OPTIONS", string]> 
 
 /** Paths whose cross-origin answers are the library's (section 4), not the service's CORS hook. */
 export const isOidcPath = (url: string): boolean => {
-  const path = url.split("?", 1)[0]!;
+  const path = url.split("?", 1)[0];
   return path === DISCOVERY_PATH || path === "/oidc" || path.startsWith("/oidc/");
 };
 
@@ -152,9 +153,10 @@ export function oidcRoutes({ config: cfg, provider, clock }: OidcRoutesOptions) 
     // and ended its session: logout=yes and a redirect. Only a session of the person the library
     // signed out is ended (decision 103): when someone else has just signed in on the pages, the
     // library signs the earlier person out, and the new person's session stays.
-    const accountId = ctx.oidc?.session?.accountId;
-    if (ctx.method === "POST" && ctx.path === `${OIDC_PATHS.end_session}/confirm` && ctx.status === 303 && ctx.oidc?.params?.logout) {
-      const application = ctx.oidc.client?.clientId ?? null;
+    const oidc = ctx.oidc as KoaContextWithOIDC["oidc"] | undefined; // unset when the library failed before it made it
+    const accountId = oidc?.session?.accountId;
+    if (ctx.method === "POST" && ctx.path === `${OIDC_PATHS.end_session}/confirm` && ctx.status === 303 && oidc?.params?.logout) {
+      const application = oidc.client?.clientId ?? null;
       const ended = accountId !== undefined && await endServiceSession(parseCookie(ctx.get("cookie") || undefined, cfg.session.cookieName), accountId, {
         application,
         ip: ctx.ip || null,
@@ -182,7 +184,7 @@ export function oidcRoutes({ config: cfg, provider, clock }: OidcRoutesOptions) 
 
   /** Section 2.10. Returns true when the request was refused (written to the log: no organisation is known yet). */
   async function limited(req: FastifyRequest, reply: FastifyReply, route: string): Promise<boolean> {
-    const ip = sha256Hex(req.ip ?? "unknown");
+    const ip = sha256Hex(req.ip || "unknown");
     if (route === `GET ${OIDC_PATHS.authorization}`) {
       const clientId = clientIdOfQuery(req);
       const refused = () => { protocolLog(req.log, "oidc.authorize", "failure", "rate_limited", clientId, req.ip); pageTooMany(reply); return true; };
@@ -210,11 +212,12 @@ export function oidcRoutes({ config: cfg, provider, clock }: OidcRoutesOptions) 
     return false;
   }
 
+  // eslint-disable-next-line @typescript-eslint/require-await -- Fastify's async plugin form; it only registers routes
   return async function routes(app: FastifyInstance): Promise<void> {
     // The library reads form bodies itself. Here any body is read as bytes, within the service's
     // body limit, and handed on unchanged.
     app.removeAllContentTypeParsers();
-    app.addContentTypeParser("*", { parseAs: "buffer" }, (_req, body, done) => done(null, body));
+    app.addContentTypeParser("*", { parseAs: "buffer" }, (_req, body, done) => { done(null, body); });
 
     for (const [method, url] of OIDC_ROUTES) {
       const route = `${method} ${url}`;
@@ -238,7 +241,7 @@ export function oidcRoutes({ config: cfg, provider, clock }: OidcRoutesOptions) 
 
           const raw = reply.raw;
           for (const [name, value] of Object.entries(reply.getHeaders())) {
-            if (value !== undefined) raw.setHeader(name, value as string | number | readonly string[]);
+            if (value !== undefined) raw.setHeader(name, value);
           }
           // The service session named by the session cookie: the interaction policy checks it, and
           // a library session or grant saved in this request belongs to it while it is usable.

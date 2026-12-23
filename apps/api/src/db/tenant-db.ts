@@ -131,7 +131,7 @@ export async function recordAudit(tenantId: string, event: AuditEvent): Promise<
  * caller is still within the limit. Bucket keys must contain hashes, never raw emails.
  */
 export async function rateLimitHit(bucketKey: string, windowSeconds: number, max: number): Promise<boolean> {
-  const r = await pool.query("SELECT rate_limit_hit($1, $2, $3) AS ok", [bucketKey, windowSeconds, max]);
+  const r = await pool.query<{ ok: boolean | null }>("SELECT rate_limit_hit($1, $2, $3) AS ok", [bucketKey, windowSeconds, max]);
   return r.rows[0].ok === true;
 }
 
@@ -141,10 +141,10 @@ export async function rateLimitHit(bucketKey: string, windowSeconds: number, max
  * 2.10, failed client authentication); the failures themselves are counted with rateLimitHit().
  */
 export async function rateLimitReached(bucketKey: string, windowSeconds: number, max: number): Promise<boolean> {
-  const r = await pool.query(
+  const r = await pool.query<{ reached: boolean }>(
     "SELECT EXISTS (SELECT 1 FROM rate_limits WHERE bucket_key = $1 AND window_start + make_interval(secs => $2) > now() AND hits >= $3) AS reached",
     [bucketKey, windowSeconds, max]);
-  return r.rows[0].reached === true;
+  return r.rows[0].reached;
 }
 
 export type TenantSummary = {
@@ -160,13 +160,13 @@ export async function findTenantBySlug(slug: string): Promise<TenantSummary | nu
     "SELECT id, slug, name, status FROM tenants WHERE slug = $1",
     [slug],
   );
-  return r.rows[0] ?? null;
+  return r.rows.at(0) ?? null;
 }
 
 /** Used by local-mode CLI bootstrap to ensure at most one organisation exists. */
 export async function hasAnyTenant(): Promise<boolean> {
   const r = await pool.query<{ exists: boolean }>("SELECT EXISTS (SELECT 1 FROM tenants) AS exists");
-  return r.rows[0]?.exists === true;
+  return r.rows.at(0)?.exists === true;
 }
 
 /**

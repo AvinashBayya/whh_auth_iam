@@ -43,7 +43,7 @@ async function prune(db: OperatorDb): Promise<Record<string, number>> {
   for (const [table, sql] of GLOBAL) counts[table] = (await db.query(sql)).rowCount ?? 0;
   for (const [table] of PER_TENANT) counts[table] = 0;
   await forEachTenant(db, async () => {
-    for (const [table, sql] of PER_TENANT) counts[table]! += (await db.query(sql)).rowCount ?? 0;
+    for (const [table, sql] of PER_TENANT) counts[table] += (await db.query(sql)).rowCount ?? 0;
   });
   return counts;
 }
@@ -55,7 +55,7 @@ export async function runPruneCommand(argv: string[], cfg: AppConfig): Promise<s
     const counts = await prune(db);
     const total = Object.values(counts).reduce((a, b) => a + b, 0);
     return {
-      lines: [`Pruned ${total} rows: ${Object.entries(counts).map(([t, n]) => `${t} ${n}`).join(", ")}.`],
+      lines: [`Pruned ${String(total)} rows: ${Object.entries(counts).map(([t, n]) => `${t} ${String(n)}`).join(", ")}.`],
       event: { action: "platform.prune", resourceType: "database", metadata: { counts } },
     };
   });

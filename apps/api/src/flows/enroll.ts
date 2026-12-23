@@ -117,7 +117,7 @@ export async function confirmTotpEnrollment(req: FastifyRequest, deps: EnrollDep
             WHERE tenant_id = $1 AND user_id = $2 AND type = 'totp'
             FOR UPDATE`,
           [ctx.tenantId, ctx.userId],
-        )).rows[0];
+        )).rows.at(0);
         if (!pending || pending.expires_at.getTime() <= now.getTime()) throw failure("not_pending");
 
         const secret = openTotpSecret(cfg.keys, ctx, PURPOSE_PENDING, pending);

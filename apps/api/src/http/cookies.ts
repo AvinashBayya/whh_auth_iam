@@ -22,7 +22,7 @@ export function clearCookieHeader(name: string): string {
 
 /** Holds the MFA challenge token between the password step and the second factor. */
 export function mfaCookieHeader(name: string, rawToken: string, maxAgeSeconds: number): string {
-  return `${name}=${rawToken}; HttpOnly; Secure; SameSite=Lax; Path=/; Max-Age=${Math.max(1, Math.floor(maxAgeSeconds))}`;
+  return `${name}=${rawToken}; HttpOnly; Secure; SameSite=Lax; Path=/; Max-Age=${String(Math.max(1, Math.floor(maxAgeSeconds)))}`;
 }
 
 export function computeCsrfToken(csrfSecret: Buffer, sessionId: string): string {

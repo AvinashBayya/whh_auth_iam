@@ -13,7 +13,7 @@ export async function loadPolicy(db: PoolClient, tenantId: string, cfg: AppConfi
     [tenantId],
   );
   // No policy row: fall back to the strictest reading.
-  return r.rows[0] ?? {
+  return r.rows.at(0) ?? {
     mfa_required: true,
     session_idle_seconds: cfg.session.idleSeconds,
     session_absolute_seconds: cfg.session.absoluteSeconds,

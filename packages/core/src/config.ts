@@ -113,79 +113,88 @@ function trustedProxyProblem(entry: string): string | null {
   const notAddress = "contains an entry that is not an IP address or a CIDR range";
   const m = /^([0-9A-Fa-f:.]+)(?:\/(0|[1-9][0-9]{0,2}))?$/.exec(entry);
   if (!m) return notAddress;
-  const family = isIP(m[1]!);
+  const family = isIP(m[1]);
   if (family !== 4 && family !== 6) return notAddress;
   const bits = family === 4 ? 32 : 128;
-  const prefix = m[2] === undefined ? bits : Number(m[2]);
+  const prefixText = m.at(2); // the group is optional: undefined when there is no "/"
+  const prefix = prefixText === undefined ? bits : Number(prefixText);
   if (prefix > bits) return notAddress;
-  if (family === 6 && IPV4_MAPPED.check(m[1]!, "ipv6")) return "must give IPv4 proxies as IPv4, not as IPv4-mapped IPv6";
-  if (prefix < MIN_PROXY_PREFIX[family]) return `contains a range that is too wide (the shortest prefix allowed is /${MIN_PROXY_PREFIX[4]} for IPv4 and /${MIN_PROXY_PREFIX[6]} for IPv6)`;
+  if (family === 6 && IPV4_MAPPED.check(m[1], "ipv6")) return "must give IPv4 proxies as IPv4, not as IPv4-mapped IPv6";
+  if (prefix < MIN_PROXY_PREFIX[family]) {
+    return `contains a range that is too wide (the shortest prefix allowed is /${String(MIN_PROXY_PREFIX[4])} for IPv4 and /${String(MIN_PROXY_PREFIX[6])} for IPv6)`;
+  }
   return null;
 }
 
+/**
+ * A required setting's value. Every reader records a problem whenever it gives no value for a
+ * required setting, and loadConfig throws on any problem before it builds the result, so this
+ * never throws; it checks that instead of assuming it.
+ */
+function must<T>(v: T | undefined): T {
+  if (v === undefined) throw new Error("a configuration reader gave no value but recorded no problem");
+  return v;
+}
+
 function makeReader(env: Record<string, string | undefined>, problems: string[]) {
-  const raw = (k: string): string | undefined => (env[k] === undefined || env[k] === "" ? undefined : String(env[k]));
-  const bad = (k: string, why: string): undefined => {
+  const raw = (k: string): string | undefined => (env[k] === undefined || env[k] === "" ? undefined : env[k]);
+  // Records a problem. The readers below return undefined after it; once any problem is recorded,
+  // loadConfig throws before it uses a value.
+  const bad = (k: string, why: string): void => {
     problems.push(`${k} ${why}`);
-    return undefined;
+  };
+  /** Returns `def` (or undefined) when `k` is not set, and records that a required one is missing. */
+  const unset = <T>(k: string, def: T | undefined, required: boolean): T | undefined => {
+    if (def === undefined && required) bad(k, "is required");
+    return def;
   };
   return {
     has: (k: string): boolean => raw(k) !== undefined,
     str(k: string, { def, required = true, pattern, max = 2048 }: { def?: string; required?: boolean; pattern?: RegExp; max?: number } = {}): string | undefined {
       const v = raw(k);
-      if (v === undefined) return def !== undefined ? def : (required ? bad(k, "is required") : undefined);
-      if (v.length > max) return bad(k, "is too long");
-      if (pattern && !pattern.test(v)) return bad(k, "has an invalid format");
+      if (v === undefined) return unset(k, def, required);
+      if (v.length > max) { bad(k, "is too long"); return undefined; }
+      if (pattern && !pattern.test(v)) { bad(k, "has an invalid format"); return undefined; }
       return v;
     },
-    int(k: string, { min, max, def, required = false }: { min?: number; max?: number; def?: number; required?: boolean } = {}): number | undefined {
+    int(k: string, { min, max, def, required = false }: { min: number; max: number; def?: number; required?: boolean }): number | undefined {
       const v = raw(k);
-      if (v === undefined) return def !== undefined ? def : (required ? bad(k, "is required") : undefined);
-      if (!/^-?\d+$/.test(v)) return bad(k, "must be an integer");
+      if (v === undefined) return unset(k, def, required);
       const n = Number(v);
-      if (!Number.isSafeInteger(n) || (min !== undefined && n < min) || (max !== undefined && n > max)) {
-        return bad(k, `must be an integer between ${min} and ${max}`);
-      }
+      if (!/^-?\d+$/.test(v)) { bad(k, "must be an integer"); return undefined; }
+      if (!Number.isSafeInteger(n) || n < min || n > max) { bad(k, `must be an integer between ${String(min)} and ${String(max)}`); return undefined; }
       return n;
     },
     oneOf<const T extends readonly string[]>(k: string, values: T, { def }: { def?: T[number] } = {}): T[number] | undefined {
       const v = raw(k);
-      if (v === undefined) return def !== undefined ? def : bad(k, "is required");
-      return (values as readonly string[]).includes(v) ? (v as T[number]) : bad(k, `must be one of: ${values.join(", ")}`);
+      if (v === undefined) return unset(k, def, true);
+      const found = values.find((x) => x === v);
+      if (found === undefined) bad(k, `must be one of: ${values.join(", ")}`);
+      return found;
     },
     url(k: string, { protocols, required = true }: { protocols?: string[]; required?: boolean } = {}): URL | undefined {
       const v = raw(k);
-      if (v === undefined) return required ? bad(k, "is required") : undefined;
-      try {
-        const u = new URL(v);
-        if (protocols && !protocols.includes(u.protocol)) return bad(k, `must use ${protocols.join(" or ")}`);
-        return u;
-      } catch {
-        return bad(k, "must be a valid URL");
-      }
+      if (v === undefined) return unset<URL>(k, undefined, required);
+      const u = URL.parse(v);
+      if (!u) { bad(k, "must be a valid URL"); return undefined; }
+      if (protocols && !protocols.includes(u.protocol)) { bad(k, `must use ${protocols.join(" or ")}`); return undefined; }
+      return u;
     },
     origin(k: string, { required = true }: { required?: boolean } = {}): string | undefined {
       const u = this.url(k, { protocols: ["http:", "https:"], required });
       if (!u) return undefined;
-      if (u.pathname !== "/" || u.search || u.hash || u.username) return bad(k, "must be an origin only (scheme://host[:port])");
+      if (u.pathname !== "/" || u.search || u.hash || u.username) { bad(k, "must be an origin only (scheme://host[:port])"); return undefined; }
       return u.origin;
     },
     originList(k: string): string[] | undefined {
       const v = raw(k);
-      if (v === undefined) return bad(k, "is required");
+      if (v === undefined) return unset<string[]>(k, undefined, true);
       const out: string[] = [];
       for (const part of v.split(",").map((s) => s.trim()).filter(Boolean)) {
-        if (part === "*") {
-          bad(k, "must not contain a wildcard");
-          continue;
-        }
-        try {
-          const u = new URL(part);
-          if (u.pathname !== "/" || u.search) throw 0;
-          out.push(u.origin);
-        } catch {
-          bad(k, "contains an invalid origin");
-        }
+        const u = URL.parse(part);
+        if (part === "*") bad(k, "must not contain a wildcard");
+        else if (!u || u.pathname !== "/" || u.search) bad(k, "contains an invalid origin");
+        else out.push(u.origin);
       }
       return out;
     },
@@ -193,7 +202,7 @@ function makeReader(env: Record<string, string | undefined>, problems: string[])
     proxyList(k: string): string[] {
       const parts = (raw(k) ?? "").split(",").map((s) => s.trim()).filter(Boolean);
       if (parts.length > MAX_TRUSTED_PROXIES) {
-        bad(k, `must list at most ${MAX_TRUSTED_PROXIES} addresses or ranges`);
+        bad(k, `must list at most ${String(MAX_TRUSTED_PROXIES)} addresses or ranges`);
         return [];
       }
       const whys = new Set(parts.map(trustedProxyProblem).filter((w): w is string => w !== null));
@@ -203,13 +212,13 @@ function makeReader(env: Record<string, string | undefined>, problems: string[])
     // 32 random bytes, base64 / base64url
     key32(k: string, { required = true }: { required?: boolean } = {}): Buffer | undefined {
       const v = raw(k);
-      if (v === undefined) return required ? bad(k, "is required") : undefined;
-      if (!/^[A-Za-z0-9+/_-]+={0,2}$/.test(v)) return bad(k, "must be base64 encoded");
+      if (v === undefined) return unset<Buffer>(k, undefined, required);
+      if (!/^[A-Za-z0-9+/_-]+={0,2}$/.test(v)) { bad(k, "must be base64 encoded"); return undefined; }
       const b = Buffer.from(v.replace(/-/g, "+").replace(/_/g, "/"), "base64");
       // A real random key can contain "xxx" by chance, so the placeholder check applies only to
       // values that are not 32 bytes anyway; it just picks the more helpful message.
-      if (b.length !== 32) return bad(k, PLACEHOLDER.test(v) ? "looks like a placeholder value" : "must decode to exactly 32 bytes");
-      if (b.every((x) => x === b[0])) return bad(k, "has no entropy (all bytes identical)");
+      if (b.length !== 32) { bad(k, PLACEHOLDER.test(v) ? "looks like a placeholder value" : "must decode to exactly 32 bytes"); return undefined; }
+      if (b.every((x) => x === b[0])) { bad(k, "has no entropy (all bytes identical)"); return undefined; }
       return b;
     },
   };
@@ -294,7 +303,7 @@ export function loadConfig(env: Record<string, string | undefined> = process.env
     }
   }
   const activeVersion = r.int("ACTIVE_KEY_VERSION", { min: 1, max: 100000, required: true });
-  if (activeVersion !== undefined && !byVersion[activeVersion]) problems.push("ACTIVE_KEY_VERSION has no matching MASTER_KEY_V<n> variable");
+  if (activeVersion !== undefined && !(activeVersion in byVersion)) problems.push("ACTIVE_KEY_VERSION has no matching MASTER_KEY_V<n> variable");
   if (!Object.keys(byVersion).length && !problems.some((p) => p.startsWith("MASTER_KEY"))) {
     problems.push("at least one MASTER_KEY_V<n> is required");
   }
@@ -309,7 +318,8 @@ export function loadConfig(env: Record<string, string | undefined> = process.env
     t: r.int("ARGON2_T", { min: 1, max: 20, def: 2 }),
     p: r.int("ARGON2_P", { min: 1, max: 16, def: 1 }),
   };
-  if (argon.m && argon.t && !ARGON2_OK.some(([m, t]) => argon.m! >= m && argon.t! >= t)) {
+  const { m: argonM, t: argonT } = argon;
+  if (argonM && argonT && !ARGON2_OK.some(([m, t]) => argonM >= m && argonT >= t)) {
     problems.push("ARGON2_M/ARGON2_T are below the OWASP minimum Argon2id configurations (e.g. m=19456,t=2,p=1)");
   }
 
@@ -425,43 +435,43 @@ export function loadConfig(env: Record<string, string | undefined> = process.env
   if (problems.length) throw new ConfigError(problems);
 
   return Object.freeze({
-    nodeEnv: nodeEnv!,
+    nodeEnv: must(nodeEnv),
     strict,
-    deploymentMode: deploymentMode!,
-    port: port!,
-    logLevel: logLevel!,
-    origins: { app: appOrigin!, web: webOrigin!, authenticator: authenticatorOrigin, cors: corsOrigins! },
+    deploymentMode: must(deploymentMode),
+    port: must(port),
+    logLevel: must(logLevel),
+    origins: { app: must(appOrigin), web: must(webOrigin), authenticator: authenticatorOrigin, cors: must(corsOrigins) },
     trustedProxies: Object.freeze(trustedProxies),
-    db: { appUrl: dbUrl!.toString(), migrationUrl: migUrl?.toString(), testUrl: testUrl?.toString(), poolMax: dbPoolMax! },
-    keys: { activeVersion: activeVersion!, byVersion, recoveryPepper: recoveryPepper!, csrfSecret: csrfSecret! },
-    argon2: { m: argon.m!, t: argon.t!, p: argon.p! },
+    db: { appUrl: must(dbUrl).toString(), migrationUrl: migUrl?.toString(), testUrl: testUrl?.toString(), poolMax: must(dbPoolMax) },
+    keys: { activeVersion: must(activeVersion), byVersion, recoveryPepper: must(recoveryPepper), csrfSecret: must(csrfSecret) },
+    argon2: { m: must(argon.m), t: must(argon.t), p: must(argon.p) },
     session: {
-      cookieName: session.cookieName!,
-      mfaCookieName: session.mfaCookieName!,
-      idleSeconds: session.idleSeconds!,
-      absoluteSeconds: session.absoluteSeconds!,
-      stepUpSeconds: session.stepUpSeconds!,
-      mfaChallengeTtlSeconds: session.mfaChallengeTtlSeconds!,
-      mfaChallengeMaxAttempts: session.mfaChallengeMaxAttempts!,
+      cookieName: must(session.cookieName),
+      mfaCookieName: must(session.mfaCookieName),
+      idleSeconds: must(session.idleSeconds),
+      absoluteSeconds: must(session.absoluteSeconds),
+      stepUpSeconds: must(session.stepUpSeconds),
+      mfaChallengeTtlSeconds: must(session.mfaChallengeTtlSeconds),
+      mfaChallengeMaxAttempts: must(session.mfaChallengeMaxAttempts),
     },
     rateLimits: {
-      loginFailsPerAccount: rateLimits.loginFailsPerAccount!,
-      loginWindowSeconds: rateLimits.loginWindowSeconds!,
-      loginPerIpPerMin: rateLimits.loginPerIpPerMin!,
-      resetPerEmailPerHour: rateLimits.resetPerEmailPerHour!,
-      resetPerIpPerHour: rateLimits.resetPerIpPerHour!,
-      mfaPerIpPerMin: rateLimits.mfaPerIpPerMin!,
-      mfaPerAccount: rateLimits.mfaPerAccount!,
-      signupPerIpPerHour: rateLimits.signupPerIpPerHour!,
-      invitesPerTenantPerHour: rateLimits.invitesPerTenantPerHour!,
-      oidcAuthorizePerIpPerMin: rateLimits.oidcAuthorizePerIpPerMin!,
-      oidcAuthorizePerClientPerMin: rateLimits.oidcAuthorizePerClientPerMin!,
-      oidcTokenPerIpPerMin: rateLimits.oidcTokenPerIpPerMin!,
-      oidcTokenPerClientPerMin: rateLimits.oidcTokenPerClientPerMin!,
-      oidcClientAuthFailsPerIp: rateLimits.oidcClientAuthFailsPerIp!,
+      loginFailsPerAccount: must(rateLimits.loginFailsPerAccount),
+      loginWindowSeconds: must(rateLimits.loginWindowSeconds),
+      loginPerIpPerMin: must(rateLimits.loginPerIpPerMin),
+      resetPerEmailPerHour: must(rateLimits.resetPerEmailPerHour),
+      resetPerIpPerHour: must(rateLimits.resetPerIpPerHour),
+      mfaPerIpPerMin: must(rateLimits.mfaPerIpPerMin),
+      mfaPerAccount: must(rateLimits.mfaPerAccount),
+      signupPerIpPerHour: must(rateLimits.signupPerIpPerHour),
+      invitesPerTenantPerHour: must(rateLimits.invitesPerTenantPerHour),
+      oidcAuthorizePerIpPerMin: must(rateLimits.oidcAuthorizePerIpPerMin),
+      oidcAuthorizePerClientPerMin: must(rateLimits.oidcAuthorizePerClientPerMin),
+      oidcTokenPerIpPerMin: must(rateLimits.oidcTokenPerIpPerMin),
+      oidcTokenPerClientPerMin: must(rateLimits.oidcTokenPerClientPerMin),
+      oidcClientAuthFailsPerIp: must(rateLimits.oidcClientAuthFailsPerIp),
     },
-    quotas: { users: quotas.users!, oidcApps: quotas.oidcApps! },
-    email: { provider: emailProvider!, from: emailFrom!, smtp },
+    quotas: { users: must(quotas.users), oidcApps: must(quotas.oidcApps) },
+    email: { provider: must(emailProvider), from: must(emailFrom), smtp },
     webauthn,
     passwordBlocklist: { path: blocklistPath, apiUrl: blocklistApi?.toString() },
     warnings,

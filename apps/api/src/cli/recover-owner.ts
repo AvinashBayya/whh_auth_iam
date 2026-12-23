@@ -80,7 +80,7 @@ export async function runRecoverOwner(
     } else if (owners.length === 0) {
       throw new Error("This organisation has no active owner.");
     } else {
-      throw new Error(`This organisation has ${owners.length} active owners. Say which one with --email.`);
+      throw new Error(`This organisation has ${String(owners.length)} active owners. Say which one with --email.`);
     }
 
     // The one user row this transaction locks, and its first lock (tenant-db.ts rule 6). Read

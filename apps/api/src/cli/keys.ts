@@ -29,7 +29,7 @@ async function makeKey(db: OperatorDb, cfg: AppConfig, state: "next" | "active")
   const publicJwk = { kty: jwk.kty, n: jwk.n, e: jwk.e, kid, alg: "RS256", use: "sig" };
   const der = privateKey.export({ format: "der", type: "pkcs8" });
   const sealed = sealFor({
-    masterKey: cfg.keys.byVersion[cfg.keys.activeVersion]!, keyVersion: cfg.keys.activeVersion,
+    masterKey: cfg.keys.byVersion[cfg.keys.activeVersion], keyVersion: cfg.keys.activeVersion,
     purpose: "signing-key", id, plaintext: der,
   });
   der.fill(0);
@@ -85,8 +85,8 @@ export async function runKeysCommand(argv: string[], cfg: AppConfig): Promise<st
       const newNext = await makeKey(db, cfg, "next");
       return {
         lines: [
-          `Rotated: ${next.kid} now signs; ${active.kid} is retired and published for ${RETIRED_PUBLISHED_HOURS} hours; ${newNext} is next. ` +
-          `Restart every running instance within ${RETIRED_PUBLISHED_HOURS - 1} hours: until it is restarted, an instance keeps signing with ${active.kid}.`,
+          `Rotated: ${next.kid} now signs; ${active.kid} is retired and published for ${String(RETIRED_PUBLISHED_HOURS)} hours; ${newNext} is next. ` +
+          `Restart every running instance within ${String(RETIRED_PUBLISHED_HOURS - 1)} hours: until it is restarted, an instance keeps signing with ${active.kid}.`,
         ],
         event: { action: "platform.key.rotate", resourceType: "signing_key", metadata: { old: active.kid, new: next.kid, next: newNext } },
       };

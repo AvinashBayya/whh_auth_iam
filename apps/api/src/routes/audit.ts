@@ -13,6 +13,7 @@ type EventRow = {
 
 export function auditRoutes(deps: { config: AppConfig }): FastifyPluginAsyncZod {
   const cfg = deps.config;
+  // eslint-disable-next-line @typescript-eslint/require-await -- Fastify's async plugin form; it only registers routes
   return async (app) => {
     app.get("/audit/events", { schema: { querystring: auditEventsQuerySchema } }, async (req, reply) => {
       const q = req.query;
@@ -34,7 +35,7 @@ export function auditRoutes(deps: { config: AppConfig }): FastifyPluginAsyncZod 
           [ctx.tenantId, q.after_seq, q.action ?? null, q.actor ?? null, q.since ?? null, q.until ?? null, q.limit],
         )).rows;
         const events = rows.map((r) => ({ ...r, seq: Number(r.seq) }));
-        return { events, next_after_seq: events.length === q.limit ? events.at(-1)!.seq : null };
+        return { events, next_after_seq: events.length === q.limit ? events[events.length - 1].seq : null };
       });
       return reply.status(200).send(payload);
     });

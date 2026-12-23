@@ -28,7 +28,7 @@ export function hotp(
   if (!ALG[algorithm]) throw new Error("Unsupported algorithm");
   if (![6, 7, 8].includes(digits)) throw new Error("Unsupported digits");
   if (!Number.isSafeInteger(counter) || counter < 0) throw new Error("Bad counter");
-  if (!secret || secret.length === 0) throw new Error("Secret is required");
+  if (secret.length === 0) throw new Error("Secret is required");
   const msg = Buffer.alloc(8);
   msg.writeBigUInt64BE(BigInt(counter));
   const h = createHmac(ALG[algorithm], secret).update(msg).digest();

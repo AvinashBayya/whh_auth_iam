@@ -16,7 +16,7 @@ export const pathSlugParamsSchema = z.strictObject({
 });
 
 export const uuidParamsSchema = z.strictObject({
-  id: z.string().uuid("must be a UUID"),
+  id: z.string().check(z.uuid("must be a UUID")),
 });
 
 export const emailSchema = z
@@ -24,7 +24,7 @@ export const emailSchema = z
   .trim()
   .min(1, "is required")
   .max(254, "must be at most 254 characters")
-  .email("must be an email address");
+  .check(z.email("must be an email address"));
 
 export const signupBodySchema = z.strictObject({
   org_name: z.string().trim().min(2, "must be 2 to 100 characters").max(100, "must be 2 to 100 characters"),
@@ -54,8 +54,8 @@ export const createInvitationBodySchema = z.strictObject({
 // Stage 3, contract section 6. The role keys themselves (the application's, no repeats) are
 // checked by the route after the permission, freshness, target and role-rule checks.
 export const userApplicationParamsSchema = z.strictObject({
-  id: z.string().uuid("must be a UUID"),
-  applicationId: z.string().uuid("must be a UUID"),
+  id: z.string().check(z.uuid("must be a UUID")),
+  applicationId: z.string().check(z.uuid("must be a UUID")),
 });
 
 export const setApplicationRolesBodySchema = z.strictObject({
@@ -65,16 +65,16 @@ export const setApplicationRolesBodySchema = z.strictObject({
 
 export const usersQuerySchema = z.object({
   limit: z.coerce.number().int().min(1).max(100).default(50),
-  after: z.string().uuid("must be a UUID").optional(),
+  after: z.string().check(z.uuid("must be a UUID")).optional(),
 });
 
 // Stage 3, section 7: GET /audit/events. Times are RFC 3339 with an offset (Z or +hh:mm).
-const rfc3339 = z.iso.datetime({ offset: true, message: "must be an RFC 3339 time with an offset" });
+const rfc3339 = z.iso.datetime({ offset: true, error: "must be an RFC 3339 time with an offset" });
 export const auditEventsQuerySchema = z.object({
   after_seq: z.coerce.number().int().min(0).max(Number.MAX_SAFE_INTEGER).default(0),
   limit: z.coerce.number().int().min(1).max(500).default(100),
   action: z.string().min(1).max(100).optional(),
-  actor: z.string().uuid("must be a UUID").optional(),
+  actor: z.string().check(z.uuid("must be a UUID")).optional(),
   since: rfc3339.optional(),
   until: rfc3339.optional(),
 });

@@ -3,7 +3,8 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { hash, parseOptions, verify, type Algorithm } from "@node-rs/argon2";
 
-const ARGON2ID: Algorithm = 2 as Algorithm;
+// eslint-disable-next-line @typescript-eslint/no-unsafe-enum-assignment -- @node-rs/argon2 declares Algorithm a const enum, which type stripping cannot read; 2 is its Argon2id
+const ARGON2ID: Algorithm = 2;
 const DEFAULT_BLOCKLIST_PATH = path.join(
   path.dirname(fileURLToPath(import.meta.url)),
   "..",

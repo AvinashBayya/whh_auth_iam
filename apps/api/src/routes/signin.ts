@@ -49,7 +49,7 @@ const GONE = "This sign-in has expired. Go back to the application and start aga
 const SCOPES = new Set(["openid", "profile", "email", "offline_access"]);
 
 /** Page fields: the first value of each, empty ones left out ("send exactly one of" stays exact). */
-function fields(req: FastifyRequest): Record<string, string> {
+function fields(req: FastifyRequest): Partial<Record<string, string>> {
   const body = req.body;
   if (!body || typeof body !== "object") return {};
   return Object.fromEntries(Object.entries(body as Record<string, unknown>).filter((e): e is [string, string] => typeof e[1] === "string" && e[1] !== ""));
@@ -57,6 +57,11 @@ function fields(req: FastifyRequest): Record<string, string> {
 
 export function signinRoutes(deps: SigninDeps) {
   const { config: cfg, provider, clock } = deps;
+  /** The library. Every route answers 503 before it gets here when there is none. */
+  const lib = (): Provider => {
+    if (!provider) throw new Error("the sign-in pages ran without the library");
+    return provider;
+  };
   const csrfFor = (uid: string): string => computeCsrfToken(cfg.keys.csrfSecret, `interaction:${uid}`);
   const formCsrf = (uid: string, submitted: unknown): FormCsrf => ({ bindTo: `interaction:${uid}`, submitted });
 
@@ -70,7 +75,7 @@ export function signinRoutes(deps: SigninDeps) {
   /** The interaction of this page: the library's _interaction cookie must name this uid. */
   async function interactionOf(req: FastifyRequest, reply: FastifyReply, uid: string): Promise<Interaction | null> {
     try {
-      const interaction = await provider!.interactionDetails(req.raw, reply.raw);
+      const interaction = await lib().interactionDetails(req.raw, reply.raw);
       return interaction.uid === uid ? interaction : null;
     } catch (err) {
       if (err instanceof oidcErrors.SessionNotFound) return null;
@@ -80,11 +85,11 @@ export function signinRoutes(deps: SigninDeps) {
 
   /** The session marked as signed in during this interaction, by the pages below. */
   const signedInHere = (interaction: Interaction): string | undefined => {
-    const v = (interaction.result as Record<string, unknown> | undefined)?.signedInSession;
+    const v = interaction.result?.signedInSession;
     return typeof v === "string" ? v : undefined;
   };
   async function markSignedIn(req: FastifyRequest, reply: FastifyReply, sessionId: string): Promise<void> {
-    await provider!.interactionResult(req.raw, reply.raw, { signedInSession: sessionId }, { mergeWithLastSubmission: false });
+    await lib().interactionResult(req.raw, reply.raw, { signedInSession: sessionId }, { mergeWithLastSubmission: false });
   }
 
   /**
@@ -94,7 +99,7 @@ export function signinRoutes(deps: SigninDeps) {
   async function proceed(req: FastifyRequest, reply: FastifyReply, interaction: Interaction, session: ProductSession | null, cookies: string[] = []) {
     const uid = interaction.uid;
     const csrf = csrfFor(uid);
-    const clientId = String(interaction.params.client_id ?? "");
+    const clientId = typeof interaction.params.client_id === "string" ? interaction.params.client_id : "";
     const application = await findApplicationByKey(clientId);
     if (!application || application.status !== "active") {
       return failPage(reply, 400, "Sign-in error", "This application is not available.");
@@ -116,7 +121,7 @@ export function signinRoutes(deps: SigninDeps) {
       await recordAudit(session.tenantId, {
         actorUserId: session.userId, action: "oidc.authorize", resourceType: "application", resourceId: application.id,
         outcome: "failure", ip: clientIp(req), userAgent: clientUserAgent(req), metadata: { application: clientId, reason: "locked" },
-      }).catch((err: unknown) => auditWriteFailed(req.log, "oidc.authorize", err));
+      }).catch((err: unknown) => { auditWriteFailed(req.log, "oidc.authorize", err); });
       return signIn(401, LOGIN_FAILED);
     }
 
@@ -141,7 +146,7 @@ export function signinRoutes(deps: SigninDeps) {
 
   /** Ends the interaction with an error, which the library sends to the application. */
   async function refuse(req: FastifyRequest, reply: FastifyReply, error: string, description: string, cookies: string[]) {
-    const returnTo = await provider!.interactionResult(req.raw, reply.raw, { error, error_description: description }, { mergeWithLastSubmission: false });
+    const returnTo = await lib().interactionResult(req.raw, reply.raw, { error, error_description: description }, { mergeWithLastSubmission: false });
     if (cookies.length) reply.header("Set-Cookie", cookies);
     return reply.code(303).headers({ ...PAGE_HEADERS, Location: returnTo }).send();
   }
@@ -149,16 +154,17 @@ export function signinRoutes(deps: SigninDeps) {
   /** Ends the interaction: the person is signed in, and a first-party application is granted at once. */
   async function finish(req: FastifyRequest, reply: FastifyReply, interaction: Interaction, session: ProductSession, cookies: string[], sso: boolean) {
     const clientId = String(interaction.params.client_id);
+    const { Grant } = lib();
     const returnTo = await runWithOidcContext({ serviceSessionId: session.sessionId, productSession: session }, async () => {
-      const existing = interaction.grantId ? await provider!.Grant.find(interaction.grantId) : undefined;
+      const existing = interaction.grantId ? await Grant.find(interaction.grantId) : undefined;
       const grant = existing && existing.accountId === session.userId && existing.clientId === clientId
         ? existing
-        : new provider!.Grant({ accountId: session.userId, clientId });
-      const scopes = String(interaction.params.scope ?? "").split(" ").filter((s) => SCOPES.has(s));
+        : new Grant({ accountId: session.userId, clientId });
+      const scopes = (typeof interaction.params.scope === "string" ? interaction.params.scope : "").split(" ").filter((s) => SCOPES.has(s));
       grant.addOIDCScope(scopes.join(" "));
       const grantId = await grant.save();
       const { amr, acr } = methodsOf(session);
-      return provider!.interactionResult(req.raw, reply.raw, {
+      return lib().interactionResult(req.raw, reply.raw, {
         login: { accountId: session.userId, ts: Math.floor(session.authTime.getTime() / 1000), amr, acr },
         consent: { grantId },
         // Read back by the audit of the authorization (protocol-audit.ts); the library ignores it.
@@ -169,6 +175,7 @@ export function signinRoutes(deps: SigninDeps) {
     return reply.code(303).headers({ ...PAGE_HEADERS, Location: returnTo }).send();
   }
 
+  // eslint-disable-next-line @typescript-eslint/require-await -- Fastify's async plugin form; it only registers routes
   return async function routes(app: FastifyInstance): Promise<void> {
     // Form posts on these routes only, within the service's 16 KB body limit. JSON is not taken here.
     app.removeAllContentTypeParsers();

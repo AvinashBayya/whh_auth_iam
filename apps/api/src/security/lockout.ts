@@ -124,7 +124,7 @@ async function reserveInTx(
   const cur = (await db.query<{ required: boolean }>(
     "SELECT password_reset_required_at IS NOT NULL AS required FROM users WHERE id = $1 AND tenant_id = $2",
     [userId, tenantId],
-  )).rows[0];
+  )).rows.at(0);
   return { reserved: false, reason: cur?.required ? "password_reset_required" : "locked" };
 }
 
@@ -134,7 +134,7 @@ async function countFailureInTx(
   const cur = (await db.query<{ failed_login_count: number; auth_attempts: number }>(
     "SELECT failed_login_count, auth_attempts FROM users WHERE id = $1 AND tenant_id = $2 FOR NO KEY UPDATE",
     [userId, tenantId],
-  )).rows[0];
+  )).rows.at(0);
   if (!cur) return NOTHING_COUNTED;
   const fails = cur.failed_login_count + 1;
   const lock = cur.auth_attempts >= limits.loginFailsPerAccount;
@@ -175,7 +175,7 @@ async function countFailureInTx(
   return {
     lockedSeconds,
     passwordResetNowRequired: marked.rowCount === 1,
-    blockNumber: marked.rows[0]?.second_factor_blocks ?? null,
+    blockNumber: marked.rows.at(0)?.second_factor_blocks ?? null,
     passwordKnownNoticeDue: notice.rowCount === 1,
   };
 }
@@ -294,7 +294,7 @@ export async function attemptStepUp(
               (locked_until IS NOT NULL AND locked_until > $3::timestamptz) AS locked
          FROM users WHERE id = $1 AND tenant_id = $2 FOR NO KEY UPDATE`,
       [userId, tenantId, now],
-    )).rows[0];
+    )).rows.at(0);
     if (!cur || cur.locked) return { outcome: "refused", reason: "locked" };
     if (cur.required) return { outcome: "refused", reason: "password_reset_required" };
     const compared = await compare(db);

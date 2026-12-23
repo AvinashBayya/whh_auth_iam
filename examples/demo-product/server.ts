@@ -50,8 +50,8 @@ type Session = {
 const COOKIE = "demo_session";
 const loopback = (u: URL) => u.hostname === "localhost" || u.hostname === "127.0.0.1";
 
-const escape = (s: unknown): string =>
-  String(s).replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]!);
+const ESCAPES: Readonly<Record<string, string>> = { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" };
+const escape = (s: unknown): string => String(s).replace(/[&<>"']/g, (c) => ESCAPES[c]);
 
 function page(res: ServerResponse, status: number, title: string, body: string): void {
   res.writeHead(status, {
@@ -105,9 +105,9 @@ function home(s: Session | undefined): { title: string; body: string } {
       // The validated claims, for the reader. Never the tokens themselves.
       `<pre id="claims">${escape(JSON.stringify(c, null, 2))}</pre>` +
       (signed.refreshToken
-        ? `<form method="post" action="/refresh"><input type="hidden" name="csrf" value="${escape(s!.csrf)}"><button>Refresh</button></form>`
+        ? `<form method="post" action="/refresh"><input type="hidden" name="csrf" value="${escape(s.csrf)}"><button>Refresh</button></form>`
         : "") +
-      `<form method="post" action="/logout"><input type="hidden" name="csrf" value="${escape(s!.csrf)}"><button>Sign out</button></form>`,
+      `<form method="post" action="/logout"><input type="hidden" name="csrf" value="${escape(s.csrf)}"><button>Sign out</button></form>`,
   };
 }
 
@@ -120,6 +120,7 @@ export async function startDemo(opts: DemoOptions): Promise<{ url: string; close
   ];
   if (issuer.protocol === "http:") {
     if (!loopback(issuer)) throw new Error("The issuer must use https (plain http only on this machine).");
+    // eslint-disable-next-line @typescript-eslint/no-deprecated -- plain http only to a service on this machine (the tests); refused above otherwise
     execute.push(oidc.allowInsecureRequests);
   }
   // The library's clock is now + clockSkew seconds.
@@ -134,8 +135,8 @@ export async function startDemo(opts: DemoOptions): Promise<{ url: string; close
 
   const sessionOf = (req: IncomingMessage): { id: string; s: Session } | undefined => {
     const m = new RegExp(`(?:^|;\\s*)${COOKIE}=([A-Za-z0-9_-]{43})(?:;|$)`).exec(req.headers.cookie ?? "");
-    const s = m ? sessions.get(m[1]!) : undefined;
-    return m && s ? { id: m[1]!, s } : undefined;
+    const s = m ? sessions.get(m[1]) : undefined;
+    return m && s ? { id: m[1], s } : undefined;
   };
   const newSession = (): { id: string; s: Session; cookie: string } => {
     const id = randomBytes(32).toString("base64url");
@@ -151,12 +152,13 @@ export async function startDemo(opts: DemoOptions): Promise<{ url: string; close
 
     if (req.method === "GET" && url.pathname === "/") {
       const { title, body } = home(current?.s);
-      return page(res, 200, title, body);
+      page(res, 200, title, body);
+      return;
     }
 
     if (req.method === "GET" && url.pathname === "/login") {
-      const fresh = current ? undefined : newSession();
-      const s = (current ?? fresh)!.s;
+      const started = current ? { s: current.s, cookie: undefined } : newSession();
+      const s = started.s;
       const state = oidc.randomState();
       const nonce = oidc.randomNonce();
       const verifier = oidc.randomPKCECodeVerifier();
@@ -172,54 +174,63 @@ export async function startDemo(opts: DemoOptions): Promise<{ url: string; close
         state,
         nonce,
       });
-      return redirect(res, to.href, fresh?.cookie);
+      redirect(res, to.href, started.cookie);
+      return;
     }
 
     if (req.method === "GET" && url.pathname === "/callback") {
       const state = url.searchParams.get("state") ?? "";
       const pending = current?.s.pending.get(state);
-      if (!current || !pending) return page(res, 400, "Sign-in failed", "<p>This sign-in was not started here, or it has already finished.</p><p><a href=\"/\">Back</a></p>");
+      if (!current || !pending) { page(res, 400, "Sign-in failed", "<p>This sign-in was not started here, or it has already finished.</p><p><a href=\"/\">Back</a></p>"); return; }
       current.s.pending.delete(state);
       try {
         const tokens = await oidc.authorizationCodeGrant(config, url, {
           pkceCodeVerifier: pending.verifier, expectedState: state, expectedNonce: pending.nonce, idTokenExpected: true,
         });
+        const claims = tokens.claims();
+        // idTokenExpected: the library has refused a response without one already.
+        if (!tokens.id_token || !claims) throw new Error("no ID token");
         current.s.signed = {
-          idToken: tokens.id_token!, accessToken: tokens.access_token, refreshToken: tokens.refresh_token,
-          claims: { ...tokens.claims()! }, refreshedAt: Date.now(),
+          idToken: tokens.id_token, accessToken: tokens.access_token, refreshToken: tokens.refresh_token,
+          claims: { ...claims }, refreshedAt: Date.now(),
         };
-        return redirect(res, "/");
+        redirect(res, "/");
+        return;
       } catch (err) {
         // What went wrong, as the library says it (never a token): for example access_denied, or
         // OAUTH_INVALID_RESPONSE: invalid response encountered (JWT signature verification failed).
         const cause = err instanceof Error && err.cause instanceof Error ? ` (${err.cause.message})` : "";
         const code = err instanceof oidc.AuthorizationResponseError ? err.error
           : err instanceof Error ? `${(err as { code?: string }).code ?? err.name}: ${err.message}${cause}` : "error";
-        return page(res, 400, "Sign-in failed", `<p id="error">${escape(code)}</p><p><a href="/">Back</a></p>`);
+        page(res, 400, "Sign-in failed", `<p id="error">${escape(code)}</p><p><a href="/">Back</a></p>`);
+        return;
       }
     }
 
     if (req.method === "POST" && (url.pathname === "/refresh" || url.pathname === "/logout")) {
       const form = await formOf(req);
-      if (!current || !sameText(form.get("csrf") ?? "", current.s.csrf)) return page(res, 403, "Refused", "<p>Reload the page and try again.</p>");
+      if (!current || !sameText(form.get("csrf") ?? "", current.s.csrf)) { page(res, 403, "Refused", "<p>Reload the page and try again.</p>"); return; }
       const signed = current.s.signed;
-      if (!signed) return redirect(res, "/");
+      if (!signed) { redirect(res, "/"); return; }
 
       if (url.pathname === "/refresh") {
-        if (!signed.refreshToken) return redirect(res, "/");
+        if (!signed.refreshToken) { redirect(res, "/"); return; }
         try {
           const tokens = await oidc.refreshTokenGrant(config, signed.refreshToken);
+          const claims = tokens.claims(); // present when the answer has an ID token
           current.s.signed = {
             idToken: tokens.id_token ?? signed.idToken, accessToken: tokens.access_token,
             refreshToken: tokens.refresh_token ?? signed.refreshToken,
-            claims: tokens.id_token ? { ...tokens.claims()! } : signed.claims, refreshedAt: Date.now(),
+            claims: claims ? { ...claims } : signed.claims, refreshedAt: Date.now(),
           };
-          return redirect(res, "/");
+          redirect(res, "/");
+          return;
         } catch (err) {
           // The service said no (signed out elsewhere, access removed, token reused): this sign-in is over.
           delete current.s.signed;
           const code = err instanceof oidc.ResponseBodyError ? err.error : "error";
-          return page(res, 401, "Your sign-in has ended", `<p id="error">${escape(code)}</p><p><a href="/login">Sign in again</a></p>`);
+          page(res, 401, "Your sign-in has ended", `<p id="error">${escape(code)}</p><p><a href="/login">Sign in again</a></p>`);
+          return;
         }
       }
 
@@ -230,17 +241,19 @@ export async function startDemo(opts: DemoOptions): Promise<{ url: string; close
       const to = oidc.buildEndSessionUrl(config, {
         id_token_hint: signed.idToken, post_logout_redirect_uri: `${base}/signed-out`, state: logoutState,
       });
-      return redirect(res, to.href);
+      redirect(res, to.href);
+      return;
     }
 
     if (req.method === "GET" && url.pathname === "/signed-out") {
       const expected = current?.s.logoutState;
       if (current) delete current.s.logoutState;
       const ours = expected !== undefined && sameText(url.searchParams.get("state") ?? "", expected);
-      return page(res, 200, "Signed out", `<p>${ours ? "You are signed out." : "Signed out."}</p><p><a href="/">Home</a></p>`);
+      page(res, 200, "Signed out", `<p>${ours ? "You are signed out." : "Signed out."}</p><p><a href="/">Home</a></p>`);
+      return;
     }
 
-    return page(res, 404, "Not found", "<p><a href=\"/\">Home</a></p>");
+    page(res, 404, "Not found", "<p><a href=\"/\">Home</a></p>");
   }
 
   const server = createServer((req, res) => {
@@ -248,10 +261,10 @@ export async function startDemo(opts: DemoOptions): Promise<{ url: string; close
   });
   await new Promise<void>((resolve) => server.listen(opts.port ?? 0, opts.host ?? "127.0.0.1", resolve));
   const address = server.address();
-  if (!base && address && typeof address === "object") base = `http://${opts.host ?? "127.0.0.1"}:${address.port}`;
+  if (!base && address && typeof address === "object") base = `http://${opts.host ?? "127.0.0.1"}:${String(address.port)}`;
   return {
     url: base,
-    close: () => new Promise<void>((resolve, reject) => { server.closeAllConnections(); server.close((e) => (e ? reject(e) : resolve())); }),
+    close: () => new Promise<void>((resolve, reject) => { server.closeAllConnections(); server.close((e) => { if (e) reject(e); else resolve(); }); }),
   };
 }
 

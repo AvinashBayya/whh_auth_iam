@@ -21,7 +21,7 @@ import { auditWriteFailed } from "../http/guards.ts";
 import { applicationAccess } from "./account.ts";
 import { sha256 } from "./adapter.ts";
 import { OIDC_PATHS } from "./provider.ts";
-import { currentOidcContext } from "./request-context.ts";
+import { currentOidcContext, type OidcRequestContext } from "./request-context.ts";
 
 /** A protocol event that belongs to no organisation: one line in the application log. */
 export function protocolLog(
@@ -38,7 +38,7 @@ async function write(log: FastifyBaseLogger | undefined, tenantId: string, event
   try {
     await recordAudit(tenantId, event);
   } catch (err) {
-    if (log) auditWriteFailed(log as never, event.action, err);
+    if (log) auditWriteFailed(log, event.action, err);
   }
 }
 
@@ -78,11 +78,11 @@ export function installProtocolAudit(provider: Provider): void {
   });
   provider.on("authorization.error", (_ctx: unknown, err: { error?: unknown }) => {
     const c = currentOidcContext();
-    if (c) c.authorization = { error: typeof err?.error === "string" ? err.error : "server_error" };
+    if (c) c.authorization = { error: typeof err.error === "string" ? err.error : "server_error" };
   });
   provider.on("grant.error", (_ctx: unknown, err: { error_detail?: unknown }) => {
     const c = currentOidcContext();
-    if (c && typeof err?.error_detail === "string") c.grantErrorDetail = err.error_detail;
+    if (c && typeof err.error_detail === "string") c.grantErrorDetail = err.error_detail;
   });
 
   provider.use(async (koa, next) => {
@@ -94,37 +94,40 @@ export function installProtocolAudit(provider: Provider): void {
     const userAgent = ctx.get("user-agent").slice(0, 512) || null;
     const path = ctx.path;
     if (ctx.method === "GET" && (path === OIDC_PATHS.authorization || path.startsWith(`${OIDC_PATHS.authorization}/`))) {
-      await authorizationOutcome(ctx, ip, userAgent);
+      await authorizationOutcome(ctx, c, ip, userAgent);
     } else if (ctx.method === "POST" && path === OIDC_PATHS.token) {
-      await tokenOutcome(ctx, ip, userAgent);
+      await tokenOutcome(ctx, c, ip, userAgent);
     } else if ((ctx.method === "GET" || ctx.method === "POST") && path === OIDC_PATHS.userinfo) {
-      await userinfoOutcome(ctx, ip, userAgent);
+      await userinfoOutcome(ctx, c, ip, userAgent);
     }
   });
 }
 
-async function authorizationOutcome(ctx: KoaContextWithOIDC, ip: string | null, userAgent: string | null): Promise<void> {
-  const c = currentOidcContext()!;
+/** The library's request state. It is unset when the request failed before the library made it. */
+const libraryContext = (ctx: KoaContextWithOIDC) => ctx.oidc as KoaContextWithOIDC["oidc"] | undefined;
+
+async function authorizationOutcome(ctx: KoaContextWithOIDC, c: OidcRequestContext, ip: string | null, userAgent: string | null): Promise<void> {
+  const oidc = libraryContext(ctx);
   const outcome = c.authorization;
   if (!outcome) return; // sent to the sign-in pages: not an outcome yet
-  const clientId = ctx.oidc?.client?.clientId ?? c.clientId ?? null;
+  const clientId = oidc?.client?.clientId ?? c.clientId ?? null;
   const s = c.productSession;
-  const accountId = ctx.oidc?.session?.accountId;
+  const accountId = oidc?.session?.accountId;
   const base = { actorUserId: s?.userId ?? null, resourceType: "application", ip, userAgent };
 
   if ("issued" in outcome) {
-    if (!s || s.userId !== accountId || !clientId) {
+    if (!s || s.userId !== accountId || !clientId || !oidc) {
       protocolLog(c.log, "oidc.authorize", "success", "unattributed", clientId, ip);
       return;
     }
     const application = await findApplicationByKey(clientId);
-    const grant = ctx.oidc.grant;
-    const scopes = scopesOf(grant?.getOIDCScopeFiltered(ctx.oidc.requestParamOIDCScopes));
+    const grant = oidc.grant;
+    const scopes = scopesOf(grant?.getOIDCScopeFiltered(oidc.requestParamOIDCScopes));
     // No password was asked in this flow: no interaction at all, or one the pages ended without a sign-in.
-    const sso = ctx.path === OIDC_PATHS.authorization || (ctx.oidc.result as { sso?: unknown } | undefined)?.sso === true;
+    const sso = ctx.path === OIDC_PATHS.authorization || (oidc.result as { sso?: unknown } | undefined)?.sso === true;
     await write(c.log, s.tenantId, {
       ...base, action: "oidc.authorize", resourceId: application?.id ?? null, outcome: "success",
-      metadata: { application: clientId, scopes, acr: ctx.oidc.acr ?? null, amr: ctx.oidc.amr ?? null, sso },
+      metadata: { application: clientId, scopes, acr: oidc.session?.acr ?? null, amr: oidc.session?.amr ?? null, sso },
     });
     return;
   }
@@ -153,11 +156,11 @@ async function authorizationOutcome(ctx: KoaContextWithOIDC, ip: string | null, 
   });
 }
 
-async function tokenOutcome(ctx: KoaContextWithOIDC, ip: string | null, userAgent: string | null): Promise<void> {
-  const c = currentOidcContext()!;
-  const refresh = (ctx.oidc?.params?.grant_type ?? c.grantType) === "refresh_token";
+async function tokenOutcome(ctx: KoaContextWithOIDC, c: OidcRequestContext, ip: string | null, userAgent: string | null): Promise<void> {
+  const oidc = libraryContext(ctx);
+  const refresh = (oidc?.params?.grant_type ?? c.grantType) === "refresh_token";
   const action: OrganisationAction & LogAction = refresh ? "oidc.token.refresh" : "oidc.token.issue";
-  const clientId = ctx.oidc?.client?.clientId ?? c.clientId ?? null;
+  const clientId = oidc?.client?.clientId ?? c.clientId ?? null;
   const body = (ctx.body && typeof ctx.body === "object" ? ctx.body : {}) as Record<string, unknown>;
 
   if (ctx.status === 401) {
@@ -166,7 +169,7 @@ async function tokenOutcome(ctx: KoaContextWithOIDC, ip: string | null, userAgen
   }
 
   if (ctx.status === 200 && clientId) {
-    const grantId = (refresh ? ctx.oidc.entities.RefreshToken : ctx.oidc.entities.AuthorizationCode)?.grantId;
+    const grantId = (refresh ? oidc?.entities.RefreshToken : oidc?.entities.AuthorizationCode)?.grantId;
     const owner = grantId ? await oidcGrantOwner(sha256(grantId)) : undefined;
     if (!owner) {
       protocolLog(c.log, action, "success", "unattributed", clientId, ip);
@@ -192,12 +195,12 @@ async function tokenOutcome(ctx: KoaContextWithOIDC, ip: string | null, userAgen
               AND action IN ('oidc.token.issue', 'oidc.token.refresh') AND metadata->>'application' = $3
             ORDER BY chain_seq DESC LIMIT 1`,
           [owner.tenantId, owner.sessionId, clientId],
-        )).rows[0]?.roles;
+        )).rows.at(0)?.roles;
         const changed = Array.isArray(last) ? !sameKeys(last as string[], roles) : false;
         await auditInTx(db, owner.tenantId, { ...event, action, metadata: { application: clientId, roles, roles_changed: changed } });
       });
     } catch (err) {
-      if (c.log) auditWriteFailed(c.log as never, action, err);
+      if (c.log) auditWriteFailed(c.log, action, err);
     }
     return;
   }
@@ -220,14 +223,14 @@ async function tokenOutcome(ctx: KoaContextWithOIDC, ip: string | null, userAgen
   await write(c.log, source.tenantId, { ...event, action, metadata: { application, reason } });
 }
 
-async function userinfoOutcome(ctx: KoaContextWithOIDC, ip: string | null, userAgent: string | null): Promise<void> {
-  const c = currentOidcContext()!;
+async function userinfoOutcome(ctx: KoaContextWithOIDC, c: OidcRequestContext, ip: string | null, userAgent: string | null): Promise<void> {
+  const oidc = libraryContext(ctx);
   const source = c.source;
   if (ctx.status === 200 && source) {
     await write(c.log, source.tenantId, {
       actorUserId: source.userId, action: "oidc.userinfo", resourceType: "session", resourceId: source.sessionId,
       outcome: "success", ip, userAgent,
-      metadata: { application: source.clientId, scopes: scopesOf(ctx.oidc?.entities?.AccessToken?.scope) },
+      metadata: { application: source.clientId, scopes: scopesOf(oidc?.entities.AccessToken?.scope) },
     });
     return;
   }

@@ -42,7 +42,7 @@ export async function productSession(rawToken: string | undefined, clock: Clock)
          JOIN tenants t ON t.id = s.tenant_id
         WHERE s.id = $1 AND s.tenant_id = $2`,
       [ctx.sessionId, ctx.tenantId, clock()],
-    )).rows[0];
+    )).rows.at(0);
     if (!row) return null;
     const session: ProductSession = {
       sessionId: ctx.sessionId,

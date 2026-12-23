@@ -30,7 +30,7 @@ const ROWS_SQL = `
     FROM audit_events
    WHERE tenant_id = $1 AND chain_seq > $2 AND chain_seq <= $3
    ORDER BY chain_seq
-   LIMIT ${PAGE}`;
+   LIMIT ${String(PAGE)}`;
 
 /** `iam audit export …`: returns the lines to print. Throws (OperatorError) with a one-line message on failure. */
 export async function runAuditExport(argv: string[], cfg: AppConfig): Promise<string[]> {
@@ -58,13 +58,13 @@ export async function runAuditExport(argv: string[], cfg: AppConfig): Promise<st
     try {
       await db.query("SELECT set_config('app.tenant_id', $1, true)", [t.id]);
       const head = (await db.query<{ last_seq: string }>(
-        "SELECT last_seq::text AS last_seq FROM audit_chain_heads WHERE tenant_id = $1", [t.id])).rows[0]?.last_seq ?? "0";
+        "SELECT last_seq::text AS last_seq FROM audit_chain_heads WHERE tenant_id = $1", [t.id])).rows.at(0)?.last_seq ?? "0";
       for (;;) {
         const rows = (await db.query<ExportRow>(ROWS_SQL, [t.id, last, head])).rows;
         if (rows.length === 0) break;
         await file.write(rows.map((r) => `${exportLine(t.id, r)}\n`).join(""));
         count += rows.length;
-        last = rows.at(-1)!.seq;
+        last = rows[rows.length - 1].seq;
       }
       await file.close();
     } catch (err) {
@@ -75,7 +75,7 @@ export async function runAuditExport(argv: string[], cfg: AppConfig): Promise<st
     return {
       lines: [count === 0
         ? `No events of "${slug}" after seq ${sinceText}. Wrote an empty file: ${out}`
-        : `Exported ${count} events of "${slug}" (seq ${BigInt(sinceText) + 1n} to ${last}) to ${out}. Check it with: iam audit verify --in ${out}`],
+        : `Exported ${String(count)} events of "${slug}" (seq ${String(BigInt(sinceText) + 1n)} to ${last}) to ${out}. Check it with: iam audit verify --in ${out}`],
       tenantId: t.id,
       event: {
         action: "audit.export", resourceType: "tenant", resourceId: t.id,

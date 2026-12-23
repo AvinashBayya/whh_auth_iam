@@ -26,7 +26,8 @@ ${KEYS_USAGE.replace("Usage:\n", "")}
 ${AUDIT_USAGE.replace("Usage:\n", "")}`;
 
 async function main(argv: string[]): Promise<void> {
-  const [command, ...rest] = argv;
+  const command = argv.at(0);
+  const rest = argv.slice(1);
   if (command === "bootstrap") {
     const cfg = loadConfig(process.env);
     const res = await runBootstrap(parseBootstrapArgs(rest), cfg.origins.web);
@@ -71,14 +72,14 @@ async function main(argv: string[]): Promise<void> {
     },
   };
   if (command !== undefined && Object.hasOwn(operator, command)) {
-    for (const line of await operator[command]!(rest, loadConfig(process.env))) console.log(line);
+    for (const line of await operator[command](rest, loadConfig(process.env))) console.log(line);
     return;
   }
   throw new Error(USAGE);
 }
 
 main(process.argv.slice(2))
-  .catch((err) => {
+  .catch((err: unknown) => {
     console.error(err instanceof Error ? err.message : String(err));
     process.exitCode = 1;
   })

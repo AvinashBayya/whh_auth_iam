@@ -42,7 +42,7 @@ export type BuildAppOptions = {
 const systemTimeout: Timeout = (ms) => {
   let handle: NodeJS.Timeout | undefined;
   const promise = new Promise<void>((resolve) => { handle = setTimeout(resolve, ms); handle.unref(); });
-  return { promise, cancel: () => clearTimeout(handle) };
+  return { promise, cancel: () => { clearTimeout(handle); } };
 };
 
 export async function buildApp(opts: BuildAppOptions) {
@@ -88,7 +88,7 @@ export async function buildApp(opts: BuildAppOptions) {
   for (const warning of cfg.warnings) app.log.warn({ event: "config.warning" }, warning);
 
   const mailer = opts.mailer
-    ? completeMailer(opts.mailer, (method) => app.log.warn({ event: "mail.not_implemented", method }, "injected mailer cannot send this email"))
+    ? completeMailer(opts.mailer, (method) => { app.log.warn({ event: "mail.not_implemented", method }, "injected mailer cannot send this email"); })
     : createMailer(cfg);
 
   app.setValidatorCompiler(validatorCompiler);
@@ -113,7 +113,7 @@ export async function buildApp(opts: BuildAppOptions) {
     let ended = false;
     const start = (task: AfterResponseTask) => {
       const running: Promise<void> = (async () => task({ timeout }))()
-        .catch((err: unknown) => { req.log.error({ event: "background.failed", err: { name: (err as Error)?.name } }, "after-response work failed"); })
+        .catch((err: unknown) => { req.log.error({ event: "background.failed", err: { name: (err as { name?: unknown } | null | undefined)?.name } }, "after-response work failed"); })
         .finally(() => { background.delete(running); });
       background.add(running);
     };

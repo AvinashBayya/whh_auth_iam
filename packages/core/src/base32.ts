@@ -18,7 +18,7 @@ export function base32Encode(bytes: Uint8Array): string {
 }
 
 export function base32Decode(input: string): Uint8Array {
-  const c = String(input).replace(/[\s=-]/g, "").toUpperCase();
+  const c = input.replace(/[\s=-]/g, "").toUpperCase();
   if (!c.length) throw new Error("Secret is required");
   if (!/^[A-Z2-7]+$/.test(c)) throw new Error("Invalid Base32 character");
   // 8 Base32 characters carry 5 bytes; a remainder of 1, 3 or 6 characters cannot encode whole bytes.

@@ -20,6 +20,7 @@ const sorted = (keys: readonly string[]): string[] => [...keys].sort((a, b) => (
 
 export function applicationRoutes(deps: ApplicationRouteDeps): FastifyPluginAsyncZod {
   const { config: cfg, clock } = deps;
+  // eslint-disable-next-line @typescript-eslint/require-await -- Fastify's async plugin form; it only registers routes
   return async (app) => {
     app.get("/applications", async (req, reply) => {
       const payload = await runWithAuth(req, cfg, { permission: "user:read" }, async (ctx, db) => {
@@ -88,14 +89,14 @@ export function applicationRoutes(deps: ApplicationRouteDeps): FastifyPluginAsyn
             const target = (await db.query<{ id: string; role: Role }>(
               "SELECT id, role FROM users WHERE id = $1 AND tenant_id = $2 FOR NO KEY UPDATE",
               [targetId, ctx.tenantId],
-            )).rows[0];
+            )).rows.at(0);
             if (!target) throw notFound();
             const application = (await db.query<{ id: string; key: string; keys: string[] }>(
               `SELECT a.id, a.key, ARRAY(SELECT r.role_key FROM application_roles r WHERE r.application_id = a.id) AS keys
                  FROM application_entitlements e JOIN applications a ON a.id = e.application_id
                 WHERE e.tenant_id = $1 AND a.id = $2`,
               [ctx.tenantId, applicationId],
-            )).rows[0];
+            )).rows.at(0);
             if (!application) throw notFound();
 
             // 3. The role rules of POST /users/{id}/unlock, except that an owner may change their

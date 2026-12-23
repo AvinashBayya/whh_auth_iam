@@ -33,7 +33,7 @@ export type ExportRow = {
 export function exportLine(orgId: string, r: ExportRow): string {
   const s = (v: string | null) => JSON.stringify(v);
   if (!/^[1-9][0-9]*$/.test(r.seq)) throw new Error("unexpected sequence number from the database");
-  return `{"schema_version":${SCHEMA_VERSION},"org_id":${s(orgId)},"seq":${r.seq},"time":${s(r.time)},"action":${s(r.action)},` +
+  return `{"schema_version":${String(SCHEMA_VERSION)},"org_id":${s(orgId)},"seq":${r.seq},"time":${s(r.time)},"action":${s(r.action)},` +
     `"outcome":${s(r.outcome)},"reason":${s(r.reason)},"actor_user_id":${s(r.actor_user_id)},"resource_type":${s(r.resource_type)},` +
     `"resource_id":${s(r.resource_id)},"metadata":${r.metadata},"prev_hash":${s(r.prev_hash)},"hash":${s(r.hash)}}`;
 }
@@ -62,7 +62,7 @@ function parseKeepingNumbers(text: string): Json {
 function escapeString(s: string): string {
   let out = '"';
   for (const ch of s) {
-    const c = ch.codePointAt(0)!;
+    const c = ch.charCodeAt(0); // only compared with 0x20, so the first UTF-16 unit is enough
     if (ch === '"') out += '\\"';
     else if (ch === "\\") out += "\\\\";
     else if (ch === "\b") out += "\\b";
@@ -92,7 +92,7 @@ function jsonbText(v: Json): string {
   if (v instanceof Num) return v.text;
   if (Array.isArray(v)) return `[${v.map(jsonbText).join(", ")}]`;
   const keys = Object.keys(v).sort(compareKeys);
-  return `{${keys.map((k) => `${escapeString(k)}: ${jsonbText(v[k]!)}`).join(", ")}}`;
+  return `{${keys.map((k) => `${escapeString(k)}: ${jsonbText(v[k])}`).join(", ")}}`;
 }
 
 // ---------- the check ----------
@@ -117,7 +117,7 @@ function microsOf(time: string): bigint | undefined {
   const back = new Date(ms);
   if (Number.isNaN(ms) || back.getUTCFullYear() !== y || back.getUTCMonth() !== mo - 1 || back.getUTCDate() !== d
     || back.getUTCHours() !== h || back.getUTCMinutes() !== mi || back.getUTCSeconds() !== s) return undefined;
-  return BigInt(ms / 1000) * 1_000_000n + BigInt(m[7]!);
+  return BigInt(ms / 1000) * 1_000_000n + BigInt(m[7]);
 }
 
 /** The line as written, or undefined when it is not one. Exactly the documented fields, each of its type. */
@@ -138,7 +138,7 @@ function readLine(text: string): Line | undefined {
   if (typeof org_id !== "string" || !UUID.test(org_id) || !isUuidOrNull(actor_user_id) || !isUuidOrNull(resource_id)) return undefined;
   if (typeof time !== "string" || typeof action !== "string" || typeof outcome !== "string" || typeof resource_type !== "string") return undefined;
   if (reason !== null && typeof reason !== "string") return undefined;
-  if (metadata === undefined || typeof hash !== "string" || !HEX_HASH.test(hash)) return undefined;
+  if (typeof hash !== "string" || !HEX_HASH.test(hash)) return undefined;
   if (prev_hash !== null && (typeof prev_hash !== "string" || !HEX_HASH.test(prev_hash))) return undefined;
   const micros = microsOf(time);
   if (micros === undefined) return undefined;
@@ -176,6 +176,7 @@ export function verifyExport(content: string): VerifyResult {
   const lines = content.split("\n");
   if (lines.at(-1) === "") lines.pop();
   let prev: Line | undefined;
+  let first: bigint | null = null;
   for (const [i, raw] of lines.entries()) {
     const l = readLine(raw.endsWith("\r") ? raw.slice(0, -1) : raw);
     const expected = prev ? prev.seq + 1n : null;
@@ -185,14 +186,14 @@ export function verifyExport(content: string): VerifyResult {
       return { intact: false, seq: l.seq, line: i + 1, reason: "prev_hash" };
     }
     if (digestOf(l, l.prevHash) !== l.hash) return { intact: false, seq: l.seq, line: i + 1, reason: "hash" };
+    first ??= l.seq;
     prev = l;
   }
-  const first = lines.length > 0 ? readLine(lines[0]!.replace(/\r$/, ""))!.seq : null;
   return { intact: true, count: lines.length, first, last: prev?.seq ?? null };
 }
 
 /** The one line `iam audit verify` prints. */
 export function verifyMessage(r: VerifyResult): string {
-  if (r.intact) return r.count === 0 ? "intact: 0 events" : `intact: ${r.count} events, seq ${r.first} to ${r.last}`;
-  return r.seq === null ? `broken at line ${r.line}: ${r.reason}` : `broken at seq ${r.seq}: ${r.reason}`;
+  if (r.intact) return r.count === 0 ? "intact: 0 events" : `intact: ${String(r.count)} events, seq ${String(r.first)} to ${String(r.last)}`;
+  return r.seq === null ? `broken at line ${String(r.line)}: ${r.reason}` : `broken at seq ${String(r.seq)}: ${r.reason}`;
 }

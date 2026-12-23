@@ -101,8 +101,8 @@ export async function passwordLogin(req: FastifyRequest, deps: LoginDeps, input:
         WHERE tenant_id = $1`,
       [tenant.id],
     );
-    const user = uRes.rows[0] ?? null;
-    const policy = pRes.rows[0] ?? {
+    const user = uRes.rows.at(0) ?? null;
+    const policy = pRes.rows.at(0) ?? {
       mfa_required: true,
       session_idle_seconds: cfg.session.idleSeconds,
       session_absolute_seconds: cfg.session.absoluteSeconds,
@@ -116,7 +116,7 @@ export async function passwordLogin(req: FastifyRequest, deps: LoginDeps, input:
          ) AS exists`,
         [tenant.id, user.id],
       );
-      hasConfirmedMfa = mRes.rows[0]?.exists === true;
+      hasConfirmedMfa = mRes.rows.at(0)?.exists === true;
     }
     return { user, policy, hasConfirmedMfa };
   });
@@ -222,7 +222,7 @@ export async function passwordLogin(req: FastifyRequest, deps: LoginDeps, input:
     const cur = (await db.query<{ status: string; password_hash: string | null }>(
       "SELECT status, password_hash FROM users WHERE id = $1 AND tenant_id = $2 FOR NO KEY UPDATE",
       [user.id, tenant.id],
-    )).rows[0];
+    )).rows.at(0);
     if (!cur || cur.status !== "active") throw new LoginOvertaken("not_active");
     if (cur.password_hash !== verifiedHash) throw new LoginOvertaken("bad_password");
   };

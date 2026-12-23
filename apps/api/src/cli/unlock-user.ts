@@ -64,7 +64,7 @@ export async function runUnlockUser(
       `SELECT id, email, mfa_enrollment_required_at IS NOT NULL AS in_recovery
          FROM users WHERE tenant_id = $1 AND email = $2 AND status = 'active' FOR NO KEY UPDATE`,
       [tenant.id, input.email.toLowerCase()],
-    )).rows[0];
+    )).rows.at(0);
     if (!u) throw new Error("No active user of this organisation has that email address.");
     if (u.in_recovery) {
       throw new Error("That account is in owner recovery. Its link comes from recover-owner: run `iam recover-owner` again.");

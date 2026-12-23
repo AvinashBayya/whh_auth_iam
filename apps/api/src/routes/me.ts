@@ -7,6 +7,7 @@ import { clientIp, clientUserAgent, runWithAuth } from "../http/guards.ts";
 import { uuidParamsSchema } from "../http/schemas.ts";
 
 export function meRoutes(cfg: AppConfig): FastifyPluginAsyncZod {
+  // eslint-disable-next-line @typescript-eslint/require-await -- Fastify's async plugin form; it only registers routes
   return async (app) => {
     app.get("/me", async (req, reply) => {
       const payload = await runWithAuth(req, cfg, { allowEnrollOnly: true }, async (ctx, db) => {

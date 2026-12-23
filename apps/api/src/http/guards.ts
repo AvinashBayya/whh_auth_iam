@@ -127,7 +127,7 @@ export async function runWithAuth<T>(
 ): Promise<T> {
   if (opts.rateLimit || opts.before) {
     // Guards only; this transaction ends before any counter is touched.
-    const ctx = await guarded(req, cfg, opts, async (c) => c);
+    const ctx = await guarded(req, cfg, opts, (c) => Promise.resolve(c));
     if (opts.rateLimit) {
       const spec = opts.rateLimit(ctx);
       if (!(await rateLimitHit(spec.key, spec.windowSeconds, spec.max))) {
@@ -294,7 +294,7 @@ async function announcePasswordResetRequired(
       const who = (await db.query<{ email: string; slug: string; role: Role }>(
         "SELECT u.email, u.role, t.slug FROM users u JOIN tenants t ON t.id = u.tenant_id WHERE u.id = $1 AND u.tenant_id = $2",
         [userId, tenantId],
-      )).rows[0];
+      )).rows.at(0);
       const others = (await db.query<{ email: string; role: Role }>(
         `SELECT email, role FROM users
           WHERE tenant_id = $1 AND id <> $2 AND status = 'active' AND role IN ('owner', 'admin')
@@ -318,7 +318,7 @@ async function announcePasswordResetRequired(
       notify(req.log, "account_blocked", () => deps.mailer.sendAccountBlocked(o.email, who.slug, who.email, unlockRequired));
     }
   } catch (err) {
-    req.log.error({ event: "mail.send_failed", mail: "password_reset_required", err: { name: (err as Error)?.name } }, "email could not be sent");
+    req.log.error({ event: "mail.send_failed", mail: "password_reset_required", err: { name: (err as { name?: unknown } | null | undefined)?.name } }, "email could not be sent");
   }
 }
 
@@ -345,23 +345,22 @@ const NOTICE_SEND_TIMEOUT_MS = 10_000;
 async function announcePasswordKnown(
   req: FastifyRequest, deps: Pick<SettleDeps, "mailer" | "clock">, tenantId: string, userId: string,
 ): Promise<void> {
-  const failed = (err: unknown) =>
-    req.log.error({ event: "mail.send_failed", mail: "password_known", err: { name: (err as Error)?.name } }, "email could not be sent");
+  const failed = (err: unknown) => {
+    req.log.error({ event: "mail.send_failed", mail: "password_known", err: { name: (err as { name?: unknown } | null | undefined)?.name } }, "email could not be sent");
+  };
   const settle = async (claimedAt: Date, sent: boolean) => {
     try {
       await settlePasswordKnownNotice(tenantId, userId, claimedAt, sent);
     } catch (err) {
       // The claim runs out by itself after a few minutes.
-      req.log.error({ event: "notice.settle_failed", mail: "password_known", err: { name: (err as Error)?.name } }, "notice state could not be written");
+      req.log.error({ event: "notice.settle_failed", mail: "password_known", err: { name: (err as { name?: unknown } | null | undefined)?.name } }, "notice state could not be written");
     }
   };
 
   const claimedAt = deps.clock();
   try {
     if (!(await claimPasswordKnownNotice(tenantId, userId, claimedAt))) return;
-  } catch (err) {
-    return failed(err);
-  }
+  } catch (err) { failed(err); return; }
   let who: { email: string; slug: string } | undefined;
   try {
     await recordFailure(req, tenantId, {
@@ -473,7 +472,7 @@ export async function requireFreshPassword(db: PoolClient, ctx: AuthContext, now
   const s = (await db.query<{ password_verified_at: Date | null }>(
     "SELECT password_verified_at FROM sessions WHERE id = $1 AND tenant_id = $2",
     [ctx.sessionId, ctx.tenantId],
-  )).rows[0];
+  )).rows.at(0);
   if (isPasswordFresh(s?.password_verified_at ?? null, now)) return;
   throw new AuditedFailure(passwordRequired(), ctx.tenantId, {
     actorUserId: ctx.userId, action: "auth.password.required", resourceType: "session", resourceId: ctx.sessionId,
@@ -508,7 +507,7 @@ export async function confirmCurrentPassword(
     const u = (await db.query<{ password_hash: string | null }>(
       "SELECT password_hash FROM users WHERE id = $1 AND tenant_id = $2",
       [ctx.userId, ctx.tenantId],
-    )).rows[0];
+    )).rows.at(0);
     return { tenantId: ctx.tenantId, userId: ctx.userId, sessionId: ctx.sessionId, hash: u?.password_hash ?? null };
   });
   const refused = (reason: "bad_password" | RefusalReason, count: boolean) =>
@@ -536,7 +535,7 @@ export async function confirmCurrentPassword(
                        WHERE e.tenant_id = u.tenant_id AND e.user_id = u.id AND e.confirmed_at IS NOT NULL) AS has_factor
          FROM users u WHERE u.id = $1 AND u.tenant_id = $2`,
       [ctx.userId, ctx.tenantId],
-    )).rows[0];
+    )).rows.at(0);
     if (ctx.userId !== pre.userId || ctx.sessionId !== pre.sessionId || cur?.password_hash !== pre.hash) {
       throw refused("bad_password", true);
     }

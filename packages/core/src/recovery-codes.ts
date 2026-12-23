@@ -6,11 +6,11 @@ import { base32Encode } from "./base32.ts";
 export function generateRecoveryCodes(count = 10): string[] {
   return Array.from({ length: count }, () => {
     const raw = base32Encode(randomBytes(10)); // 80 bits -> 16 chars
-    return raw.match(/.{4}/g)!.join("-");
+    return [0, 4, 8, 12].map((i) => raw.slice(i, i + 4)).join("-");
   });
 }
 
-const normalize = (code: string): string => String(code).replace(/[\s-]/g, "").toUpperCase();
+const normalize = (code: string): string => code.replace(/[\s-]/g, "").toUpperCase();
 
 export const hashCode = (pepper: Buffer | Uint8Array | string, code: string): Buffer =>
   createHmac("sha256", pepper).update(normalize(code)).digest();

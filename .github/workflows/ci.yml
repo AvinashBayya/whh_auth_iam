@@ -35,6 +35,9 @@ jobs:
       - run: npm ci
       - name: Unit tests, no-outside-calls check, type check
         run: npm test
+      # Test files join this step once their findings are fixed (decision 118).
+      - name: Code rules (ESLint, typescript-eslint strict type-checked; service, core, demo product, scripts)
+        run: npx eslint apps/api/src packages/core/src examples scripts eslint.config.mjs
       - name: Create the non-superuser owner role
         env:
           PGPASSWORD: postgres_ci
@@ -106,6 +109,6 @@ jobs:
           chmod +x osv-scanner
           # Exit 0: nothing found; 1: advisories found (the gate decides). Anything else is an error.
           status=0
-          ./osv-scanner scan source --lockfile package-lock.json --format json --output osv.json || status=$?
+          ./osv-scanner scan source --lockfile package-lock.json --format json --output-file osv.json || status=$?
           if [ "$status" -gt 1 ]; then echo "osv-scanner failed (exit $status)"; exit 1; fi
           node scripts/osv-gate.mjs osv.json

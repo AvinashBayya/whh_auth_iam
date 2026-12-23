@@ -45,31 +45,37 @@ export async function slideIdleExpiry(tenantId: string, sessionId: string): Prom
         AND EXISTS (SELECT 1 FROM users u WHERE u.id = s.user_id AND u.tenant_id = s.tenant_id AND u.status = 'active')
      RETURNING s.idle_expires_at`,
     [sessionId, tenantId],
-  )).rows[0]?.idle_expires_at);
+  )).rows.at(0)?.idle_expires_at);
 }
+
+/** A row of auth_session_lookup() (migration 001). */
+type SessionLookupRow = {
+  id: string; tenant_id: string; user_id: string; scope: SessionScope; auth_time: Date;
+  mfa_verified_at: Date | null; idle_expires_at: Date; absolute_expires_at: Date;
+};
 
 export async function withAuth<T>(
   rawToken: string | undefined,
   handler: (ctx: AuthContext, db: PoolClient) => Promise<T>,
 ): Promise<T | typeof UNAUTHENTICATED> {
   if (!rawToken) return UNAUTHENTICATED;
-  const s = (await pool.query("SELECT * FROM auth_session_lookup($1)", [hashToken(rawToken)])).rows[0];
+  const s = (await pool.query<SessionLookupRow>("SELECT * FROM auth_session_lookup($1)", [hashToken(rawToken)])).rows.at(0);
   if (!s) return UNAUTHENTICATED;
-  const t = (await pool.query("SELECT status FROM tenants WHERE id = $1", [s.tenant_id])).rows[0];
+  const t = (await pool.query<{ status: string }>("SELECT status FROM tenants WHERE id = $1", [s.tenant_id])).rows.at(0);
   if (!t || t.status !== "active") return UNAUTHENTICATED;
   // This is its OWN short transaction and it has ended before the handler's begins. A handler's
   // transaction must not start out holding its session row: it may need a user row next, and
   // the lock order is user row first, session rows after (tenant-db.ts rule 6).
   const refreshed = await slideIdleExpiry(s.tenant_id, s.id);
   return withTenant(s.tenant_id, async (db) => {
-    const u = (await db.query(
+    const u = (await db.query<{ role: Role; status: string; has_mfa: boolean; mfa_required: boolean | null }>(
       `SELECT u.role, u.status,
               EXISTS (SELECT 1 FROM mfa_enrollments m
                        WHERE m.tenant_id = u.tenant_id AND m.user_id = u.id AND m.confirmed_at IS NOT NULL) AS has_mfa,
               (COALESCE((SELECT p.mfa_required FROM tenant_policies p WHERE p.tenant_id = u.tenant_id), TRUE)
                OR u.mfa_enrollment_required_at IS NOT NULL) AS mfa_required
          FROM users u WHERE u.id = $1 AND u.tenant_id = $2`,
-      [s.user_id, s.tenant_id])).rows[0];
+      [s.user_id, s.tenant_id])).rows.at(0);
     if (!u || u.status !== "active") return UNAUTHENTICATED;
     return handler({
       tenantId: s.tenant_id,
@@ -81,7 +87,7 @@ export async function withAuth<T>(
       authTime: s.auth_time,
       idleExpiresAt: refreshed ?? s.idle_expires_at,
       absoluteExpiresAt: s.absolute_expires_at,
-      hasConfirmedMfa: u.has_mfa === true,
+      hasConfirmedMfa: u.has_mfa,
       mfaRequired: u.mfa_required !== false,
     }, db);
   });
@@ -97,7 +103,8 @@ export type LoginChallenge = {
  */
 export async function findChallenge(rawToken: string | undefined): Promise<LoginChallenge | null> {
   if (!rawToken) return null;
-  const c = (await pool.query("SELECT * FROM auth_challenge_lookup($1)", [hashToken(rawToken)])).rows[0];
+  const c = (await pool.query<{ id: string; tenant_id: string; user_id: string; purpose: string; attempts: number; max_attempts: number }>(
+    "SELECT * FROM auth_challenge_lookup($1)", [hashToken(rawToken)])).rows.at(0);
   if (!c) return null;
   return { id: c.id, tenantId: c.tenant_id, userId: c.user_id, purpose: c.purpose, attempts: c.attempts, maxAttempts: c.max_attempts };
 }
@@ -111,7 +118,8 @@ const PERMISSIONS: Record<Role, ReadonlySet<string>> = {
   member:  new Set([]), // own-account actions are checked by object ownership, not by role
   auditor: new Set(["user:read", "audit:read"]),
 };
-export const can = (role: Role, perm: string): boolean => PERMISSIONS[role]?.has(perm) ?? false;
+// Deny by default: a role missing from the map (the database allows none) has no permission.
+export const can = (role: Role, perm: string): boolean => Object.hasOwn(PERMISSIONS, role) && PERMISSIONS[role].has(perm);
 
 /**
  * Who may reset whose second factor, and who may unlock whose account (contract section 7). An admin may reset a member or an

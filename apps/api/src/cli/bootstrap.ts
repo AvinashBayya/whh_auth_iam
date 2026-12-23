@@ -82,7 +82,7 @@ if (import.meta.url === pathToFileURL(process.argv[1]).href) {
     } finally {
       await pool.end();
     }
-  })().catch((err) => {
+  })().catch((err: unknown) => {
     console.error(err instanceof Error ? err.message : String(err));
     process.exit(1);
   });

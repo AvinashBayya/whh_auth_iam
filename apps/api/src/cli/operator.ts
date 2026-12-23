@@ -139,7 +139,7 @@ export type Flags = Record<string, string | string[] | boolean | undefined>;
 export function parseFlags(argv: string[], spec: FlagSpec): Flags {
   const out: Flags = {};
   for (let i = 0; i < argv.length; i++) {
-    const a = argv[i]!;
+    const a = argv[i];
     const name = a.startsWith("--") ? a.slice(2) : undefined;
     const kind = name !== undefined && Object.hasOwn(spec, name) ? spec[name] : undefined;
     if (!name || !kind) throw new OperatorError("bad_arguments", `Unknown argument: ${a}`);
@@ -147,8 +147,8 @@ export function parseFlags(argv: string[], spec: FlagSpec): Flags {
       out[name] = true;
       continue;
     }
-    if (i + 1 >= argv.length || argv[i + 1]!.startsWith("--")) throw new OperatorError("bad_arguments", `--${name} needs a value.`);
-    const value = argv[++i]!;
+    if (i + 1 >= argv.length || argv[i + 1].startsWith("--")) throw new OperatorError("bad_arguments", `--${name} needs a value.`);
+    const value = argv[++i];
     if (kind === "many") out[name] = [...((out[name] as string[] | undefined) ?? []), value];
     else if (out[name] !== undefined) throw new OperatorError("bad_arguments", `--${name} is given twice.`);
     else out[name] = value;

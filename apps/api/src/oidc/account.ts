@@ -39,7 +39,7 @@ export async function applicationAccess(tenantId: string, userId: string, applic
        LEFT JOIN application_entitlements e ON e.tenant_id = t.id AND e.application_id = a.id
       WHERE t.id = $1`,
     [tenantId, userId, applicationKey],
-  )).rows[0]);
+  )).rows.at(0));
   if (!row?.entitled) return { ok: false, reason: "no_entitlement" };
   if (row.roles.length === 0) return { ok: false, reason: "no_role" };
   return { ok: true, orgSlug: row.slug, email: row.email, emailVerified: row.email_verified, roles: row.roles };

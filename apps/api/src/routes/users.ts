@@ -34,10 +34,9 @@ export const unlockActorBucket = (tenantId: string, userId: string) => `unlock:a
 
 export type UserDeps = { config: AppConfig; mailer: FullMailer; clock: Clock };
 
-{ mayResetMfa };
-
 export function userRoutes(deps: UserDeps): FastifyPluginAsyncZod {
   const { config: cfg, mailer, clock } = deps;
+  // eslint-disable-next-line @typescript-eslint/require-await -- Fastify's async plugin form; it only registers routes
   return async (app) => {
     app.post(
       "/users/:id/mfa/reset",
@@ -62,7 +61,7 @@ export function userRoutes(deps: UserDeps): FastifyPluginAsyncZod {
                 WHERE u.id = $1 AND u.tenant_id = $2
                 FOR NO KEY UPDATE OF u`,
               [targetId, ctx.tenantId],
-            )).rows[0];
+            )).rows.at(0);
             if (!t) throw notFound();
 
             const refused = (reason: "self" | "role") =>
@@ -123,7 +122,7 @@ export function userRoutes(deps: UserDeps): FastifyPluginAsyncZod {
                 WHERE u.id = $1 AND u.tenant_id = $2
                 FOR NO KEY UPDATE OF u`,
               [targetId, ctx.tenantId],
-            )).rows[0];
+            )).rows.at(0);
             if (!t) throw notFound();
 
             const refused = (reason: "self" | "role") =>
@@ -191,14 +190,8 @@ export function userRoutes(deps: UserDeps): FastifyPluginAsyncZod {
           cfg,
           { permission: "user:read" },
           async (ctx, db) => {
-            let rows: Array<{
-              id: string;
-              email: string;
-              role: string;
-              status: string;
-              last_login_at: Date | null;
-              created_at: Date;
-            }>;
+            type UserRow = { id: string; email: string; role: string; status: string; last_login_at: Date | null; created_at: Date };
+            let rows: UserRow[];
 
             if (after) {
               const cursorExists = await db.query(
@@ -209,7 +202,7 @@ export function userRoutes(deps: UserDeps): FastifyPluginAsyncZod {
                 throw notFound();
               }
               rows = (
-                await db.query(
+                await db.query<UserRow>(
                   `SELECT id, email, role, status, last_login_at, created_at
                      FROM users
                     WHERE tenant_id = $1
@@ -223,7 +216,7 @@ export function userRoutes(deps: UserDeps): FastifyPluginAsyncZod {
               ).rows;
             } else {
               rows = (
-                await db.query(
+                await db.query<UserRow>(
                   `SELECT id, email, role, status, last_login_at, created_at
                      FROM users
                     WHERE tenant_id = $1

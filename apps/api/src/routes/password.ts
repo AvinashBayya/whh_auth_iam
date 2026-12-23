@@ -54,6 +54,7 @@ class ResetTokenFailure extends Error {
 export function passwordRoutes(deps: PasswordDeps): FastifyPluginAsyncZod {
   const { config: cfg, mailer, blocklist, dummyHash, clock } = deps;
 
+  // eslint-disable-next-line @typescript-eslint/require-await -- Fastify's async plugin form; it only registers routes
   return async (app) => {
     app.post(
       "/t/:slug/auth/password/forgot",
@@ -92,7 +93,7 @@ export function passwordRoutes(deps: PasswordDeps): FastifyPluginAsyncZod {
             `SELECT id, email, status, mfa_enrollment_required_at IS NOT NULL AS in_recovery
                FROM users WHERE tenant_id = $1 AND email = $2 FOR NO KEY UPDATE`,
             [tenant.id, email],
-          )).rows[0];
+          )).rows.at(0);
           if (!user) return { sent: false as const, reason: "unknown_user", userId: null };
           if (user.status !== "active") return { sent: false as const, reason: "not_active", userId: user.id };
           // An account in owner recovery (from the recovery until its owner has a second factor
@@ -167,12 +168,12 @@ export function passwordRoutes(deps: PasswordDeps): FastifyPluginAsyncZod {
               const found = (await db.query<{ user_id: string }>(
                 "SELECT user_id FROM password_reset_tokens WHERE tenant_id = $1 AND token_hash = $2",
                 [tenant.id, tokenHash],
-              )).rows[0];
+              )).rows.at(0);
               if (!found) throw invalidToken();
               const user = (await db.query<{ email: string; status: string }>(
                 "SELECT email, status FROM users WHERE id = $1 AND tenant_id = $2 FOR NO KEY UPDATE",
                 [found.user_id, tenant.id],
-              )).rows[0];
+              )).rows.at(0);
               // Read again under the lock: the token may have been used or deleted while this
               // request waited its turn.
               const tok = (await db.query<{ id: string; expires_at: Date; used_at: Date | null; issued_by: ResetLinkIssuer }>(
@@ -180,7 +181,7 @@ export function passwordRoutes(deps: PasswordDeps): FastifyPluginAsyncZod {
                   WHERE tenant_id = $1 AND token_hash = $2 AND user_id = $3
                   FOR UPDATE`,
                 [tenant.id, tokenHash, found.user_id],
-              )).rows[0];
+              )).rows.at(0);
               if (!user || !tok) throw invalidToken();
               const row = { ...tok, user_id: found.user_id, email: user.email, status: user.status };
               if (row.used_at !== null) throw new ResetTokenFailure(row.user_id, row.id, "used");
@@ -235,7 +236,7 @@ export function passwordRoutes(deps: PasswordDeps): FastifyPluginAsyncZod {
                     resourceId: err.tokenId, outcome: "failure", ip, userAgent: ua, metadata: { reason: err.reason },
                   }
                 : null,
-              onAuditError: (event, err) => auditWriteFailed(req.log, event.action, err),
+              onAuditError: (event, err) => { auditWriteFailed(req.log, event.action, err); },
             },
           );
         } catch (err) {
@@ -315,7 +316,7 @@ export function passwordRoutes(deps: PasswordDeps): FastifyPluginAsyncZod {
           const cur = (await db.query<{ auth_methods: string[] }>(
             "SELECT auth_methods FROM sessions WHERE id = $1 AND tenant_id = $2",
             [ctx2.sessionId, ctx2.tenantId],
-          )).rows[0];
+          )).rows.at(0);
           const revoked = await revokeUserSessions(db, ctx2.tenantId, ctx2.userId, "password_changed", ctx2.sessionId);
           // Same person, same second-factor state, new token.
           const session = await rotateSession(db, ctx2, cfg, {

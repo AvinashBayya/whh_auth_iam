@@ -18,8 +18,8 @@ export const PAGE_HEADERS: Readonly<Record<string, string>> = Object.freeze({
 const ESCAPES: Readonly<Record<string, string>> = { "&": "&amp;", "<": "&lt;", ">": "&gt;", "\"": "&quot;", "'": "&#39;" };
 
 /** HTML-escapes a value for an element's text or a quoted attribute. */
-export function escapeHtml(value: unknown): string {
-  return String(value ?? "").replace(/[&<>"']/g, (c) => ESCAPES[c]!);
+export function escapeHtml(value: string): string {
+  return value.replace(/[&<>"']/g, (c) => ESCAPES[c]);
 }
 
 /** A whole page. `title` is escaped here; `body` must already be safe HTML built with escapeHtml(). */

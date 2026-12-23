@@ -6,7 +6,7 @@ import { createCipheriv, createDecipheriv, hkdfSync, randomBytes } from "node:cr
 
 function dataKey(masterKey: Buffer, tenantId: string, keyVersion: number): Buffer {
   if (!Buffer.isBuffer(masterKey) || masterKey.length !== 32) throw new Error("masterKey must be 32 bytes");
-  return Buffer.from(hkdfSync("sha256", masterKey, Buffer.alloc(0), `iam-mfa-secret|v${keyVersion}|${tenantId}`, 32));
+  return Buffer.from(hkdfSync("sha256", masterKey, Buffer.alloc(0), `iam-mfa-secret|v${String(keyVersion)}|${tenantId}`, 32));
 }
 
 const aad = (t: string, u: string, e: string): Buffer => Buffer.from(`${t}|${u}|${e}`);
@@ -27,7 +27,8 @@ export type SealedSecret = {
 };
 
 export type OpenInput = {
-  masterKeys: Record<number, Buffer>;
+  /** By version. A stored version may have no key here (one taken out of the configuration). */
+  masterKeys: Partial<Record<number, Buffer>>;
   keyVersion: number;
   tenantId: string;
   userId: string;
@@ -66,7 +67,7 @@ const SEAL_PURPOSES: readonly SealPurpose[] = ["application-secret", "signing-ke
 
 function purposeKey(masterKey: Buffer, purpose: SealPurpose, keyVersion: number): Buffer {
   if (!Buffer.isBuffer(masterKey) || masterKey.length !== 32) throw new Error("masterKey must be 32 bytes");
-  return Buffer.from(hkdfSync("sha256", masterKey, Buffer.alloc(0), `whh-seal|v${keyVersion}|${purpose}`, 32));
+  return Buffer.from(hkdfSync("sha256", masterKey, Buffer.alloc(0), `whh-seal|v${String(keyVersion)}|${purpose}`, 32));
 }
 
 function purposeAad(purpose: SealPurpose, id: string): Buffer {
@@ -77,7 +78,7 @@ function purposeAad(purpose: SealPurpose, id: string): Buffer {
 
 export type SealForInput = { masterKey: Buffer; keyVersion: number; purpose: SealPurpose; id: string; plaintext: Uint8Array };
 export type OpenForInput = {
-  masterKeys: Record<number, Buffer>; keyVersion: number; purpose: SealPurpose; id: string; ciphertext: Buffer; nonce: Buffer;
+  masterKeys: Partial<Record<number, Buffer>>; keyVersion: number; purpose: SealPurpose; id: string; ciphertext: Buffer; nonce: Buffer;
 };
 
 export function sealFor({ masterKey, keyVersion, purpose, id, plaintext }: SealForInput): SealedSecret {

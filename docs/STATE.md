@@ -15,9 +15,9 @@ Last updated: 2026-12-22, Claude Opus 5.5 in Claude Code (VS Code extension).
 | Brief | `docs/stage-4a-prompt.md` (the owner's file; untracked, never committed, like `docs/prompts/`) |
 | Phase | 0 (baseline, Stage 3 fixes, CI checks). Report to the owner before Phase 1 |
 | Branch | `stage-4a`, from `main` at `f0ff5c3` |
-| Last commit | The commit that adds this version: "ci: coverage gate; gitleaks findings recorded; ESLint and knip set up". Before it: `fedb0cb` (gitleaks, OSV-Scanner) |
-| Pushed? | `fedb0cb` pushed (CI 50997104483: test job green; gitleaks found five test passwords, now recorded). This commit: not yet |
-| Tests on last commit | `npm test` exit 0 (unit, config, egress check, tsc); `npm run test:db:coverage` 232 of 232 in 21 files, 5 SQL tests, catalogue 55 pairs, coverage lines 96.73% (8835/9133), branches 87.64% (2192/2501), at or above the gate; superuser run 232 of 232 |
+| Last commit | The commit that adds this version: "lint: service code, core and demo clean under strict type-checked rules". Before it: `035ce9c` (coverage gate, gitleaks findings recorded, ESLint and knip set up) |
+| Pushed? | `035ce9c` pushed; CI 50998940197 green, log read in full (gitleaks: 80 commits, no leaks; OSV: nothing High or Critical, three moderate dev-only advisories listed; coverage in CI lines 97.08%, branches 87.71%; 232 of 232 under each owner). This commit: not yet |
+| Tests on last commit | Run 23 December on this commit's code: `npm test` exit 0 (seven unit files, no-outside-calls check, type check); `npm run test:db:coverage` 232 of 232 in 21 files, 5 SQL files, catalogue 55 pairs, lines 96.85% (8,891 of 9,180), branches 87.84% (2,196 of 2,500), exit 0; superuser owner 232 of 232. ESLint clean on service, core, demo and scripts |
 
 ## Phase 0 baseline (21-22 December 2026)
 
@@ -37,26 +37,30 @@ Last updated: 2026-12-22, Claude Opus 5.5 in Claude Code (VS Code extension).
 | 2 | Roadmap: Stage 3 done, trial alongside Stage 4a | Done, `5bea6d6` |
 | 3 | F1 (High): a new sign-in ends the session it replaces; a confirmed sign-out ends the session behind it | Waiting for the owner (below) |
 | 3 | F2 (Medium): product limits count only authenticated requests; IPv6 /64 per-address | Designed; waiting for the owner (below) |
-| 3 | F3 (Low): refresh and userinfo apply the organisation's MFA policy | Built and tested; waiting for the owner (below). Kept outside the tree meanwhile |
+| 3 | F3 (Low): refresh and userinfo apply the organisation's MFA policy | Built and tested; waiting for the owner (below). The work itself was lost with the scratchpad; its build commands are recovered outside the repository (see Uncommitted work) |
 | 3 | F4 (Low): refreshed `amr`/`acr` reflect the factors still held | Done, `0fc949e` (decision 115, migration 014) |
 | 3 | F5 (Low): hosted/production refuses a superuser, table-owning or BYPASSRLS runtime role | Done, `a555a7b` (decision 114) |
-| 4 | CI checks: gitleaks and OSV-Scanner | In CI (decision 116). gitleaks' five findings (test passwords) recorded in `.gitleaksignore`; OSV's first result to read |
-| 4 | CI checks: c8 | In CI from this commit (decision 117): baseline lines 96.73%, branches 87.64%; fails below 96.7% / 87.6% |
-| 4 | CI checks: ESLint (strict type-checked), knip | Set up in this commit (`eslint.config.mjs`, `knip.json`, `npm run lint`), not yet in CI. knip: 44 unused exports in service code fixed; left: `revokeSession` (unused until F1) and six exports in two test helpers. ESLint: 1,528 findings (347 service code, 1,151 tests, 30 demo), being fixed in service code; test files wait for the owner |
+| 4 | CI checks: gitleaks and OSV-Scanner | In CI (decision 116), green in CI 50998940197: no leaks; OSV nothing High or Critical. OSV's deprecated `--output` flag replaced by `--output-file` in this commit |
+| 4 | CI checks: c8 | In CI (decision 117): baseline lines 96.73%, branches 87.64%; fails below 96.7% / 87.6%. CI 50998940197 measured 97.08% / 87.71% |
+| 4 | CI checks: ESLint (strict type-checked), knip | Set up in `035ce9c`. ESLint: service code, `packages/core`, demo and scripts clean in this commit (377 fixed, 19 per-line disables with reasons; decision 118) and checked in CI from this commit (step "Code rules"); 1,151 findings left, all in test files, waiting for the owner; they join the CI step when fixed. knip: left `revokeSession` (unused until F1) and six exports in two test helpers (test files); a CI step once those are settled |
 | 4 | CI checks: Semgrep CE, Playwright (Chromium, Firefox) | Waiting for the owner (rule licence; browser download on this machine) |
-| 5 | `docs/STAGE-4A-AUDIT.md` | Not started |
+| 5 | `docs/STAGE-4A-AUDIT.md` | Written; committed after this commit |
 
 ## Next step
 
-Phase 0 item 3 (F2, while F1 and F3 wait), then 4 and 5, each test-first and in its own
-commit. Then report to the owner before Phase 1.
+Phase 0 item 5: `docs/STAGE-4A-AUDIT.md` (baseline, fixes, tool findings, anything unsafe,
+ranked). Then report to the owner before Phase 1, restating the questions below. F1, F2, F3,
+the test-file lint fixes, Semgrep and Playwright wait for the owner's answers.
 
 ## Uncommitted work
 
-None in the tree. `docs/prompts/` and `docs/stage-4a-prompt.md` are the owner's and are never
-committed. The F3 work, built and tested but waiting for the owner, is kept outside the tree in the
-session scratchpad (`f3/`: the migration, its test, a patch of its records); its migration becomes
-`015_mfa_policy_for_products.sql`.
+`docs/STAGE-4A-AUDIT.md`, written and committed next. `docs/prompts/` and `docs/stage-4a-prompt.md` are the owner's and are never
+committed. The F3 work, built and tested but waiting for the owner, was kept in the session
+scratchpad, which was emptied on 23 December (Docker Desktop had stopped too). The commands that built it
+(its test, its migration, its records) were recovered from the session transcript into
+`D:\iam-service-stage0\stage4a-parked\f3-recovery\` (outside the repository; `INDEX.txt` lists them in
+order). They were written on top of `a555a7b`, before F4, so the rebuild after approval starts
+again from the test, and its migration becomes `015_mfa_policy_for_products.sql`.
 
 ## Waiting for the owner
 
@@ -87,8 +91,10 @@ session scratchpad (`f3/`: the migration, its test, a patch of its records); its
   goes, and with it one name in `packages/core/tests/config-stage3.test.ts`. Open design point:
   what the product's failure bucket does when full (proposal: counted only, never refusing,
   because refusing before the secret is checked would block the real product again).
-- **Item 4.** (1) May existing test files be edited for ESLint's findings (about 900 lines, mechanical,
-  no assertion changed)? (2) Are Semgrep's registry packs for TypeScript and Node "open rule sets"?
+- **Item 4.** (1) May existing test files be edited for ESLint's findings (1,151 findings, mechanical,
+  no assertion changed), and may node:test's `test()` be named a known-safe call for
+  `no-floating-promises` (the option typescript-eslint documents for it) instead of 232 `void`s?
+  This also covers removing `export` from six unused test-helper exports (knip). (2) Are Semgrep's registry packs for TypeScript and Node "open rule sets"?
   Their licence (Semgrep Rules License v1.0) allows scanning our own code but is not open source.
   (3) May Playwright download Chromium and Firefox on this machine (about 300 MB, under
   `%LOCALAPPDATA%\ms-playwright`, rule 14)? Otherwise the browser tests run in CI only.
@@ -114,6 +120,7 @@ first-party applications, the unused `oidc_clients` table (A-5), and the M-3 rou
 
 ## Kept outside the repository
 
+- F3's recovered build commands: `D:\iam-service-stage0\stage4a-parked\f3-recovery\` (see above).
 - The Stage 3 reviewer's proofs: `D:\iam-service-stage0\stage3-review-proofs\review.proofs.test.ts`.
   Written against `b47062b`. To run: copy into `apps/api/tests/`, then
   `TEST_DB=iam_test_rev node scripts/db-test.mjs --only=review.proofs.test.ts`. Each passing test is

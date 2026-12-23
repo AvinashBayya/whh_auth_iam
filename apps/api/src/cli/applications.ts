@@ -46,15 +46,15 @@ function appKey(f: Flags, flag = "app"): string {
 }
 
 function appName(n: string): string {
-  // eslint-disable-next-line no-control-regex
-  if ([...n].length < 1 || [...n].length > 100 || n.trim() === "" || /[\u0000-\u001f\u007f]/.test(n)) {
+  const length = Array.from(n).length; // in Unicode code points, as PostgreSQL's char_length counts
+  if (length < 1 || length > 100 || n.trim() === "" || /[\u0000-\u001f\u007f]/.test(n)) {
     throw new OperatorError("bad_arguments", "--name must be 1 to 100 characters, without control characters.");
   }
   return n;
 }
 
 function addresses(cfg: AppConfig, list: string[], flag: string): string[] {
-  if (list.length > MAX_ADDRESSES_PER_KIND) throw new OperatorError("address_refused", `At most ${MAX_ADDRESSES_PER_KIND} --${flag} values.`);
+  if (list.length > MAX_ADDRESSES_PER_KIND) throw new OperatorError("address_refused", `At most ${String(MAX_ADDRESSES_PER_KIND)} --${flag} values.`);
   if (new Set(list).size !== list.length) throw new OperatorError("address_refused", `A --${flag} value is given twice.`);
   const allowHttpLoopback = httpLoopbackAllowed(cfg.nodeEnv, cfg.deploymentMode);
   for (const u of list) {
@@ -66,7 +66,7 @@ function addresses(cfg: AppConfig, list: string[], flag: string): string[] {
 
 async function findApp(db: OperatorDb, key: string, ctx: FailureContext): Promise<AppRow> {
   const a = (await db.query<AppRow>(
-    "SELECT id, key, name, type, require_mfa, status FROM applications WHERE key = $1 FOR UPDATE", [key])).rows[0];
+    "SELECT id, key, name, type, require_mfa, status FROM applications WHERE key = $1 FOR UPDATE", [key])).rows.at(0);
   if (!a) throw new OperatorError("unknown_application", `No application with the key "${key}".`);
   ctx.resourceId = a.id;
   return a;
@@ -74,7 +74,7 @@ async function findApp(db: OperatorDb, key: string, ctx: FailureContext): Promis
 
 export async function findTenant(db: OperatorDb, slug: string, ctx: FailureContext): Promise<{ id: string; slug: string }> {
   const t = (await db.query<{ id: string; slug: string; status: string }>(
-    "SELECT id, slug, status FROM tenants WHERE slug = $1", [slug])).rows[0];
+    "SELECT id, slug, status FROM tenants WHERE slug = $1", [slug])).rows.at(0);
   if (!t || t.status === "deleted") throw new OperatorError("unknown_organisation", `No organisation with the slug "${slug}".`);
   ctx.tenantId = t.id;
   return t;
@@ -84,7 +84,7 @@ function newSecret(cfg: AppConfig, applicationId: string): { secret: string; sea
   const raw = randomBytes(32);
   const secret = raw.toString("base64url");
   const sealed = sealFor({
-    masterKey: cfg.keys.byVersion[cfg.keys.activeVersion]!, keyVersion: cfg.keys.activeVersion,
+    masterKey: cfg.keys.byVersion[cfg.keys.activeVersion], keyVersion: cfg.keys.activeVersion,
     purpose: "application-secret", id: applicationId, plaintext: Buffer.from(secret, "utf8"),
   });
   raw.fill(0);
@@ -107,7 +107,7 @@ async function countAssignments(db: OperatorDb, applicationId: string, roleKey?:
     const r = await db.query<{ n: number }>(
       `SELECT count(*)::int AS n FROM user_application_roles WHERE tenant_id = $1 AND application_id = $2 ${roleKey ? "AND role_key = $3" : ""}`,
       roleKey ? [tenantId, applicationId, roleKey] : [tenantId, applicationId]);
-    n += r.rows[0]!.n;
+    n += r.rows[0].n;
   });
   return n;
 }
@@ -140,7 +140,7 @@ const COMMANDS: Record<string, Command> = {
       }
       const a = (await db.query<{ id: string }>(
         "INSERT INTO applications (key, name, type, require_mfa) VALUES ($1, $2, $3, $4) RETURNING id",
-        [key, name, type, requireMfa])).rows[0]!;
+        [key, name, type, requireMfa])).rows[0];
       ctx.resourceId = a.id;
       await storeAddresses(db, a.id, "login", login);
       await storeAddresses(db, a.id, "post_logout", postLogout);
@@ -188,7 +188,7 @@ const COMMANDS: Record<string, Command> = {
       const hasSecret = (await db.query("SELECT 1 FROM application_secrets WHERE application_id = $1", [a.id])).rowCount === 1;
       const lines = [
         `key: ${a.key}`, `name: ${JSON.stringify(a.name)}`, `type: ${a.type}`, `status: ${a.status}`,
-        `require_mfa: ${a.require_mfa}`, `secret: ${a.type === "web" ? (hasSecret ? "set (never shown again)" : "missing") : "none (public)"}`,
+        `require_mfa: ${String(a.require_mfa)}`, `secret: ${a.type === "web" ? (hasSecret ? "set (never shown again)" : "missing") : "none (public)"}`,
         ...uris.filter((u) => u.kind === "login").map((u) => `redirect_uri: ${u.uri}`),
         ...uris.filter((u) => u.kind === "post_logout").map((u) => `post_logout_redirect_uri: ${u.uri}`),
         `roles: ${roles.length ? roles.join(", ") : "(none)"}`,
@@ -204,9 +204,10 @@ const COMMANDS: Record<string, Command> = {
       const key = appKey(f);
       ctx.metadata = { application: key };
       const changed: string[] = [];
-      const name = one(f, "name") !== undefined ? appName(one(f, "name")!) : undefined;
-      const login = many(f, "redirect-uri") ? addresses(cfg, many(f, "redirect-uri")!, "redirect-uri") : undefined;
-      const postLogout = many(f, "post-logout-uri") ? addresses(cfg, many(f, "post-logout-uri")!, "post-logout-uri") : undefined;
+      const [nameFlag, loginFlag, postLogoutFlag] = [one(f, "name"), many(f, "redirect-uri"), many(f, "post-logout-uri")];
+      const name = nameFlag !== undefined ? appName(nameFlag) : undefined;
+      const login = loginFlag ? addresses(cfg, loginFlag, "redirect-uri") : undefined;
+      const postLogout = postLogoutFlag ? addresses(cfg, postLogoutFlag, "post-logout-uri") : undefined;
       const mfaFlag = one(f, "require-mfa");
       if (mfaFlag !== undefined && mfaFlag !== "true" && mfaFlag !== "false") throw new OperatorError("bad_arguments", "--require-mfa must be true or false.");
       const status = one(f, "status");
@@ -241,7 +242,7 @@ const COMMANDS: Record<string, Command> = {
       // Every grant, code and token issued to it stops at once (contract section 8).
       const ended = (await db.query("DELETE FROM oidc_records WHERE payload->>'clientId' = $1", [key])).rowCount ?? 0;
       return {
-        lines: [`Application "${key}" disabled. Its sign-ins, codes and tokens stopped working (${ended} records removed).`],
+        lines: [`Application "${key}" disabled. Its sign-ins, codes and tokens stopped working (${String(ended)} records removed).`],
         event: { action: "platform.application.disable", resourceType: "application", resourceId: a.id, metadata: { application: key, records_removed: ended } },
       };
     },
@@ -302,7 +303,7 @@ const COMMANDS: Record<string, Command> = {
       // The foreign key removes every assignment of it, in every organisation.
       await db.query("DELETE FROM application_roles WHERE application_id = $1 AND role_key = $2", [a.id, role]);
       return {
-        lines: [`Role "${role}" removed from "${key}", with ${removed} assignment${removed === 1 ? "" : "s"}.`],
+        lines: [`Role "${role}" removed from "${key}", with ${String(removed)} assignment${removed === 1 ? "" : "s"}.`],
         event: {
           action: "platform.application.role_remove", resourceType: "application", resourceId: a.id,
           metadata: { application: key, role, assignments_removed: removed },
@@ -346,13 +347,13 @@ const COMMANDS: Record<string, Command> = {
       const a = await findApp(db, key, ctx);
       await db.query("SELECT set_config('app.tenant_id', $1, true)", [t.id]);
       const removed = (await db.query<{ n: number }>(
-        "SELECT count(*)::int AS n FROM user_application_roles WHERE tenant_id = $1 AND application_id = $2", [t.id, a.id])).rows[0]!.n;
+        "SELECT count(*)::int AS n FROM user_application_roles WHERE tenant_id = $1 AND application_id = $2", [t.id, a.id])).rows[0].n;
       // The foreign key removes the organisation's assignments for it.
       const wasEnabled = (await db.query(
         "DELETE FROM application_entitlements WHERE tenant_id = $1 AND application_id = $2", [t.id, a.id])).rowCount === 1;
       return {
         lines: [wasEnabled
-          ? `"${key}" revoked for "${slug}", with ${removed} role assignment${removed === 1 ? "" : "s"}. Its users can no longer sign in to it.`
+          ? `"${key}" revoked for "${slug}", with ${String(removed)} role assignment${removed === 1 ? "" : "s"}. Its users can no longer sign in to it.`
           : `"${key}" was not enabled for "${slug}".`],
         tenantId: t.id,
         event: { action: "application.revoke", resourceType: "application", resourceId: a.id, metadata: { application: key, assignments_removed: removed, was_enabled: wasEnabled } },
@@ -377,7 +378,7 @@ export const APP_USAGE = `Usage:
 export async function runAppCommand(argv: string[], cfg: AppConfig): Promise<string[]> {
   const name = argv[0] === "role" ? `role ${argv[1] ?? ""}` : (argv[0] ?? "");
   const rest = argv.slice(argv[0] === "role" ? 2 : 1);
-  const cmd = Object.hasOwn(COMMANDS, name) ? COMMANDS[name]! : undefined;
+  const cmd = Object.hasOwn(COMMANDS, name) ? COMMANDS[name] : undefined;
   if (!cmd) throw new OperatorError("bad_arguments", APP_USAGE);
   return runOperatorCommand(cfg, { action: cmd.action, resourceType: "application", chain: cmd.chain ?? "platform" },
     async (db, ctx) => cmd.run(db, parseFlags(rest, cmd.flags), ctx, cfg));

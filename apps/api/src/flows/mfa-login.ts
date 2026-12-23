@@ -115,7 +115,7 @@ export async function secondFactorLogin(
       const user = (await db.query<{ email: string; status: string }>(
         "SELECT email, status FROM users WHERE id = $1 AND tenant_id = $2 FOR NO KEY UPDATE",
         [ch.userId, ch.tenantId],
-      )).rows[0];
+      )).rows.at(0);
       if (!user || user.status !== "active") throw failure("not_active", null);
 
       // Only a CONFIRMED enrollment is ever read here. Without one there is nothing to

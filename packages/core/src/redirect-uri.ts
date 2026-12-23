@@ -21,8 +21,7 @@ export function httpLoopbackAllowed(nodeEnv: string, deploymentMode: string): bo
 /** Why `uri` cannot be registered, or null when it can. */
 export function redirectUriProblem(uri: unknown, opts: { allowHttpLoopback: boolean }): string | null {
   if (typeof uri !== "string" || uri.length === 0) return "is empty";
-  if (uri.length > MAX_LENGTH) return `is longer than ${MAX_LENGTH} characters`;
-  // eslint-disable-next-line no-control-regex
+  if (uri.length > MAX_LENGTH) return `is longer than ${String(MAX_LENGTH)} characters`;
   if (/[\s\u0000-\u001f\u007f]/.test(uri)) return "contains white space or a control character";
   if (uri.includes("*")) return "contains a *";
   if (uri.includes("#")) return "contains a fragment (#)";
@@ -32,7 +31,7 @@ export function redirectUriProblem(uri: unknown, opts: { allowHttpLoopback: bool
   // Judged on the string as stored: the URL parser would read an https address with three slashes
   // and no host as if the path were the host.
   if (m[2] === "") return "has no host";
-  if (m[2]!.includes("@")) return "contains a user name or password";
+  if (m[2].includes("@")) return "contains a user name or password";
   let url: URL;
   try {
     url = new URL(uri);
