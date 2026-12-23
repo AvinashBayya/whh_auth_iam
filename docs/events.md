@@ -53,7 +53,7 @@ Every event has an `outcome`, `success` or `failure`. A failure names its cause 
 | `auth.login.failure` | organisation, log | failure | user; tenant when the organisation is not active | A login was refused | `unknown_user`, `bad_password`, `locked`, `not_active`, `password_reset_required`; in the log `unknown_tenant` | |
 | `auth.lockout` | organisation | failure | user | A lock was applied after failed sign-in attempts | | `lock_seconds` |
 | `auth.logout` | organisation | success | session | The session was ended by `POST /auth/logout` | | |
-| `session.revoked` | organisation | success | session | A session was ended by its owner (`DELETE /me/sessions/{id}`), or after too many failed step-ups | `step_up_failures` (as `metadata.reason` on a success) | `failures` |
+| `session.revoked` | organisation | success | session | A session was ended by its owner (`DELETE /me/sessions/{id}`), after too many failed step-ups, or by a new sign-in on the sign-in pages in the same browser (Stage 4a, F1; in the chain of the ended session's organisation) | `step_up_failures`, `replaced` (as `metadata.reason` on a success) | `failures` |
 | `user.invited` | organisation | success | invitation | An invitation was created | | `role` |
 | `user.invitation.cancelled` | organisation | success | invitation | An invitation was cancelled | | |
 | `auth.step_up.required` | organisation | failure | session | A sensitive action was refused because the second factor was not checked recently | | `action` |

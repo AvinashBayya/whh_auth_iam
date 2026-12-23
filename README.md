@@ -101,7 +101,12 @@ docs/              decisions, API contracts, stage reports, runbooks, original r
    platform-wide tables that hold no organisation's data (`findApplicationByKey()`,
    `loadSigningKeys()`). Stage 4a adds `runtimeRoleProblems()` in
    `apps/api/src/db/runtime-role.ts`: once, at startup, it reads from the system catalogue what the
-   service's own role is (F5). The operator commands for
+   service's own role is (F5); for F1, `oidcSessionOwner()` in `oidc-records.ts`, which says whose
+   service session a library session is behind, read before a sign-out ends it, and
+   `endReplacedSession()` in `apps/api/src/db/sessions.ts`, which, inside the new session's
+   `withTenant()` transaction, finds the session the browser held with `auth_session_lookup()`,
+   ends it in that session's own organisation, and sets the transaction's organisation back. The
+   operator commands for
    applications, signing keys and prune (stage 3) connect as the database owner role with
    `connectAsOwner()`, never with the pool, and never in the server.
 2. Tenant isolation tests pass before any feature is merged.

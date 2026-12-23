@@ -2,8 +2,10 @@
 // service session (the stage 1 cookie) is the only sign-in; the library's session and grants
 // follow it. Read through withAuth() and the guards' own rule (effectiveSession()), so a session
 // means the same here as on every JSON route.
+import type { PoolClient } from "pg";
 import { UNAUTHENTICATED, withAuth } from "../db/auth-context.ts";
-import { auditInTx } from "../db/tenant-db.ts";
+import { revokeSession } from "../db/sessions.ts";
+import { auditInTx, withTenant } from "../db/tenant-db.ts";
 import { effectiveSession, isPasswordFresh } from "../http/guards.ts";
 import type { Clock } from "../security/clock.ts";
 
@@ -71,29 +73,31 @@ export function methodsOf(session: Pick<ProductSession, "authMethods">): { amr: 
 }
 
 /**
- * RP-initiated logout (contract section 4): end the service session named by `rawToken`, whatever
- * its scope, with revoked_reason rp_logout, when it is a session of `userId` (the person the
- * library signed out). Every library record of that session stops working with it (section 2.4).
- * The audit event is written last, in the same transaction. Returns false when there was no such
- * live session to end (application log only).
+ * A confirmed sign-out (contract section 4): end, whatever their scope, with revoked_reason
+ * rp_logout, the service session named by `rawToken` and the one `behind` the library session
+ * that was signed out (Stage 4a, F1), each only when it is a session of `userId` (the person the
+ * library signed out). Every library record of each stops working with it (section 2.4). Each
+ * audit event is written last, in its session's transaction. `cookie`: the browser's own session
+ * was ended (its cookie is cleared); `any`: one of them was (otherwise the application log only).
  */
 export async function endServiceSession(
   rawToken: string | undefined,
   userId: string,
+  behind: { tenantId: string; userId: string; sessionId: string } | undefined,
   details: { application: string | null; ip: string | null; userAgent: string | null },
-): Promise<boolean> {
-  const ended = await withAuth(rawToken, async (ctx, db) => {
-    if (ctx.userId !== userId) return false;
-    const r = await db.query(
-      "UPDATE sessions SET revoked_at = now(), revoked_reason = 'rp_logout' WHERE id = $1 AND tenant_id = $2 AND revoked_at IS NULL",
-      [ctx.sessionId, ctx.tenantId],
-    );
-    if (r.rowCount !== 1) return false;
-    await auditInTx(db, ctx.tenantId, {
-      actorUserId: ctx.userId, action: "oidc.logout", resourceType: "session", resourceId: ctx.sessionId,
+): Promise<{ cookie: boolean; any: boolean }> {
+  const end = async (db: PoolClient, tenantId: string, sessionId: string): Promise<boolean> => {
+    if (!(await revokeSession(db, tenantId, sessionId, "rp_logout"))) return false;
+    await auditInTx(db, tenantId, {
+      actorUserId: userId, action: "oidc.logout", resourceType: "session", resourceId: sessionId,
       outcome: "success", ip: details.ip, userAgent: details.userAgent, metadata: { application: details.application },
     });
     return true;
-  });
-  return ended === true;
+  };
+  const own = await withAuth(rawToken, async (ctx, db) =>
+    ctx.userId === userId && await end(db, ctx.tenantId, ctx.sessionId) ? ctx.sessionId : null);
+  const cookie = typeof own === "string";
+  const other = behind !== undefined && behind.userId === userId && behind.sessionId !== own
+    && await withTenant(behind.tenantId, (db) => end(db, behind.tenantId, behind.sessionId));
+  return { cookie, any: cookie || other };
 }

@@ -1240,7 +1240,7 @@ test("23. RP-initiated logout ends the service session; an unregistered post-log
   assert.doesNotMatch(String(back.headers["set-cookie"] ?? ""), new RegExp(`${cfg.session.cookieName}=;`));
 });
 
-test("another person signing in on the pages of a browser where someone is signed in: the first is signed out after a question, the second goes on", async () => {
+test("another person signing in on the pages of a browser where someone is signed in: the first is signed out at once, the second goes on (Stage 4a, F1)", async () => {
   const first = await newOrg(P, sentP, "acc-switch-a");
   const second = await newOrg(P, sentP, "acc-switch-b");
   const b = browser();
@@ -1253,15 +1253,17 @@ test("another person signing in on the pages of a browser where someone is signe
   const secondSession = (await whoAmI(P, b.jar.get("sid")!)).sessionId;
   assert.notEqual(secondSession, firstSession);
 
-  // The library asks for the first person's sign-out: a page with a button, no script.
-  const ask = await b.resume(signedIn);
-  assert.equal(ask.statusCode, 200, ask.body);
-  assert.equal(titleOf(ask), "Sign out");
-  assert.doesNotMatch(ask.body, /<script/i);
-  const confirmed = await b.post("/oidc/session/end/confirm", { xsrf: xsrfOf(ask), logout: "yes" });
-  assert.equal(confirmed.statusCode, 303, confirmed.body);
-  // Back to the authorization, which ends with a code for the second person.
-  const code = codeOf(await b.resume(confirmed), web());
+  // The first person's session ended with that sign-in (Stage 4a, F1), so the library's sign-in
+  // in this browser ended too, and nobody is asked to sign them out. The same authorization is
+  // made again, without login; it needs no page, and ends with a code for the second person.
+  const ended = (await rows<{ revoked_reason: string | null }>(first.tenantId,
+    "SELECT revoked_reason FROM sessions WHERE id = $1 AND tenant_id = $2", [firstSession, first.tenantId]))[0]!;
+  assert.equal(ended.revoked_reason, "replaced");
+  const again = await b.resume(signedIn);
+  assert.equal(again.statusCode, 303, again.body);
+  const finished = await b.get(b.local(again.headers.location));
+  assert.equal(finished.statusCode, 303, `no page: ${titleOf(finished)}`);
+  const code = codeOf(await b.resume(finished), web());
   assert.equal((await idOf(web(), code)).claims.sub, await userIdByEmail(second.tenantId, second.ownerEmail));
   // The second person's service session was not ended by the first one's sign-out.
   assert.equal((await whoAmI(P, b.jar.get("sid")!)).sessionId, secondSession);

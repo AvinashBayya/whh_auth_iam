@@ -144,6 +144,30 @@ export function signinRoutes(deps: SigninDeps) {
     return finish(req, reply, interaction, session, cookies, !fresh);
   }
 
+  /**
+   * The same authorization request again, from the parameters the library kept. `withoutLogin`:
+   * with `login` taken out of `prompt`, because the person has just signed in on these pages.
+   */
+  function authorizationAgain(params: Record<string, unknown>, withoutLogin: boolean): string {
+    const again = new URL(OIDC_PATHS.authorization, cfg.origins.app);
+    for (const [k, v] of Object.entries(params)) {
+      if (typeof v !== "string") continue;
+      if (!withoutLogin || k !== "prompt") { again.searchParams.set(k, v); continue; }
+      const rest = v.split(" ").filter((p) => p !== "" && p !== "login").join(" ");
+      if (rest) again.searchParams.set(k, rest);
+    }
+    return again.toString();
+  }
+  /**
+   * Section 5.3 (Stage 4a, F1): another person's sign-in here ended the session this browser held,
+   * and with it the library's sign-in in this browser, to which this interaction belongs, so the
+   * library can no longer finish it. The same request is made again, once: it goes through with
+   * the new session, and asks for no password again (no `login`); the browser that holds the new
+   * session is the one that just signed in.
+   */
+  const afterAnotherPerson = (reply: FastifyReply, interaction: Interaction, cookies: string[]) =>
+    reply.code(303).headers({ ...PAGE_HEADERS, "Set-Cookie": cookies, Location: authorizationAgain(interaction.params, true) }).send();
+
   /** Ends the interaction with an error, which the library sends to the application. */
   async function refuse(req: FastifyRequest, reply: FastifyReply, error: string, description: string, cookies: string[]) {
     const returnTo = await lib().interactionResult(req.raw, reply.raw, { error, error_description: description }, { mergeWithLastSubmission: false });
@@ -237,7 +261,10 @@ export function signinRoutes(deps: SigninDeps) {
       if (!parsed.success) return again(401);
       let outcome;
       try {
-        outcome = await passwordLogin(req, deps, { slug: parsed.data.org, email: parsed.data.email, password: parsed.data.password });
+        outcome = await passwordLogin(req, deps, {
+          slug: parsed.data.org, email: parsed.data.email, password: parsed.data.password,
+          replaces: parseCookie(req.headers.cookie, cfg.session.cookieName),
+        });
       } catch (err) {
         if (err instanceof HttpError && err.statusCode === 401) return again(401);
         throw err;
@@ -246,10 +273,11 @@ export function signinRoutes(deps: SigninDeps) {
         return page(reply, 200, secondFactorPage({ uid, csrf: csrfFor(uid), appName, org: parsed.data.org }),
           [mfaCookieHeader(cfg.session.mfaCookieName, outcome.challengeToken, cfg.session.mfaChallengeTtlSeconds)]);
       }
+      const cookie = sessionCookieHeader(cfg.session.cookieName, outcome.session.rawToken);
+      if (outcome.replaced === "other_person") return afterAnotherPerson(reply, interaction, [cookie]);
       const session = await productSession(outcome.session.rawToken, clock);
       if (session) await markSignedIn(req, reply, session.sessionId);
-      return proceed(req, reply, await interactionOf(req, reply, uid) ?? interaction, session,
-        [sessionCookieHeader(cfg.session.cookieName, outcome.session.rawToken)]);
+      return proceed(req, reply, await interactionOf(req, reply, uid) ?? interaction, session, [cookie]);
     });
 
     // Section 5.4.
@@ -264,16 +292,16 @@ export function signinRoutes(deps: SigninDeps) {
       if (!parsed.success || !org) return again();
       let done;
       try {
-        done = await secondFactorLogin(req, deps, { slug: org, ...parsed.data });
+        done = await secondFactorLogin(req, deps, { slug: org, ...parsed.data, replaces: parseCookie(req.headers.cookie, cfg.session.cookieName) });
       } catch (err) {
         if (err instanceof HttpError && err.statusCode === 401) return again();
         throw err;
       }
+      const cookies = [sessionCookieHeader(cfg.session.cookieName, done.session.rawToken), clearCookieHeader(cfg.session.mfaCookieName)];
+      if (done.replaced === "other_person") return afterAnotherPerson(reply, interaction, cookies);
       const session = await productSession(done.session.rawToken, clock);
       if (session) await markSignedIn(req, reply, session.sessionId);
-      return proceed(req, reply, await interactionOf(req, reply, uid) ?? interaction, session, [
-        sessionCookieHeader(cfg.session.cookieName, done.session.rawToken), clearCookieHeader(cfg.session.mfaCookieName),
-      ]);
+      return proceed(req, reply, await interactionOf(req, reply, uid) ?? interaction, session, cookies);
     });
 
     // Section 5.5.
@@ -339,9 +367,7 @@ export function signinRoutes(deps: SigninDeps) {
           if (!verifyCsrfToken(cfg.keys.csrfSecret, `interaction:${uid}`, fields(req).csrf)) {
             return failPage(reply, 403, "Sign-in error", "This form could not be accepted. Go back to the application and start again.");
           }
-          const again = new URL(OIDC_PATHS.authorization, cfg.origins.app);
-          for (const [k, v] of Object.entries(stored.params)) if (typeof v === "string") again.searchParams.set(k, v);
-          return reply.code(303).headers({ ...PAGE_HEADERS, Location: again.toString() }).send();
+          return reply.code(303).headers({ ...PAGE_HEADERS, Location: authorizationAgain(stored.params, false) }).send();
         }
       }
       const interaction = await formPost(req, reply);

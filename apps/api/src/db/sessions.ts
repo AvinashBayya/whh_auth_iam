@@ -4,6 +4,7 @@ import { randomBytes, randomUUID } from "node:crypto";
 import type { PoolClient } from "pg";
 import type { AppConfig } from "../../../../packages/core/src/config.ts";
 import { hashToken, type SessionScope } from "./auth-context.ts";
+import { auditInTx } from "./tenant-db.ts";
 
 export type SessionPolicy = { mfa_required: boolean; session_idle_seconds: number; session_absolute_seconds: number };
 
@@ -72,6 +73,36 @@ export async function revokeSession(db: PoolClient, tenantId: string, sessionId:
     [sessionId, tenantId, reason],
   );
   return r.rowCount === 1;
+}
+
+/**
+ * Section 2.4 (Stage 4a, F1): the sign-in pages made the session `next` in a browser that held the
+ * session `heldToken`. The held one is ended in this transaction, with revoked_reason `replaced`
+ * and `session.revoked` in its organisation's chain, and every library record of it ends with it.
+ * When it was the same person's, the library's sessions move to `next` first (migration 016), so
+ * the sign-in in progress finishes; another person's end, and the caller makes the authorization
+ * request again. The held session's organisation comes from that session; the transaction's own is
+ * set again before this returns. Null when the browser held no live session.
+ */
+export async function endReplacedSession(
+  db: PoolClient, next: { id: string; tenantId: string; userId: string }, heldToken: string | undefined,
+  details: { ip: string | null; userAgent: string | null },
+): Promise<"same_person" | "other_person" | null> {
+  if (heldToken === undefined) return null;
+  const held = (await db.query<{ id: string; tenant_id: string; user_id: string }>(
+    "SELECT id, tenant_id, user_id FROM auth_session_lookup($1)", [hashToken(heldToken)])).rows.at(0);
+  if (!held) return null;
+  const same = held.tenant_id === next.tenantId && held.user_id === next.userId;
+  if (same) await db.query("SELECT oidc_sessions_move($1, $2)", [held.id, next.id]);
+  else await db.query("SELECT set_config('app.tenant_id', $1, true)", [held.tenant_id]);
+  if (await revokeSession(db, held.tenant_id, held.id, "replaced")) {
+    await auditInTx(db, held.tenant_id, {
+      actorUserId: held.user_id, action: "session.revoked", resourceType: "session", resourceId: held.id,
+      outcome: "success", ip: details.ip, userAgent: details.userAgent, metadata: { reason: "replaced" },
+    });
+  }
+  if (!same) await db.query("SELECT set_config('app.tenant_id', $1, true)", [next.tenantId]);
+  return same ? "same_person" : "other_person";
 }
 
 /** Revoke every live session of a user, optionally sparing one. Returns how many were revoked. */

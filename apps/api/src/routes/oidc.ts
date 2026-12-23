@@ -22,7 +22,7 @@ import { DISCOVERY_PATH, OIDC_PATHS } from "../oidc/provider.ts";
 import { currentOidcContext, runWithOidcContext, type OidcRequestContext } from "../oidc/request-context.ts";
 import { endServiceSession, productSession } from "../oidc/service-session.ts";
 import { clearCookieHeader, parseCookie } from "../http/cookies.ts";
-import { oidcSourceOwner, type SourceOwner } from "../db/oidc-records.ts";
+import { oidcSessionOwner, oidcSourceOwner, type SourceOwner } from "../db/oidc-records.ts";
 import { sha256 } from "../oidc/adapter.ts";
 import { installProtocolAudit, protocolLog } from "../oidc/protocol-audit.ts";
 import type { Clock } from "../security/clock.ts";
@@ -144,6 +144,11 @@ export function oidcRoutes({ config: cfg, provider, clock }: OidcRoutesOptions) 
   // answer is sent: the token endpoint answers 401 for invalid_client only. The address is the
   // one Fastify decided (libraryRequest()).
   provider?.use(async (ctx, next) => {
+    // Section 4 (Stage 4a, F1): the service session behind the library session this browser names,
+    // read before the library ends it, so that a confirmed sign-out ends that one too.
+    const confirming = ctx.method === "POST" && ctx.path === `${OIDC_PATHS.end_session}/confirm`;
+    const librarySession = confirming ? parseCookie(ctx.get("cookie") || undefined, provider.cookieName("session")) : undefined;
+    const behind = librarySession ? await oidcSessionOwner(sha256(librarySession)) : undefined;
     await next();
     if (ctx.method === "POST" && ctx.path === OIDC_PATHS.token && ctx.status === 401) {
       await rateLimitHit(`oidc:client_auth_fail:ip:${sha256Hex(ctx.ip || "unknown")}`, CLIENT_AUTH_WINDOW_SECONDS, rl.oidcClientAuthFailsPerIp);
@@ -155,16 +160,18 @@ export function oidcRoutes({ config: cfg, provider, clock }: OidcRoutesOptions) 
     // library signs the earlier person out, and the new person's session stays.
     const oidc = ctx.oidc as KoaContextWithOIDC["oidc"] | undefined; // unset when the library failed before it made it
     const accountId = oidc?.session?.accountId;
-    if (ctx.method === "POST" && ctx.path === `${OIDC_PATHS.end_session}/confirm` && ctx.status === 303 && oidc?.params?.logout) {
+    if (confirming && ctx.status === 303 && oidc?.params?.logout) {
       const application = oidc.client?.clientId ?? null;
-      const ended = accountId !== undefined && await endServiceSession(parseCookie(ctx.get("cookie") || undefined, cfg.session.cookieName), accountId, {
+      // Only the library session the library signed out: the one this browser named.
+      const signedOut = behind && oidc.session?.jti === librarySession ? behind : undefined;
+      const ended = accountId !== undefined && await endServiceSession(parseCookie(ctx.get("cookie") || undefined, cfg.session.cookieName), accountId, signedOut, {
         application,
         ip: ctx.ip || null,
         userAgent: ctx.get("user-agent").slice(0, 512) || null,
       });
-      if (ended) ctx.append("Set-Cookie", clearCookieHeader(cfg.session.cookieName));
+      if (ended && ended.cookie) ctx.append("Set-Cookie", clearCookieHeader(cfg.session.cookieName));
       // Section 4: logging out with no session of that person is written to the log only.
-      else protocolLog(currentOidcContext()?.log, "oidc.logout", "success", "no_session", application, ctx.ip || null);
+      if (!ended || !ended.any) protocolLog(currentOidcContext()?.log, "oidc.logout", "success", "no_session", application, ctx.ip || null);
     }
   });
   if (provider) installProtocolAudit(provider);

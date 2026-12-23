@@ -200,7 +200,8 @@ to `least(now + idle, absolute_expires_at)`, at most once a minute (stage 1 sect
 **Single sign-on.** A second application signs in without a password while the service session
 is usable, with the same `auth_time`. `prompt=login` and `max_age` (when exceeded) ignore the
 existing session: the person signs in again with the password and, if enrolled, the second
-factor, which creates a new service session.
+factor, which creates a new service session and ends the one the browser held (Stage 4a, F1;
+section 5.3).
 
 The `org` parameter never decides whose identity is issued. With a usable service session it is
 ignored. The organisation in every token is the service session's.
@@ -605,10 +606,12 @@ RP-initiated logout. Parameters: `id_token_hint` (recommended), `client_id`,
 The library shows the sign-out confirmation page (section 5.6), also when this browser has no
 library session (decision 102). Confirming (`POST /oidc/session/end/confirm`, with the library's
 own form token, and the service's `Origin` like every page post, section 5.1: checked before the
-library runs, `403` and the error page otherwise, decision 109) ends the library session and, when this browser's session cookie names a
-service session of the person the library signed out, that service session
-(`revoked_reason` `rp_logout`; the cookie is cleared), and with it every grant of that session
-(section 2.4), before the browser is sent to `post_logout_redirect_uri` with `state`, or to
+library runs, `403` and the error page otherwise, decision 109) ends the library session and the
+service sessions of the person the library signed out: the one this browser's session cookie
+names (the cookie is cleared) and, since Stage 4a (F1), the one behind the library session that
+was signed out, when that is another (`revoked_reason` `rp_logout` for each), and with them every
+grant of those sessions (section 2.4), before the browser is sent to `post_logout_redirect_uri`
+with `state`, or to
 `/oidc/session/end/success` (the plain "you are signed out" page). With no library session,
 nothing more ends (decision 103).
 
@@ -685,7 +688,18 @@ Calls the login function of `POST /t/{slug}/auth/login`. Results:
 - any failure: `401`, the sign-in page again with "The organisation, email or password is not
   right."; over a rate limit: `429` with `Retry-After`.
 
-Audit: as `POST /t/{slug}/auth/login`.
+**Stage 4a (F1).** When this sign-in makes a session, the live session the browser held (its
+session cookie), if any, is ended in the same transaction: `revoked_reason` `replaced`, and
+`session.revoked` with `metadata.reason` `replaced` in that session's organisation's chain. Every
+grant made through it ends with it (section 2.4). When it was the same person's, the library's
+sign-in in this browser moves to the new session, and the interaction is finished as above. When
+it was another person's, the library's sign-in in this browser ended with it, so the interaction
+cannot be finished: the answer is `303` to the same authorization request, every parameter the
+library kept unchanged except that `login` is taken out of `prompt` (the parameter is left out when
+nothing else is in it). It goes through with the new session without a page and without asking
+whether to sign the earlier person out; `auth_time` is the new sign-in's.
+
+Audit: as `POST /t/{slug}/auth/login`, and `session.revoked` for the ended session.
 
 ### 5.4 Second-factor page: POST /interaction/{uid}/mfa
 
@@ -693,9 +707,10 @@ Fields: `code` or `recovery_code`, `csrf`, and a hidden `org` written by the sig
 challenge cookie does not name the organisation; the field plays the part of the `/t/{slug}` path,
 and the challenge must have been issued by that organisation, decision 96). Calls the function of
 `POST /t/{slug}/auth/mfa/verify`.
-Success: the session cookie is set, the interaction is finished. Failure: `401`, the page again
-with "That code did not work."; `429` over a limit. All stage 2 rules hold: ten wrong codes
-block, replayed codes are refused.
+Success: the session cookie is set, the interaction is finished; the session the browser held is
+ended as in section 5.3 (Stage 4a, F1). Failure: `401`, the page again with "That code did not
+work."; `429` over a limit. All stage 2 rules hold: ten wrong codes block, replayed codes are
+refused.
 
 Audit: as `POST /t/{slug}/auth/mfa/verify`.
 
@@ -1194,6 +1209,9 @@ are refused. Decision 89.
   browser's session with a new one for the same person, end the old one with it (or move its
   grants to the new one); and let a confirmed sign-out also end the service session linked to the
   library session it signs out (decision 112).
+  **Stage 4a (F1, decision 121):** both done (sections 5.3 and 4, migration 016). After another
+  person's sign-in on the pages, the question no longer appears; it remains for a library sign-in
+  of one person in a browser whose cookie names another's session (the service's own sign-in).
 - **G-7 (review F2, Medium).** The per-client limits (section 2.10) are counted before the client
   is authenticated, from a `client_id` anyone can send. A request whose Basic secret is not valid
   percent-encoding is answered `invalid_request` (`400`), not `invalid_client`, so it is never

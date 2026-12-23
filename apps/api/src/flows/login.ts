@@ -6,7 +6,7 @@ import type { FastifyRequest } from "fastify";
 import type { PoolClient } from "pg";
 import type { AppConfig } from "../../../../packages/core/src/config.ts";
 import { auditInTx, findTenantBySlug, rateLimitHit, withTenant } from "../db/tenant-db.ts";
-import { createLoginChallenge, createSession } from "../db/sessions.ts";
+import { createLoginChallenge, createSession, endReplacedSession } from "../db/sessions.ts";
 import { invalidCredentials, rateLimited } from "../http/errors.ts";
 import { clientIp, clientUserAgent, recordFailure, sha256Hex } from "../http/guards.ts";
 import type { Clock } from "../security/clock.ts";
@@ -37,15 +37,18 @@ class LoginOvertaken extends Error {
 type CreatedSession = Awaited<ReturnType<typeof createSession>>;
 export type LoginOutcome =
   | { kind: "mfa_required"; challengeToken: string }
-  | { kind: "authenticated"; session: CreatedSession; scope: "full" | "enroll_only" };
+  | { kind: "authenticated"; session: CreatedSession; scope: "full" | "enroll_only"; replaced: "same_person" | "other_person" | null };
 
 /**
  * Checks the password of `email` in the organisation `slug`. Every failure throws the one
  * generic answer (invalidCredentials) or, over the address limit, rateLimited. On success: a
  * second-factor challenge to set as the challenge cookie, or a new session to set as the session
- * cookie.
+ * cookie. `replaces`: the session the browser holds, given by the sign-in pages; the new session
+ * ends it (endReplacedSession()).
  */
-export async function passwordLogin(req: FastifyRequest, deps: LoginDeps, input: { slug: string; email: string; password: string }): Promise<LoginOutcome> {
+export async function passwordLogin(
+  req: FastifyRequest, deps: LoginDeps, input: { slug: string; email: string; password: string; replaces?: string },
+): Promise<LoginOutcome> {
   const { config: cfg, dummyHash, clock } = deps;
   const ip = clientIp(req);
   const ua = clientUserAgent(req);
@@ -307,6 +310,7 @@ export async function passwordLogin(req: FastifyRequest, deps: LoginDeps, input:
       userAgent: ua,
       policy,
     });
+    const replaced = await endReplacedSession(db, { id: session.id, tenantId: tenant.id, userId: user.id }, input.replaces, { ip, userAgent: ua });
 
     await auditInTx(db, tenant.id, {
       actorUserId: user.id,
@@ -319,8 +323,8 @@ export async function passwordLogin(req: FastifyRequest, deps: LoginDeps, input:
       metadata: { scope },
     });
 
-    return session;
+    return { session, replaced };
   }).catch(overtaken);
 
-  return { kind: "authenticated", session: created, scope };
+  return { kind: "authenticated", session: created.session, scope, replaced: created.replaced };
 }

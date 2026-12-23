@@ -15,9 +15,9 @@ Last updated: 2026-12-22, Claude Opus 5.5 in Claude Code (VS Code extension).
 | Brief | `docs/stage-4a-prompt.md` (the owner's file; untracked, never committed, like `docs/prompts/`) |
 | Phase | 0 (baseline, Stage 3 fixes, CI checks). Report to the owner before Phase 1 |
 | Branch | `stage-4a`, from `main` at `f0ff5c3` |
-| Last commit | The commit that adds this version: "fix(F3): refresh and userinfo apply the organisation's MFA policy". Before it: `56f926b` (coverage gate, setup-node, owner's answers) |
-| Pushed? | `56f926b` pushed; CI 51318715321 green (conclusion read; the full log is read with this branch's next report). This commit: not yet |
-| Tests on last commit | Run 23 December on this commit's tree: `npm test` exit 0; `npm run test:db:coverage` 233 of 233 in 21 files, 5 SQL files, catalogue 55 pairs, lines 96.85%, branches 87.83%, exit 0; superuser owner 233 of 233 |
+| Last commit | The commit that adds this version: "fix(F1): a new sign-in ends the session it replaces; a sign-out ends the session behind it". Before it: `984a10e` (F3) |
+| Pushed? | `984a10e` pushed. This commit: not yet |
+| Tests on last commit | Run on this commit's tree: `npm test` exit 0; `npm run test:db:coverage` 236/236 pass, lines 96.94%, branches 87.96% (gate 96.23 / 86.64); the superuser run 236/236; SQL tests all pass; `tsc` and ESLint clean |
 
 ## Phase 0 baseline (21-22 December 2026)
 
@@ -35,9 +35,9 @@ Last updated: 2026-12-22, Claude Opus 5.5 in Claude Code (VS Code extension).
 |---|---|---|
 | 1 | Baseline | Done (above) |
 | 2 | Roadmap: Stage 3 done, trial alongside Stage 4a | Done, `5bea6d6` |
-| 3 | F1 (High): a new sign-in ends the session it replaces; a confirmed sign-out ends the session behind it | Approved (approval 4); next |
-| 3 | F2 (Medium): product limits count only authenticated requests; IPv6 /64 per-address | Approved (approval 5); after F1 |
-| 3 | F3 (Low): refresh and userinfo apply the organisation's MFA policy | Done in this commit (decision 120, migration 015) |
+| 3 | F1 (High): a new sign-in ends the session it replaces; a confirmed sign-out ends the session behind it | Done in this commit (decision 121, migration 016; approval 4 used for `stage3.acceptance.test.ts`) |
+| 3 | F2 (Medium): product limits count only authenticated requests; IPv6 /64 per-address | Approved (approval 5); next |
+| 3 | F3 (Low): refresh and userinfo apply the organisation's MFA policy | Done, `984a10e` (decision 120, migration 015) |
 | 3 | F4 (Low): refreshed `amr`/`acr` reflect the factors still held | Done, `0fc949e` (decision 115, migration 014) |
 | 3 | F5 (Low): hosted/production refuses a superuser, table-owning or BYPASSRLS runtime role | Done, `a555a7b` (decision 114) |
 | 4 | CI checks: gitleaks and OSV-Scanner | In CI (decision 116), green in CI 50998940197: no leaks; OSV nothing High or Critical. OSV's deprecated `--output` flag replaced by `--output-file` in `047d6b3` |
@@ -56,9 +56,9 @@ has a proposal that needs the owner's word too.
 
 ## Uncommitted work
 
-None in the tree. `docs/prompts/` and `docs/stage-4a-prompt.md` are the owner's and are never
-committed. F3 is rebuilt and committed (decision 120); its recovered commands stay outside the
-repository until Phase 0 is reported.
+None in the tree after this commit. `docs/prompts/` and `docs/stage-4a-prompt.md` are the owner's
+and are never committed. F3 is committed (decision 120); its recovered commands stay outside the
+repository until Phase 0 is reported. F1 is committed in this commit (decision 121).
 
 ## Waiting for the owner
 
@@ -117,7 +117,13 @@ The owner's answers to the Phase 0 report (23 December 2026):
 
 Used so far (name each in the Phase 0 report): permission 1 in `stage1.followup.test.ts` test L-9,
 one entry in its list of direct pool queries (`db/runtime-role.ts: query`) and one name in its
-README list (`runtimeRoleProblems()`), for F5.
+README list (`runtimeRoleProblems()`), for F5; and for F1, one more entry in the same list
+(`db/oidc-records.ts: query SELECT tenant_id, user_id, session_id FROM oidc_session_owner($1)`)
+and one more name (`oidcSessionOwner()`). Approval 4 used for F1: in `stage3.acceptance.test.ts`,
+"another person signing in on the pages…" (formerly line 1243) no longer expects the question:
+it checks that the first person's session ends (`replaced`) and that the one repeated request
+needs no page; every other assertion stays. The question page's no-script check moved to the new
+F1 sign-out test in `stage4a.review.test.ts`, where the question still appears.
 
 What Stage 3 settled stays, with its tests: D-1 and D-2, automatic `offline_access` consent for
 first-party applications, the unused `oidc_clients` table (A-5), and the M-3 route checks.

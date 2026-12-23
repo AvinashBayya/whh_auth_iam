@@ -59,6 +59,19 @@ export async function oidcGrantOwner(grantHash: Buffer): Promise<{ tenantId: str
     : undefined;
 }
 
+/**
+ * The service session behind a signed-in library session (migration 016), read before a sign-out
+ * ends it (contract section 4). Undefined for one that is anonymous or gone.
+ */
+export async function oidcSessionOwner(idHash: Buffer): Promise<{ tenantId: string; userId: string; sessionId: string } | undefined> {
+  const r = await pool.query<{ tenant_id: string | null; user_id: string | null; session_id: string | null }>(
+    "SELECT tenant_id, user_id, session_id FROM oidc_session_owner($1)", [idHash]);
+  const row = r.rows.at(0);
+  return row?.tenant_id && row.user_id && row.session_id
+    ? { tenantId: row.tenant_id, userId: row.user_id, sessionId: row.session_id }
+    : undefined;
+}
+
 export type SourceOwner = {
   tenantId: string; userId: string; sessionId: string | null; clientId: string | null;
   /** Its own lifetime has passed. */

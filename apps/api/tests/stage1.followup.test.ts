@@ -441,6 +441,7 @@ test("L-9: the connection pool is used directly only by the helpers that README 
     "db/oidc-records.ts: query SELECT oidc_record_destroy($1, $2)", // oidcRecordDestroy()
     "db/oidc-records.ts: query SELECT oidc_record_revoke_grant($1)", // oidcRecordRevokeGrant()
     "db/oidc-records.ts: query SELECT tenant_id, user_id, session_id FROM oidc_grant_owner($1)", // oidcGrantOwner()
+    "db/oidc-records.ts: query SELECT tenant_id, user_id, session_id FROM oidc_session_owner($1)", // oidcSessionOwner()
     "db/oidc-records.ts: query SELECT tenant_id, user_id, session_id, client_id, expired, live FROM oidc_source_owner($1, $2)", // oidcSourceOwner()
     "db/oidc-records.ts: query", // findApplicationByKey(): applications, addresses, sealed secret
     "db/oidc-records.ts: query", // loadSigningKeys(): the keys to publish
@@ -459,7 +460,7 @@ test("L-9: the connection pool is used directly only by the helpers that README 
   for (const name of ["findTenantBySlug()", "hasAnyTenant()", "isDbReady()", "rateLimitHit()", "auth_session_lookup()", "auth_challenge_lookup()", "recordAudit()",
     "oidcRecordUpsert()", "oidcRecordFind()", "oidcRecordFindByUid()", "oidcRecordConsume()", "oidcRecordDestroy()", "oidcRecordRevokeGrant()",
     "findApplicationByKey()", "loadSigningKeys()", "rateLimitReached()", "oidcGrantOwner()", "oidcSourceOwner()",
-    "runtimeRoleProblems()"]) {
+    "runtimeRoleProblems()", "oidcSessionOwner()"]) {
     assert.ok(readme.includes(`\`${name}\``), `README rule 1 names ${name}`);
   }
 });

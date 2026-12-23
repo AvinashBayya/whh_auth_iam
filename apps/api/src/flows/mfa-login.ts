@@ -5,7 +5,7 @@
 import type { FastifyRequest } from "fastify";
 import type { AppConfig } from "../../../../packages/core/src/config.ts";
 import { findChallenge } from "../db/auth-context.ts";
-import { consumeChallenge, countChallengeAttempt, createSession, loadPolicy } from "../db/sessions.ts";
+import { consumeChallenge, countChallengeAttempt, createSession, endReplacedSession, loadPolicy } from "../db/sessions.ts";
 import { auditInTx, findTenantBySlug, rateLimitHit, withTenant, type AuditEvent } from "../db/tenant-db.ts";
 import { notify, type FullMailer } from "../email/mailer.ts";
 import { parseCookie } from "../http/cookies.ts";
@@ -41,6 +41,8 @@ export type SecondFactorOutcome = {
   session: Awaited<ReturnType<typeof createSession>>;
   /** Recovery codes left, when one was used. */
   remaining: number | null;
+  /** Whose session the browser held, when the new session ended it (endReplacedSession()). */
+  replaced: "same_person" | "other_person" | null;
   email: string;
   slug: string;
 };
@@ -48,10 +50,11 @@ export type SecondFactorOutcome = {
 /**
  * Completes a sign-in with the second factor: the challenge named by the challenge cookie, which
  * must have been issued by the organisation `slug`. Every failure throws the one answer
- * (mfaVerificationFailed) or rateLimited. On success: the new full session.
+ * (mfaVerificationFailed) or rateLimited. On success: the new full session. `replaces`: the session
+ * the browser holds, given by the sign-in pages; the new session ends it.
  */
 export async function secondFactorLogin(
-  req: FastifyRequest, deps: SecondFactorDeps, input: { slug: string; code?: string; recovery_code?: string },
+  req: FastifyRequest, deps: SecondFactorDeps, input: { slug: string; code?: string; recovery_code?: string; replaces?: string },
 ): Promise<SecondFactorOutcome> {
   const { config: cfg, mailer, clock } = deps;
   const ip = clientIp(req);
@@ -151,6 +154,7 @@ export async function secondFactorLogin(
         // again, a new enrollment on this session asks for the password.
         mfaVerifiedAt: now, passwordVerifiedAt: null, ip, userAgent: ua, policy,
       });
+      const replaced = await endReplacedSession(db, { id: session.id, tenantId: ch.tenantId, userId: ch.userId }, input.replaces, { ip, userAgent: ua });
       // The one place where the count of wrong second factors starts again.
       await secondFactorSignInCompletedInTx(db, ch.tenantId, ch.userId);
       await db.query("UPDATE users SET last_login_at = now() WHERE id = $1 AND tenant_id = $2", [ch.userId, ch.tenantId]);
@@ -165,7 +169,7 @@ export async function secondFactorLogin(
         actorUserId: ch.userId, action: "auth.login.success", resourceType: "session", resourceId: session.id,
         outcome: "success", ip, userAgent: ua, metadata: { scope: "full", method },
       });
-      return { session, remaining, email: user.email, slug: tenant.slug };
+      return { session, remaining, replaced, email: user.email, slug: tenant.slug };
     });
   });
 
