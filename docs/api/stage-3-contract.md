@@ -342,23 +342,39 @@ session's `auth_methods`: `{pwd}` → `pwd`; `{pwd,otp}` →
 
 ### 2.10 Rate limits
 
-Counted with `rateLimitHit()` on its own connection, before the request reaches the library and
-outside any transaction. Over a limit: `429` with `Retry-After`.
+Counted with `rateLimitHit()` on its own connection, outside any transaction, before the request
+reaches the library unless the table says after. Over a limit: `429` with `Retry-After`. As
+changed by Stage 4a (F2, decision 122): a product's limits cannot be used to block its users.
 
 | Bucket | Limit | Setting |
 |---|---|---|
 | Authorization (`GET /oidc/auth`), per address | 60 per minute | `RL_OIDC_AUTHORIZE_PER_IP_PER_MIN` |
-| Authorization, per `client_id` | 600 per minute | `RL_OIDC_AUTHORIZE_PER_CLIENT_PER_MIN` |
 | Token (`POST /oidc/token`), per address | 600 per minute | `RL_OIDC_TOKEN_PER_IP_PER_MIN` |
-| Token, per client | 1200 per minute | `RL_OIDC_TOKEN_PER_CLIENT_PER_MIN` |
-| Failed client authentication, per address | 10 per 15 minutes | `RL_OIDC_CLIENT_AUTH_FAILS_PER_IP` |
+| Token, per product: requests that authenticated as it (counted after the library) | 1200 per minute | `RL_OIDC_TOKEN_PER_CLIENT_PER_MIN` |
+| Failed client authentication, per address (counted after the library) | 10 per 15 minutes | `RL_OIDC_CLIENT_AUTH_FAILS_PER_IP` |
+| Failed client authentication, per product (counted after the library) | counted, refuses nothing | the same window |
 
+- **An address** is an IPv4 address, or the /64 of an IPv6 address, however it is written; an
+  IPv4-mapped IPv6 address is its IPv4 address. This holds for every per-address limit of the
+  service, the stage 1 and 2 ones included (`addressBucket()`).
+- **A request that has not proved which product it comes from counts against its address only.**
+  An authorization request never proves it, so authorization has no per-product limit; the
+  former `RL_OIDC_AUTHORIZE_PER_CLIENT_PER_MIN` is not read, and when it is still set a startup
+  warning (`config.warning`) names it. A public product never authenticates, so it has no product
+  limit.
+- **A token request authenticated as a web product** when the library accepted its secret: it
+  answered with tokens, or with `invalid_grant`, `invalid_scope`, `unauthorized_client` or
+  `unsupported_grant_type`, which it gives only after the secret is checked. Only these count
+  towards the product's limit. A request naming a product that is over its limit is refused
+  before the library, whoever sends it: only the product's own requests fill that count.
+- **A failed client authentication** is `invalid_client` (`401`), or `invalid_request` to a request
+  with an `Authorization` header that the library refused before it found the product (a
+  malformed secret: not Basic, not base64, badly percent-encoded, empty). It counts against the
+  address, and a request from an address over the limit is refused before the library sees it,
+  with the right secret too. It also counts in the failure count of the product the request
+  names, which no refusal reads: it never stops that product's own requests.
 - The token endpoint's per-address limit is high because a product server sends every user's
   refreshes from one address.
-- Failed client authentication is limited per address, not per client: a per-client limit would
-  let anyone who knows a product's `client_id` stop that product's sign-ins by sending wrong
-  secrets. A failure is counted after the library answers `invalid_client`; a request from an
-  address over the limit is refused before the library sees it.
 - The sign-in pages use the stage 1 and 2 limits, because they call the same functions.
 - A `429` at the authorization endpoint is the plain error page (the request has not been
   validated, so the browser is not sent back to the product). At the token endpoint it is
@@ -424,7 +440,7 @@ Sign-in pages and the new JSON routes use the stage 1 conventions. JSON codes ad
 
 | Setting | Meaning |
 |---|---|
-| `RL_OIDC_*` | Section 2.10: `RL_OIDC_AUTHORIZE_PER_IP_PER_MIN`, `RL_OIDC_AUTHORIZE_PER_CLIENT_PER_MIN`, `RL_OIDC_TOKEN_PER_IP_PER_MIN`, `RL_OIDC_TOKEN_PER_CLIENT_PER_MIN`, `RL_OIDC_CLIENT_AUTH_FAILS_PER_IP` |
+| `RL_OIDC_*` | Section 2.10: `RL_OIDC_AUTHORIZE_PER_IP_PER_MIN`, `RL_OIDC_TOKEN_PER_IP_PER_MIN`, `RL_OIDC_TOKEN_PER_CLIENT_PER_MIN`, `RL_OIDC_CLIENT_AUTH_FAILS_PER_IP` (`RL_OIDC_AUTHORIZE_PER_CLIENT_PER_MIN` removed in Stage 4a, F2: named in a startup warning when set) |
 | `TRUSTED_PROXIES` | Phase 0, decision 74 |
 
 `TENANT_QUOTA_OIDC_APPS` (stage 0) stays unused: applications are platform-wide in stage 3.
@@ -1219,6 +1235,9 @@ are refused. Decision 89.
   endpoint for a minute, and a few more its authorizations; each IPv6 address is its own
   per-address bucket. Proposal: count the per-client token bucket only after the client has
   authenticated, and key the authorization bucket by client and address (decision 112).
+  **Stage 4a (F2, decision 122):** done as the brief set it (section 2.10): authorization counts
+  per address only; the product's token limit counts only requests that authenticated as it;
+  a malformed secret is a failed authentication; IPv6 addresses count by their /64.
 - **G-8 (review F3, Low).** `oidc_record_live` reads the stored session scope; it does not apply
   the organisation's `mfa_required` policy or `users.mfa_enrollment_required_at`, which make a
   session `enroll_only` for the routes. After the policy changes, a user without a second factor

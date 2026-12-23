@@ -78,15 +78,23 @@ accepts(base({ APP_ORIGIN: "https://dev.example.org" }));
 // ---- rate limits (section 2.10): defaults and bounds
 const rl = loadConfig(base()).rateLimits;
 assert.equal(rl.oidcAuthorizePerIpPerMin, 60);
-assert.equal(rl.oidcAuthorizePerClientPerMin, 600);
 assert.equal(rl.oidcTokenPerIpPerMin, 600);
 assert.equal(rl.oidcTokenPerClientPerMin, 1200);
 assert.equal(rl.oidcClientAuthFailsPerIp, 10);
 assert.equal(loadConfig(base({ RL_OIDC_TOKEN_PER_IP_PER_MIN: "900" })).rateLimits.oidcTokenPerIpPerMin, 900);
-for (const name of ["RL_OIDC_AUTHORIZE_PER_IP_PER_MIN", "RL_OIDC_AUTHORIZE_PER_CLIENT_PER_MIN", "RL_OIDC_TOKEN_PER_IP_PER_MIN",
+for (const name of ["RL_OIDC_AUTHORIZE_PER_IP_PER_MIN", "RL_OIDC_TOKEN_PER_IP_PER_MIN",
   "RL_OIDC_TOKEN_PER_CLIENT_PER_MIN", "RL_OIDC_CLIENT_AUTH_FAILS_PER_IP"]) {
   refuses(base({ [name]: "0" }), name);
   refuses(base({ [name]: "ten" }), name);
 }
+// Stage 4a (F2): the per-product authorization limit is gone. A setting left in place, whatever
+// its value, is named in one warning and not read.
+assert.equal("oidcAuthorizePerClientPerMin" in rl, false);
+const leftOver = (w: string): boolean => w.startsWith("RL_OIDC_AUTHORIZE_PER_CLIENT_PER_MIN ");
+for (const value of ["600", "0", "ten"]) {
+  accepts(base({ RL_OIDC_AUTHORIZE_PER_CLIENT_PER_MIN: value }));
+  assert.equal(loadConfig(base({ RL_OIDC_AUTHORIZE_PER_CLIENT_PER_MIN: value })).warnings.filter(leftOver).length, 1, value);
+}
+assert.equal(loadConfig(base()).warnings.some(leftOver), false);
 
 console.log("CONFIG STAGE 3 TESTS PASS");

@@ -7,10 +7,11 @@ import { runAppCommand } from "../src/cli/applications.ts";
 import { runKeysCommand } from "../src/cli/keys.ts";
 import { pool } from "../src/db/tenant-db.ts";
 import { createDummyHash, loadBlocklist } from "../src/security/passwords.ts";
-import { createOrg, loginSession, setMfaRequired, testConfig, whoAmI, ORIGIN, type Org, type SentMail } from "./helpers.ts";
-import { auditOf, closeApps, freshCode, makeApp, orgWithEnrolledOwner, rows, userIdByEmail } from "./stage2.helpers.ts";
+import { addressBucket, sha256Hex } from "../src/http/guards.ts";
+import { createOrg, login, loginSession, setMfaRequired, testConfig, whoAmI, ORIGIN, type Org, type SentMail } from "./helpers.ts";
+import { auditOf, capturedLogs, closeApps, freshCode, makeApp, orgWithEnrolledOwner, rows, userIdByEmail } from "./stage2.helpers.ts";
 import {
-  Browser, codeOf, csrfOf, readIdToken, titleOf, tokenRequest, tokensFor, userinfo, type Client, type Person, type Tokens,
+  basic, Browser, codeOf, csrfOf, readIdToken, titleOf, tokenRequest, tokensFor, userinfo, VERIFIER, type Client, type Person, type Tokens,
 } from "./stage3.browser.ts";
 
 const appUrl = new URL(process.env.DATABASE_URL ?? "postgres://iam_app:iam_app_dev@127.0.0.1:5433/iam_test");
@@ -48,14 +49,15 @@ after(async () => {
   await pool.end();
 });
 
-/** The organisation has the application, and its owner one of the application's roles. */
-async function grantWeb(org: Org): Promise<void> {
-  await runAppCommand(["enable", "--slug", org.slug, "--app", WEB.key], cfg);
+/** The organisation has the application, and its owner the application's viewer role. */
+async function grantApp(org: Org, key: string): Promise<void> {
+  await runAppCommand(["enable", "--slug", org.slug, "--app", key], cfg);
   const userId = await userIdByEmail(org.tenantId, org.ownerEmail);
   await rows(org.tenantId,
     `INSERT INTO user_application_roles (tenant_id, user_id, application_id, role_key)
-     SELECT $1, $2, id, 'viewer' FROM applications WHERE key = $3`, [org.tenantId, userId, WEB.key]);
+     SELECT $1, $2, id, 'viewer' FROM applications WHERE key = $3`, [org.tenantId, userId, key]);
 }
+const grantWeb = (org: Org): Promise<void> => grantApp(org, WEB.key);
 const refresh = (refreshToken: string) =>
   tokenRequest(P as never, ISSUER, web(), { grant_type: "refresh_token", refresh_token: refreshToken });
 const claimsOf = async (t: Tokens) => (await readIdToken(P as never, ISSUER, t.id_token)).claims;
@@ -72,13 +74,7 @@ async function signInWithFactor(b: Browser, org: Org, owner: { email: string; pa
 
 // ---------- F1: a signed-out person is signed out everywhere ----------
 
-async function grantPub(org: Org): Promise<void> {
-  await runAppCommand(["enable", "--slug", org.slug, "--app", PUB.key], cfg);
-  const userId = await userIdByEmail(org.tenantId, org.ownerEmail);
-  await rows(org.tenantId,
-    `INSERT INTO user_application_roles (tenant_id, user_id, application_id, role_key)
-     SELECT $1, $2, id, 'viewer' FROM applications WHERE key = $3`, [org.tenantId, userId, PUB.key]);
-}
+const grantPub = (org: Org): Promise<void> => grantApp(org, PUB.key);
 const sessionRow = async (org: Org, id: string) =>
   (await rows<{ revoked_reason: string | null; auth_time: Date }>(org.tenantId,
     "SELECT revoked_reason, auth_time FROM sessions WHERE id = $1 AND tenant_id = $2", [id, org.tenantId]))[0]!;
@@ -212,6 +208,138 @@ test("F1: a confirmed sign-out ends the service session behind the library's ses
   assert.equal((await sessionRow(a, sA)).revoked_reason, "rp_logout", "the first person's session, behind the library's");
   await grantEnded(aTokens, "the first person's product");
   assert.equal((await sessionRow(bee, sB.sessionId)).revoked_reason, null, "the second person's session stays");
+});
+
+// ---------- F2: a product's limits cannot be used to block its users ----------
+
+/** An application of its own, with the viewer role: no other test counts towards its limits. */
+async function product(key: string, type: "web" | "public", redirect: string): Promise<Client> {
+  const lines = await runAppCommand(["create", "--key", key, "--name", key, "--type", type, "--redirect-uri", redirect], cfg);
+  await runAppCommand(["role", "add", "--app", key, "--role", "viewer"], cfg);
+  const secret = /: ([A-Za-z0-9_-]{43})$/.exec(lines.find((l) => /secret/i.test(l)) ?? "")?.[1];
+  assert.equal(secret !== undefined, type === "web", "a web application has a secret, a public one none");
+  return secret === undefined ? { key, redirect } : { key, redirect, secret };
+}
+/** The service with other limits (section 2.10). */
+const appWith = async (env: Record<string, string>): Promise<App> =>
+  (await makeApp({ blocklist: loadBlocklist(), dummyHash: await createDummyHash(cfg.argon2) }, { ...OWNER, ...env })).app;
+/** The service as one address reaches it. */
+const from = (app: App, remoteAddress: string) =>
+  ({ inject: (o: Record<string, unknown>) => app.inject({ ...o, remoteAddress } as never) }) as never;
+const HOST = { host: new URL(ISSUER).host };
+const hitsOf = async (bucket: string): Promise<number> =>
+  (await pool.query<{ hits: number }>("SELECT hits FROM rate_limits WHERE bucket_key = $1", [bucket])).rows.at(0)?.hits ?? 0;
+/** HTTP Basic with a secret as given, not encoded: the library refuses it before it looks the product up. */
+const malformed = (key: string, secret: string): string => `Basic ${Buffer.from(`${key}:${secret}`).toString("base64")}`;
+
+test("F2: requests with a product's public id and no valid secret, from many addresses, do not stop that product's real sign-ins or refreshes", async () => {
+  const shop = await product("f2-web", "web", "https://f2.example.test/cb");
+  const spa = await product("f2-spa", "public", "http://localhost:4200/cb");
+  const org = await createOrg(P, sentP, { slug: "fx-flood", mfaRequired: false });
+  for (const c of [shop, spa]) await grantApp(org, c.key);
+  // A product limit of 4 a minute, and roomy limits per address: only the products' limits matter
+  // here. The old per-product authorization limit is still set, as an operator may have left it:
+  // the service names it at startup, and does not read it.
+  const mark = capturedLogs().length;
+  const L = await appWith({
+    RL_OIDC_TOKEN_PER_CLIENT_PER_MIN: "4", RL_OIDC_AUTHORIZE_PER_CLIENT_PER_MIN: "2",
+    RL_OIDC_AUTHORIZE_PER_IP_PER_MIN: "6000", RL_OIDC_TOKEN_PER_IP_PER_MIN: "60000", RL_OIDC_CLIENT_AUTH_FAILS_PER_IP: "1000",
+  });
+  const warned = capturedLogs().slice(mark).split("\n").filter(Boolean)
+    .map((l) => JSON.parse(l) as { event?: string; level?: number; msg?: string }).filter((l) => l.event === "config.warning");
+  assert.deepEqual(warned.map((l) => [l.level, l.msg?.split(" ", 1)[0]]), [[40, "RL_OIDC_AUTHORIZE_PER_CLIENT_PER_MIN"]], "named once, at warn level");
+  const urls = new Browser(L as never, ISSUER);
+  const noCode = { grant_type: "authorization_code", code: "no-such-code", code_verifier: VERIFIER };
+  const answers: number[] = [];
+  for (let i = 1; i <= 12; i++) {
+    const ip = `198.18.${i}.7`;
+    for (const c of [shop, spa]) answers.push((await L.inject({ method: "GET", url: urls.authUrl(c, OFFLINE), headers: HOST, remoteAddress: ip })).statusCode);
+    const as = from(L, ip);
+    const form = { ...noCode, redirect_uri: shop.redirect };
+    answers.push((await tokenRequest(as, ISSUER, shop, form, basic(shop.key, "not-the-secret"))).statusCode);
+    answers.push((await tokenRequest(as, ISSUER, shop, form, malformed(shop.key, "%zz"))).statusCode);
+    answers.push((await tokenRequest(as, ISSUER, { key: shop.key, redirect: shop.redirect }, form)).statusCode);
+    answers.push((await tokenRequest(as, ISSUER, spa, { ...noCode, redirect_uri: spa.redirect })).statusCode);
+  }
+
+  // The person signs in to both products, and each product refreshes.
+  const shopTokens = await tokensFor(L as never, ISSUER, shop, await new Browser(L as never, ISSUER).signIn(shop, who(org), OFFLINE));
+  const shopRefresh = await tokenRequest(L as never, ISSUER, shop, { grant_type: "refresh_token", refresh_token: shopTokens.refresh_token! });
+  assert.equal(shopRefresh.statusCode, 200, shopRefresh.body);
+  const spaTokens = await tokensFor(L as never, ISSUER, spa, await new Browser(L as never, ISSUER).signIn(spa, who(org), OFFLINE));
+  assert.ok(spaTokens.refresh_token, "the public product has a refresh token");
+  const spaRefresh = await tokenRequest(L as never, ISSUER, spa, { grant_type: "refresh_token", refresh_token: spaTokens.refresh_token });
+  assert.equal(spaRefresh.statusCode, 200, spaRefresh.body);
+
+  // The flood had the library's own answers, never a limit's: the interaction page, a wrong or
+  // malformed secret, an unknown code.
+  assert.deepEqual([...new Set(answers)].sort(), [303, 400, 401]);
+});
+
+test("F2: a product's limit counts only requests that authenticated as it, and holds for them; a failed authentication, a malformed secret included, counts against the address and in the product's own failure count, which refuses nothing", async () => {
+  const lim = await product("f2-lim", "web", "https://f2-lim.example.test/cb");
+  const L = await appWith({ RL_OIDC_TOKEN_PER_CLIENT_PER_MIN: "3", RL_OIDC_CLIENT_AUTH_FAILS_PER_IP: "2" });
+  const form = { grant_type: "authorization_code", code: "no-such-code", redirect_uri: lim.redirect, code_verifier: VERIFIER };
+  const send = (ip: string, auth?: string) => tokenRequest(from(L, ip), ISSUER, lim, form, auth);
+
+  // A malformed secret (badly encoded, then empty), twice from one address: the library refuses it...
+  for (const secret of ["%zz", ""]) {
+    const res = await send("192.0.2.150", malformed(lim.key, secret));
+    assert.equal(res.statusCode, 400, res.body);
+    assert.equal(res.json().error, "invalid_request");
+  }
+  // ...and both are failed authentications: that address is refused for the window, with the
+  // right secret too.
+  const refused = await send("192.0.2.150");
+  assert.equal(refused.statusCode, 429, refused.body);
+  assert.equal(refused.headers["retry-after"], "900");
+  // Wrong secrets from five other addresses, one each.
+  for (let i = 151; i <= 155; i++) assert.equal((await send(`192.0.2.${i}`, basic(lim.key, "not-the-secret"))).statusCode, 401);
+  // All seven are in the product's own failure count; none is in its limit.
+  assert.equal(await hitsOf(`oidc:client_auth_fail:client:${sha256Hex(lim.key)}`), 7);
+  assert.equal(await hitsOf(`oidc:token:client:${sha256Hex(lim.key)}`), 0);
+
+  // That count refuses nothing. The limit counts the requests that authenticated as the product,
+  // and refuses the fourth, from any address.
+  for (let i = 156; i <= 158; i++) assert.equal((await send(`192.0.2.${i}`)).json().error, "invalid_grant");
+  const fourth = await send("192.0.2.159");
+  assert.equal(fourth.statusCode, 429, fourth.body);
+  assert.equal(fourth.headers["retry-after"], "60");
+  assert.equal(fourth.json().error, "rate_limited");
+  assert.equal(await hitsOf(`oidc:token:client:${sha256Hex(lim.key)}`), 3);
+});
+
+test("F2: every per-address limit groups IPv6 addresses by their /64, however written; an IPv4-mapped address is its IPv4 address", async () => {
+  const L = await appWith({ RL_OIDC_AUTHORIZE_PER_IP_PER_MIN: "2", RL_LOGIN_PER_IP_PER_MIN: "2" });
+  const url = new Browser(L as never, ISSUER).authUrl(pub());
+  const authorize = async (ip: string) => (await L.inject({ method: "GET", url, headers: HOST, remoteAddress: ip })).statusCode;
+  assert.equal(await authorize("2001:db8:f2:64::1"), 303);
+  assert.equal(await authorize("2001:0DB8:00F2:0064:FFFF:0:0:2"), 303, "the same /64, written in full");
+  assert.equal(await authorize("2001:db8:f2:64:1:2:3:4"), 429, "the third from that /64");
+  assert.equal(await authorize("2001:db8:f2:65::1"), 303, "the next /64 has its own count");
+  assert.equal(await authorize("::ffff:198.18.64.1"), 303);
+  assert.equal(await authorize("198.18.64.1"), 303, "the same IPv4 address, written as IPv4");
+  assert.equal(await authorize("::ffff:c612:4001"), 429, "the same IPv4 address again, in hexadecimal");
+  assert.equal(await authorize("198.18.64.2"), 303, "another IPv4 address");
+
+  // The sign-in functions' own limits (stage 1: sign-in per address) group addresses the same way.
+  const signIn = async (ip: string) => (await login(from(L, ip), "fx-nowhere", "nobody@example.test", "not-the-password")).statusCode;
+  assert.equal(await signIn("2001:db8:f2:66::1"), 401);
+  assert.equal(await signIn("2001:db8:f2:66:abcd::2"), 401);
+  assert.equal(await signIn("2001:db8:f2:66:ffff:ffff:ffff:ffff"), 429, "the third from that /64");
+  assert.equal(await signIn("2001:db8:f2:67::1"), 401, "the next /64 has its own count");
+
+  // The forms the tests above do not send. A zone index names an interface, not a host; a dotted
+  // quad may end any IPv6 address; anything that is not an address counts as written, and no
+  // address as "unknown", as before F2.
+  assert.equal(addressBucket("fe80::1%eth0"), addressBucket("fe80:0:0:0:ffff::2"));
+  assert.equal(addressBucket("2001:db8:f2:68:0:0:198.18.64.1"), addressBucket("2001:db8:f2:68::1"));
+  assert.equal(addressBucket("::198.18.64.1"), addressBucket("::1"), "IPv4-compatible is not IPv4-mapped");
+  assert.notEqual(addressBucket("::198.18.64.1"), addressBucket("198.18.64.1"));
+  for (const odd of ["1::2::3", "::ffff:300.1.1.1", "1:2:3:4:5:6:7:8:9", "1:2:3:4:5:6:7", "1:2:3:4::5:6:7:8", "g::1", "a:b", "-"]) {
+    assert.equal(addressBucket(odd), sha256Hex(odd), odd);
+  }
+  for (const none of [null, undefined, ""]) assert.equal(addressBucket(none), sha256Hex("unknown"));
 });
 
 // ---------- F3: refresh and userinfo apply the organisation's policy, as authorization does ----------

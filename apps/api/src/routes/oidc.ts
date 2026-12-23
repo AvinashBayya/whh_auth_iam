@@ -16,7 +16,7 @@ import type Provider from "oidc-provider";
 import type { KoaContextWithOIDC } from "oidc-provider";
 import type { AppConfig } from "../../../../packages/core/src/config.ts";
 import { rateLimitHit, rateLimitReached } from "../db/tenant-db.ts";
-import { requireAllowedOrigin, sha256Hex } from "../http/guards.ts";
+import { addressBucket, requireAllowedOrigin, sha256Hex } from "../http/guards.ts";
 import { errorPage, PAGE_HEADERS } from "../oidc/pages.ts";
 import { DISCOVERY_PATH, OIDC_PATHS } from "../oidc/provider.ts";
 import { currentOidcContext, runWithOidcContext, type OidcRequestContext } from "../oidc/request-context.ts";
@@ -50,6 +50,14 @@ export const isOidcPath = (url: string): boolean => {
 };
 
 const CLIENT_AUTH_WINDOW_SECONDS = 15 * 60;
+/** A product's token limit (section 2.10): only requests that authenticated as it count. */
+const productBucket = (clientId: string): string => `oidc:token:client:${sha256Hex(clientId)}`;
+/**
+ * The errors the library gives a token request only after it has checked the product's secret:
+ * the request authenticated as the product. Every failure of that check is invalid_client or
+ * invalid_request.
+ */
+const AFTER_CLIENT_AUTHENTICATION: ReadonlySet<unknown> = new Set(["invalid_grant", "invalid_scope", "unauthorized_client", "unsupported_grant_type"]);
 
 /**
  * The request as the library sees it: the same method, address, headers and body bytes, with the
@@ -140,9 +148,6 @@ const BROWSER_ROUTES = new Set([`GET ${OIDC_PATHS.authorization}`, `GET ${OIDC_P
 
 export function oidcRoutes({ config: cfg, provider, clock }: OidcRoutesOptions) {
   const rl = cfg.rateLimits;
-  // A failed client authentication is counted once the library has decided it and before its
-  // answer is sent: the token endpoint answers 401 for invalid_client only. The address is the
-  // one Fastify decided (libraryRequest()).
   provider?.use(async (ctx, next) => {
     // Section 4 (Stage 4a, F1): the service session behind the library session this browser names,
     // read before the library ends it, so that a confirmed sign-out ends that one too.
@@ -150,15 +155,28 @@ export function oidcRoutes({ config: cfg, provider, clock }: OidcRoutesOptions) 
     const librarySession = confirming ? parseCookie(ctx.get("cookie") || undefined, provider.cookieName("session")) : undefined;
     const behind = librarySession ? await oidcSessionOwner(sha256(librarySession)) : undefined;
     await next();
-    if (ctx.method === "POST" && ctx.path === OIDC_PATHS.token && ctx.status === 401) {
-      await rateLimitHit(`oidc:client_auth_fail:ip:${sha256Hex(ctx.ip || "unknown")}`, CLIENT_AUTH_WINDOW_SECONDS, rl.oidcClientAuthFailsPerIp);
+    const oidc = ctx.oidc as KoaContextWithOIDC["oidc"] | undefined; // unset when the library failed before it made it
+    // Section 2.10 (Stage 4a, F2), once the library has answered a token request and before the
+    // answer is sent. A request that authenticated as a product counts towards that product's
+    // limit; nothing else does. A failed authentication, a malformed secret included, counts
+    // against the address (the one Fastify decided, libraryRequest()) and in the product's own
+    // failure count, which no refusal reads.
+    if (ctx.method === "POST" && ctx.path === OIDC_PATHS.token) {
+      const client = oidc?.client;
+      const error = (ctx.body as { error?: unknown } | undefined)?.error;
+      if (client?.clientAuthMethod === "client_secret_basic" && (ctx.status === 200 || AFTER_CLIENT_AUTHENTICATION.has(error))) {
+        await rateLimitHit(productBucket(client.clientId), 60, rl.oidcTokenPerClientPerMin);
+      } else if (ctx.status === 401 || (error === "invalid_request" && !client && ctx.get("authorization") !== "")) {
+        await rateLimitHit(`oidc:client_auth_fail:ip:${addressBucket(ctx.ip)}`, CLIENT_AUTH_WINDOW_SECONDS, rl.oidcClientAuthFailsPerIp);
+        const named = client?.clientId ?? currentOidcContext()?.clientId;
+        if (named) await rateLimitHit(`oidc:client_auth_fail:client:${sha256Hex(named)}`, CLIENT_AUTH_WINDOW_SECONDS, rl.oidcClientAuthFailsPerIp);
+      }
     }
     // Section 4: a confirmed RP-initiated logout ends this browser's service session too, before
     // the browser is sent on. Confirmed means the library accepted the form (its own form token)
     // and ended its session: logout=yes and a redirect. Only a session of the person the library
     // signed out is ended (decision 103): when someone else has just signed in on the pages, the
     // library signs the earlier person out, and the new person's session stays.
-    const oidc = ctx.oidc as KoaContextWithOIDC["oidc"] | undefined; // unset when the library failed before it made it
     const accountId = oidc?.session?.accountId;
     if (confirming && ctx.status === 303 && oidc?.params?.logout) {
       const application = oidc.client?.clientId ?? null;
@@ -191,14 +209,12 @@ export function oidcRoutes({ config: cfg, provider, clock }: OidcRoutesOptions) 
 
   /** Section 2.10. Returns true when the request was refused (written to the log: no organisation is known yet). */
   async function limited(req: FastifyRequest, reply: FastifyReply, route: string): Promise<boolean> {
-    const ip = sha256Hex(req.ip || "unknown");
-    if (route === `GET ${OIDC_PATHS.authorization}`) {
-      const clientId = clientIdOfQuery(req);
-      const refused = () => { protocolLog(req.log, "oidc.authorize", "failure", "rate_limited", clientId, req.ip); pageTooMany(reply); return true; };
-      if (!(await rateLimitHit(`oidc:authorize:ip:${ip}`, 60, rl.oidcAuthorizePerIpPerMin))) return refused();
-      if (clientId && !(await rateLimitHit(`oidc:authorize:client:${sha256Hex(clientId)}`, 60, rl.oidcAuthorizePerClientPerMin))) {
-        return refused();
-      }
+    const ip = addressBucket(req.ip);
+    // An authorization request proves no product: it counts against its address only (F2).
+    if (route === `GET ${OIDC_PATHS.authorization}` && !(await rateLimitHit(`oidc:authorize:ip:${ip}`, 60, rl.oidcAuthorizePerIpPerMin))) {
+      protocolLog(req.log, "oidc.authorize", "failure", "rate_limited", clientIdOfQuery(req), req.ip);
+      pageTooMany(reply);
+      return true;
     }
     if (route === `POST ${OIDC_PATHS.token}`) {
       const clientId = tokenClientId(req);
@@ -212,9 +228,8 @@ export function oidcRoutes({ config: cfg, provider, clock }: OidcRoutesOptions) 
         return refused(CLIENT_AUTH_WINDOW_SECONDS);
       }
       if (!(await rateLimitHit(`oidc:token:ip:${ip}`, 60, rl.oidcTokenPerIpPerMin))) return refused(60);
-      if (clientId && !(await rateLimitHit(`oidc:token:client:${sha256Hex(clientId)}`, 60, rl.oidcTokenPerClientPerMin))) {
-        return refused(60);
-      }
+      // A product over its limit is refused whoever names it: only the product fills that count.
+      if (clientId && await rateLimitReached(productBucket(clientId), 60, rl.oidcTokenPerClientPerMin)) return refused(60);
     }
     return false;
   }

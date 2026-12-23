@@ -10,7 +10,7 @@ import { auditInTx, findTenantBySlug, rateLimitHit, withTenant, type AuditEvent 
 import { notify, type FullMailer } from "../email/mailer.ts";
 import { parseCookie } from "../http/cookies.ts";
 import { mfaVerificationFailed, rateLimited } from "../http/errors.ts";
-import { AuditedFailure, clientIp, clientUserAgent, mfaAccountRateLimit, settleFailures, sha256Hex } from "../http/guards.ts";
+import { addressBucket, AuditedFailure, clientIp, clientUserAgent, mfaAccountRateLimit, settleFailures } from "../http/guards.ts";
 import type { Clock } from "../security/clock.ts";
 import { attemptSecondFactor, secondFactorSignInCompletedInTx, type FailureResult } from "../security/lockout.ts";
 import {
@@ -59,7 +59,7 @@ export async function secondFactorLogin(
   const { config: cfg, mailer, clock } = deps;
   const ip = clientIp(req);
   const ua = clientUserAgent(req);
-  if (!(await rateLimitHit(`mfa:ip:${sha256Hex(ip ?? "unknown")}`, 60, cfg.rateLimits.mfaPerIpPerMin))) {
+  if (!(await rateLimitHit(`mfa:ip:${addressBucket(ip)}`, 60, cfg.rateLimits.mfaPerIpPerMin))) {
     throw rateLimited(60);
   }
 

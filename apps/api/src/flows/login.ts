@@ -8,7 +8,7 @@ import type { AppConfig } from "../../../../packages/core/src/config.ts";
 import { auditInTx, findTenantBySlug, rateLimitHit, withTenant } from "../db/tenant-db.ts";
 import { createLoginChallenge, createSession, endReplacedSession } from "../db/sessions.ts";
 import { invalidCredentials, rateLimited } from "../http/errors.ts";
-import { clientIp, clientUserAgent, recordFailure, sha256Hex } from "../http/guards.ts";
+import { addressBucket, clientIp, clientUserAgent, recordFailure } from "../http/guards.ts";
 import type { Clock } from "../security/clock.ts";
 import { clearAuthFailuresInTx, recordAuthFailure, releaseAuthAttemptInTx, reserveAuthAttempt } from "../security/lockout.ts";
 import { hashPassword, needsRehash, verifyPassword } from "../security/passwords.ts";
@@ -52,7 +52,7 @@ export async function passwordLogin(
   const { config: cfg, dummyHash, clock } = deps;
   const ip = clientIp(req);
   const ua = clientUserAgent(req);
-  const ipKey = `login:ip:${sha256Hex(ip ?? "unknown")}`;
+  const ipKey = `login:ip:${addressBucket(ip)}`;
   if (!(await rateLimitHit(ipKey, 60, cfg.rateLimits.loginPerIpPerMin))) {
     throw rateLimited(60);
   }

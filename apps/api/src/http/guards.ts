@@ -27,6 +27,47 @@ export function clientIp(req: FastifyRequest): string | null {
   return typeof ip === "string" && ip.length > 0 ? ip : null;
 }
 
+/**
+ * The bucket of a client address in a per-address limit, hashed (Stage 4a, F2): an IPv4 address on
+ * its own, also when it comes as an IPv4-mapped IPv6 address; an IPv6 address by its /64, which a
+ * single subscriber is usually given whole, however it is written. Anything else counts as written,
+ * and no address as "unknown", as before. (node:net and the URL parser are not used: the
+ * no-outside-calls check refuses network modules and absolute URLs in the service's code.)
+ */
+export function addressBucket(ip: string | null | undefined): string {
+  return sha256Hex(addressGroup(ip || "unknown"));
+}
+
+const IPV4 = /^(25[0-5]|2[0-4]\d|1?\d?\d)(\.(25[0-5]|2[0-4]\d|1?\d?\d)){3}$/;
+
+function addressGroup(ip: string): string {
+  if (IPV4.test(ip)) return ip;
+  const groups = ipv6Groups(ip.split("%", 1)[0] ?? ""); // a zone index names an interface, not a host
+  if (!groups) return ip;
+  const [, , , , , mapped = 0, hi = 0, lo = 0] = groups;
+  if (groups.slice(0, 5).every((g) => g === 0) && mapped === 0xffff) return [hi >> 8, hi & 255, lo >> 8, lo & 255].join(".");
+  return `${groups.slice(0, 4).map((g) => g.toString(16)).join(":")}::/64`;
+}
+
+/** The eight 16-bit groups of an IPv6 address in text (RFC 4291 section 2.2), or undefined. */
+function ipv6Groups(text: string): number[] | undefined {
+  // A dotted quad at the end stands for the last two groups.
+  const quad = /:([\d.]+)$/.exec(text)?.[1];
+  let hex = text.toLowerCase();
+  if (quad?.includes(".")) {
+    if (!IPV4.test(quad)) return undefined;
+    const [a = 0, b = 0, c = 0, d = 0] = quad.split(".").map(Number);
+    hex = `${hex.slice(0, -quad.length)}${((a << 8) | b).toString(16)}:${((c << 8) | d).toString(16)}`;
+  }
+  const halves = hex.split("::");
+  if (halves.length > 2) return undefined;
+  const [left = [], right = []] = halves.map((h) => (h ? h.split(":") : []));
+  const missing = 8 - left.length - right.length;
+  if (halves.length === 2 ? missing < 1 : missing !== 0) return undefined;
+  const all = [...left, ...Array<string>(missing).fill("0"), ...right];
+  return all.every((g) => /^[0-9a-f]{1,4}$/.test(g)) ? all.map((g) => parseInt(g, 16)) : undefined;
+}
+
 export function clientUserAgent(req: FastifyRequest): string | null {
   const ua = req.headers["user-agent"];
   return typeof ua === "string" && ua.length > 0 ? ua.slice(0, 512) : null;

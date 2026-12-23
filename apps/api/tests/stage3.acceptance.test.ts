@@ -332,7 +332,7 @@ test("D-2: response_mode form_post and fragment are refused for every applicatio
 // Limits high enough that only the tests about a limit trip one (tests 14 and 35 build their own).
 const ROOMY_OIDC = {
   MIGRATION_DATABASE_URL: ownerUrl.toString(),
-  RL_OIDC_AUTHORIZE_PER_IP_PER_MIN: "6000", RL_OIDC_AUTHORIZE_PER_CLIENT_PER_MIN: "6000",
+  RL_OIDC_AUTHORIZE_PER_IP_PER_MIN: "6000",
   RL_OIDC_TOKEN_PER_IP_PER_MIN: "6000", RL_OIDC_TOKEN_PER_CLIENT_PER_MIN: "6000",
 };
 const STRICT = { key: "acc-strict", redirect: "https://payroll.example.test/cb" };
@@ -2007,12 +2007,13 @@ test("35. rate limits answer 429 with Retry-After at the authorization and token
   seen.tokens.add(secret);
   const { app: L } = await makeApp(shared, {
     MIGRATION_DATABASE_URL: ownerUrl.toString(),
-    RL_OIDC_AUTHORIZE_PER_IP_PER_MIN: "3", RL_OIDC_AUTHORIZE_PER_CLIENT_PER_MIN: "5",
+    RL_OIDC_AUTHORIZE_PER_IP_PER_MIN: "3",
     RL_OIDC_TOKEN_PER_IP_PER_MIN: "3", RL_OIDC_TOKEN_PER_CLIENT_PER_MIN: "5",
     RL_OIDC_CLIENT_AUTH_FAILS_PER_IP: "2",
   });
 
-  // Authorization: per address, then per client (from fresh addresses). The plain page, nowhere to go.
+  // Authorization: per address only (Stage 4a, F2: the request proves no product). The plain page,
+  // nowhere to go.
   const authorizeFrom = (remoteAddress: string) => L.inject({
     method: "GET", url: `/oidc/auth?${new URLSearchParams(authParams({ client_id: LIM.key, redirect_uri: LIM.redirect }))}`,
     headers: { ...HOST, ...BROWSER_ACCEPT }, remoteAddress,
@@ -2027,9 +2028,10 @@ test("35. rate limits answer 429 with Retry-After at the authorization and token
   pageRefused(await authorizeFrom("198.51.100.1"), "the fourth from one address");
   assert.equal((await authorizeFrom("198.51.100.2")).statusCode, 303);
   assert.equal((await authorizeFrom("198.51.100.3")).statusCode, 303);
-  pageRefused(await authorizeFrom("198.51.100.4"), "the client's sixth");
+  assert.equal((await authorizeFrom("198.51.100.4")).statusCode, 303, "no per-product limit: an authorization request proves no product");
 
-  // Token: per address, then per client. The protocol's JSON error.
+  // Token: per address, then per product, which counts the requests that authenticated as it (all
+  // of these do). The protocol's JSON error.
   const tokenFrom = (remoteAddress: string, auth = basic(LIM.key, secret)) => L.inject({
     method: "POST", url: "/oidc/token", remoteAddress,
     headers: { ...HOST, authorization: auth, "content-type": "application/x-www-form-urlencoded" },

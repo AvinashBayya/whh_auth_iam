@@ -76,7 +76,6 @@ export type AppConfig = Readonly<{
     signupPerIpPerHour: number;
     invitesPerTenantPerHour: number;
     oidcAuthorizePerIpPerMin: number;
-    oidcAuthorizePerClientPerMin: number;
     oidcTokenPerIpPerMin: number;
     oidcTokenPerClientPerMin: number;
     oidcClientAuthFailsPerIp: number;
@@ -369,12 +368,16 @@ export function loadConfig(env: Record<string, string | undefined> = process.env
     // Stage 3 contract section 2.10. The token endpoint's limits are high because a product
     // server sends every user's refreshes from one address.
     oidcAuthorizePerIpPerMin: r.int("RL_OIDC_AUTHORIZE_PER_IP_PER_MIN", { min: 1, max: 6000, def: 60 }),
-    oidcAuthorizePerClientPerMin: r.int("RL_OIDC_AUTHORIZE_PER_CLIENT_PER_MIN", { min: 1, max: 60000, def: 600 }),
     oidcTokenPerIpPerMin: r.int("RL_OIDC_TOKEN_PER_IP_PER_MIN", { min: 1, max: 60000, def: 600 }),
     oidcTokenPerClientPerMin: r.int("RL_OIDC_TOKEN_PER_CLIENT_PER_MIN", { min: 1, max: 60000, def: 1200 }),
     // Failed client authentication per address, in a 15-minute window.
     oidcClientAuthFailsPerIp: r.int("RL_OIDC_CLIENT_AUTH_FAILS_PER_IP", { min: 1, max: 1000, def: 10 }),
   };
+  // Removed in Stage 4a (F2): an authorization request proves no product, so it counts against
+  // its address only. A setting left in place is named, not read.
+  if (env.RL_OIDC_AUTHORIZE_PER_CLIENT_PER_MIN !== undefined) {
+    warnings.push("RL_OIDC_AUTHORIZE_PER_CLIENT_PER_MIN is no longer used and is ignored: an authorization request counts only against its address (Stage 4a, F2)");
+  }
 
   // ---- email
   const emailProvider = r.oneOf("EMAIL_PROVIDER", EMAIL_PROVIDERS);
@@ -465,7 +468,6 @@ export function loadConfig(env: Record<string, string | undefined> = process.env
       signupPerIpPerHour: must(rateLimits.signupPerIpPerHour),
       invitesPerTenantPerHour: must(rateLimits.invitesPerTenantPerHour),
       oidcAuthorizePerIpPerMin: must(rateLimits.oidcAuthorizePerIpPerMin),
-      oidcAuthorizePerClientPerMin: must(rateLimits.oidcAuthorizePerClientPerMin),
       oidcTokenPerIpPerMin: must(rateLimits.oidcTokenPerIpPerMin),
       oidcTokenPerClientPerMin: must(rateLimits.oidcTokenPerClientPerMin),
       oidcClientAuthFailsPerIp: must(rateLimits.oidcClientAuthFailsPerIp),

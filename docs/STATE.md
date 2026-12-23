@@ -5,7 +5,7 @@ a session and updates it after every build item and before it stops. Keep it sho
 replace old content, do not append a diary. History lives in git, `docs/DECISIONS.md` and the
 stage reports.
 
-Last updated: 2026-12-22, Claude Opus 5.5 in Claude Code (VS Code extension).
+Last updated: 2026-12-23, Claude Opus 5.5 in Claude Code (VS Code extension).
 
 ## Where the work is
 
@@ -15,9 +15,9 @@ Last updated: 2026-12-22, Claude Opus 5.5 in Claude Code (VS Code extension).
 | Brief | `docs/stage-4a-prompt.md` (the owner's file; untracked, never committed, like `docs/prompts/`) |
 | Phase | 0 (baseline, Stage 3 fixes, CI checks). Report to the owner before Phase 1 |
 | Branch | `stage-4a`, from `main` at `f0ff5c3` |
-| Last commit | The commit that adds this version: "fix(F1): a new sign-in ends the session it replaces; a sign-out ends the session behind it". Before it: `984a10e` (F3) |
-| Pushed? | `984a10e` pushed. This commit: not yet |
-| Tests on last commit | Run on this commit's tree: `npm test` exit 0; `npm run test:db:coverage` 236/236 pass, lines 96.94%, branches 87.96% (gate 96.23 / 86.64); the superuser run 236/236; SQL tests all pass; `tsc` and ESLint clean |
+| Last commit | The commit that adds this version: "fix(F2): a product's limits count only requests that authenticated as it; addresses by IPv6 /64". Before it: `8191466` (F1) |
+| Pushed? | `8191466` pushed. This commit: not yet |
+| Tests on last commit | Run on this commit's tree: `npm test` exit 0; `npm run test:db:coverage` 239/239 pass, lines 96.96%, branches 88.42% (gate 96.23 / 86.64); the superuser run 239/239; SQL tests all pass; `tsc`, ESLint and the no-outside-calls check clean |
 
 ## Phase 0 baseline (21-22 December 2026)
 
@@ -29,14 +29,26 @@ Last updated: 2026-12-22, Claude Opus 5.5 in Claude Code (VS Code extension).
   deprecation warnings (`punycode`, `url.parse`) printed inside the `actions/setup-node` step, not
   by our code.
 
+## CI on this branch (latest read in full)
+
+CI 51325636074 on `8191466` (F1), read in full on 23 December: every step passed; 236 of 236
+under each owner; Stage 1 and 2 files alone 23 and 28; coverage 97.29% lines, 88.03% branches;
+gitleaks 86 commits, no leaks; OSV nothing High or Critical; `actions/setup-node` v7.2.0 no longer
+prints the two Node deprecation warnings. New since the baseline: `npm audit` and OSV report four
+moderate advisories, all in development tools only (c8 11 → test-exclude → glob 13.0.7 and
+minimatch 10.2.6: GHSA-qxr8-q827-836c, GHSA-g3hv-75wg-m249, GHSA-c859-jr93-m5j4), and `npm ci`
+warns that glob 13.0.7 is deprecated. Below the High gate, so CI passes. `npm audit fix --force`
+would move c8 back to 10.1.3. For the owner, in the Phase 0 report. CI 51321356018 (`984a10e`)
+and 51318715321 (`56f926b`): success (conclusion only).
+
 ## Phase 0 items
 
 | # | Item | State |
 |---|---|---|
 | 1 | Baseline | Done (above) |
 | 2 | Roadmap: Stage 3 done, trial alongside Stage 4a | Done, `5bea6d6` |
-| 3 | F1 (High): a new sign-in ends the session it replaces; a confirmed sign-out ends the session behind it | Done in this commit (decision 121, migration 016; approval 4 used for `stage3.acceptance.test.ts`) |
-| 3 | F2 (Medium): product limits count only authenticated requests; IPv6 /64 per-address | Approved (approval 5); next |
+| 3 | F1 (High): a new sign-in ends the session it replaces; a confirmed sign-out ends the session behind it | Done, `8191466` (decision 121, migration 016; approval 4 used for `stage3.acceptance.test.ts`) |
+| 3 | F2 (Medium): product limits count only authenticated requests; IPv6 /64 per-address | Done in this commit (decision 122; approval 5 used, see below) |
 | 3 | F3 (Low): refresh and userinfo apply the organisation's MFA policy | Done, `984a10e` (decision 120, migration 015) |
 | 3 | F4 (Low): refreshed `amr`/`acr` reflect the factors still held | Done, `0fc949e` (decision 115, migration 014) |
 | 3 | F5 (Low): hosted/production refuses a superuser, table-owning or BYPASSRLS runtime role | Done, `a555a7b` (decision 114) |
@@ -48,17 +60,18 @@ Last updated: 2026-12-22, Claude Opus 5.5 in Claude Code (VS Code extension).
 
 ## Next step
 
-Phase 0's own work is done as far as it can go without the owner: the report before Phase 1
-restates the questions below. F1, F2, F3, the test-file lint fixes, Semgrep and Playwright wait
-for the owner's answers. Do not start Phase 1 before the owner answers the report. The audit
-(`docs/STAGE-4A-AUDIT.md`) adds B-1 to B-9 for the contract; B-9 (the coverage gate's margin)
-has a proposal that needs the owner's word too.
+Finish Phase 0 with the owner's answers (approvals 4 to 13): F1, F2 and F3 are done. Left: the
+test-file lint (approval 7, separate commits, both suites before and after), then ESLint and knip
+as CI steps over all code (closes B-8); Semgrep in CI (approval 8); Playwright (approval 9). Then
+the report before Phase 1. Do not start Phase 1 before the owner answers that report.
 
 ## Uncommitted work
 
 None in the tree after this commit. `docs/prompts/` and `docs/stage-4a-prompt.md` are the owner's
 and are never committed. F3 is committed (decision 120); its recovered commands stay outside the
-repository until Phase 0 is reported. F1 is committed in this commit (decision 121).
+repository until Phase 0 is reported. F1 is `8191466`; F2 is committed in this commit (decision
+122). Local branch `park/f2-wip` holds F2 as it was before its mutants were run (working rule,
+approval 13); it is the same tree as this commit and can be deleted once this commit is pushed.
 
 ## Waiting for the owner
 
@@ -119,7 +132,13 @@ Used so far (name each in the Phase 0 report): permission 1 in `stage1.followup.
 one entry in its list of direct pool queries (`db/runtime-role.ts: query`) and one name in its
 README list (`runtimeRoleProblems()`), for F5; and for F1, one more entry in the same list
 (`db/oidc-records.ts: query SELECT tenant_id, user_id, session_id FROM oidc_session_owner($1)`)
-and one more name (`oidcSessionOwner()`). Approval 4 used for F1: in `stage3.acceptance.test.ts`,
+and one more name (`oidcSessionOwner()`).
+Approval 5 used for F2: `stage3.wiring.test.ts`, both "2.10" tests (titles say what they check
+now; the authorization test expects the further addresses to go on, the token test counts five
+authenticated requests before the product's 429 and no longer the wrong secrets); acceptance test
+35 (the sixth authorization from a fresh address goes on; the token and failure parts unchanged)
+and `ROOMY_OIDC` in the same file, which no longer sets the removed setting; `config-stage3.test.ts`
+(the default and bounds of the removed setting go; it is named in a warning). Approval 4 used for F1: in `stage3.acceptance.test.ts`,
 "another person signing in on the pages…" (formerly line 1243) no longer expects the question:
 it checks that the first person's session ends (`replaced`) and that the one repeated request
 needs no page; every other assertion stays. The question page's no-script check moved to the new

@@ -5,7 +5,7 @@ import { hashToken } from "../db/auth-context.ts";
 import { auditInTx, findTenantBySlug, rateLimitHit, withTenant } from "../db/tenant-db.ts";
 import type { Mailer } from "../email/mailer.ts";
 import { invalidToken, notFound, rateLimited, slugTaken, weakPassword } from "../http/errors.ts";
-import { auditWriteFailed, clientIp, clientUserAgent, requireAllowedOrigin, sha256Hex } from "../http/guards.ts";
+import { addressBucket, auditWriteFailed, clientIp, clientUserAgent, requireAllowedOrigin } from "../http/guards.ts";
 import { pathSlugParamsSchema, signupBodySchema, verifyBodySchema } from "../http/schemas.ts";
 import { hashPassword, validatePasswordPolicy } from "../security/passwords.ts";
 
@@ -41,7 +41,7 @@ export function signupRoutes(deps: SignupDeps): FastifyPluginAsyncZod {
 
         const ip = clientIp(req);
         const ua = clientUserAgent(req);
-        const ipKey = `signup:ip:${sha256Hex(ip ?? "unknown")}`;
+        const ipKey = `signup:ip:${addressBucket(ip)}`;
         if (!(await rateLimitHit(ipKey, 3600, cfg.rateLimits.signupPerIpPerHour))) {
           throw rateLimited(3600);
         }
@@ -105,7 +105,7 @@ export function signupRoutes(deps: SignupDeps): FastifyPluginAsyncZod {
 
           const ip = clientIp(req);
           const ua = clientUserAgent(req);
-          const ipKey = `redeem:ip:${sha256Hex(ip ?? "unknown")}`;
+          const ipKey = `redeem:ip:${addressBucket(ip)}`;
           if (!(await rateLimitHit(ipKey, 60, cfg.rateLimits.loginPerIpPerMin))) {
             throw rateLimited(60);
           }

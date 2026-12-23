@@ -165,10 +165,10 @@ test("a body over 16 KB is refused before the library reads it", async () => {
   serviceHeaders(res, "413");
 });
 
-test("2.10: authorization limits per address and per client: 429, Retry-After, the plain page", async () => {
+test("2.10: authorization limits per address only: 429, Retry-After, the plain page; a product's id is no limit (Stage 4a, F2)", async () => {
   // An application of its own, so that no earlier request of this file counts towards its limit.
   await runAppCommand(["create", "--key", "limits-spa", "--name", "Limits", "--type", "public", "--redirect-uri", "http://localhost:4300/cb"], cfg);
-  const app = await startApp(configWith({ RL_OIDC_AUTHORIZE_PER_IP_PER_MIN: "2", RL_OIDC_AUTHORIZE_PER_CLIENT_PER_MIN: "4" }));
+  const app = await startApp(configWith({ RL_OIDC_AUTHORIZE_PER_IP_PER_MIN: "2" }));
   const mine = authUrl({ client_id: "limits-spa", redirect_uri: "http://localhost:4300/cb" });
   const from = (ip: string, url = mine) => app.inject({ method: "GET", url, headers: HOST, remoteAddress: ip });
   assert.equal((await from("198.51.100.1")).statusCode, 303);
@@ -181,15 +181,15 @@ test("2.10: authorization limits per address and per client: 429, Retry-After, t
   assert.equal(over.headers["cache-control"], "no-store");
   // Another address is not affected by the first one's limit...
   assert.equal((await from("198.51.100.2")).statusCode, 303);
-  // ...but every address counts towards the client's limit of 4: two from .1 (its third request was
-  // refused by the address limit before the client was counted), one from .2, one from .3.
+  // ...and no address counts towards a limit of the product: an authorization request proves no
+  // product (Stage 4a, F2), so from further addresses it goes on.
   assert.equal((await from("198.51.100.3")).statusCode, 303);
-  assert.equal((await from("198.51.100.5")).statusCode, 429, "the client's limit of 4");
+  assert.equal((await from("198.51.100.5")).statusCode, 303, "no per-product limit");
   // Another client is not affected.
   assert.equal((await from("198.51.100.4", authUrl({ client_id: PUB.key, redirect_uri: PUB.redirect }))).statusCode, 303);
 });
 
-test("2.10: token limits per address and per client; failed client authentication per address, refused before the library", async () => {
+test("2.10: token limits per address and per product, which counts only requests that authenticated as it; failed client authentication per address, refused before the library", async () => {
   const app = await startApp(configWith({ RL_OIDC_TOKEN_PER_IP_PER_MIN: "3", RL_OIDC_TOKEN_PER_CLIENT_PER_MIN: "5", RL_OIDC_CLIENT_AUTH_FAILS_PER_IP: "2" }));
   const token = (ip: string, auth: string | undefined, body = "grant_type=authorization_code&code=unknown&redirect_uri=x&code_verifier=" + "v".repeat(43)) =>
     app.inject({ method: "POST", url: "/oidc/token", headers: { ...HOST, ...form, ...(auth ? { authorization: auth } : {}) }, payload: body, remoteAddress: ip });
@@ -218,11 +218,14 @@ test("2.10: token limits per address and per client; failed client authenticatio
   tooMany(await token("192.0.2.9", undefined, pubBody), "60");
   tooMany(await token("192.0.2.9", basic(WEB.key, webSecret)), "60");
 
-  // Per client (5): the web client has two requests counted (the wrong secrets from .7; the
-  // requests refused before the library were not counted). Three more, then 429 for it alone.
-  for (const ip of ["192.0.2.2", "192.0.2.3", "192.0.2.4"]) assert.equal((await token(ip, basic(WEB.key, webSecret))).json().error, "invalid_grant");
-  tooMany(await token("192.0.2.8", basic(WEB.key, webSecret)), "60");
-  // The public client, named in the body, has its own count (three so far).
+  // Per product (5): only requests that authenticated as the product count (Stage 4a, F2). The
+  // wrong secrets from .7 did not, and the requests refused before the library were not counted.
+  // Five that authenticate, then 429 for it alone.
+  for (const ip of ["192.0.2.2", "192.0.2.3", "192.0.2.4", "192.0.2.8", "192.0.2.10"]) {
+    assert.equal((await token(ip, basic(WEB.key, webSecret))).json().error, "invalid_grant");
+  }
+  tooMany(await token("192.0.2.11", basic(WEB.key, webSecret)), "60");
+  // A public application never authenticates: it has no product limit, only its senders' addresses.
   assert.equal((await token("192.0.2.5", undefined, pubBody)).json().error, "invalid_grant");
 });
 

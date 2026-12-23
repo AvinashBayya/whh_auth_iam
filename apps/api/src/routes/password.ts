@@ -13,7 +13,7 @@ import { notify, type FullMailer } from "../email/mailer.ts";
 import { sessionCookieHeader } from "../http/cookies.ts";
 import { invalidCredentials, invalidToken, rateLimited, unauthenticated, weakPassword } from "../http/errors.ts";
 import {
-  AuditedFailure, auditWriteFailed, clientIp, clientUserAgent, lockOwnAccount, recordFailure, requireAllowedOrigin,
+  addressBucket, AuditedFailure, auditWriteFailed, clientIp, clientUserAgent, lockOwnAccount, recordFailure, requireAllowedOrigin,
   requireFreshStepUp, runWithAuth, settleFailures, sha256Hex,
 } from "../http/guards.ts";
 import {
@@ -64,7 +64,7 @@ export function passwordRoutes(deps: PasswordDeps): FastifyPluginAsyncZod {
 
         const ip = clientIp(req);
         const ua = clientUserAgent(req);
-        if (!(await rateLimitHit(`reset:ip:${sha256Hex(ip ?? "unknown")}`, 3600, cfg.rateLimits.resetPerIpPerHour))) {
+        if (!(await rateLimitHit(`reset:ip:${addressBucket(ip)}`, 3600, cfg.rateLimits.resetPerIpPerHour))) {
           throw rateLimited(3600);
         }
 
@@ -146,7 +146,7 @@ export function passwordRoutes(deps: PasswordDeps): FastifyPluginAsyncZod {
 
         const ip = clientIp(req);
         const ua = clientUserAgent(req);
-        if (!(await rateLimitHit(`redeem:ip:${sha256Hex(ip ?? "unknown")}`, 60, cfg.rateLimits.loginPerIpPerMin))) {
+        if (!(await rateLimitHit(`redeem:ip:${addressBucket(ip)}`, 60, cfg.rateLimits.loginPerIpPerMin))) {
           throw rateLimited(60);
         }
 

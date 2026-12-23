@@ -6,8 +6,8 @@ import { auditInTx, findTenantBySlug, rateLimitHit, withTenant } from "../db/ten
 import type { FullMailer } from "../email/mailer.ts";
 import { alreadyMember, invalidToken, notFound, quotaExceeded, rateLimited, weakPassword } from "../http/errors.ts";
 import {
-  auditWriteFailed, clientIp, clientUserAgent, confirmCurrentPassword, PRIVILEGED_ROLES, requireAllowedOrigin,
-  requireFreshCheck, runWithAuth, settleFailures, sha256Hex,
+  addressBucket, auditWriteFailed, clientIp, clientUserAgent, confirmCurrentPassword, PRIVILEGED_ROLES, requireAllowedOrigin,
+  requireFreshCheck, runWithAuth, settleFailures,
 } from "../http/guards.ts";
 import {
   createInvitationBodySchema,
@@ -247,7 +247,7 @@ export function invitationRoutes(deps: InvitationDeps): FastifyPluginAsyncZod {
 
         const ip = clientIp(req);
         const ua = clientUserAgent(req);
-        const ipKey = `redeem:ip:${sha256Hex(ip ?? "unknown")}`;
+        const ipKey = `redeem:ip:${addressBucket(ip)}`;
         if (!(await rateLimitHit(ipKey, 60, cfg.rateLimits.loginPerIpPerMin))) {
           throw rateLimited(60);
         }
