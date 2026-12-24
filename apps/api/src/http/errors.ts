@@ -64,6 +64,9 @@ export const mfaNotEnrolled = () =>
 export const enrollmentNotPending = () =>
   new HttpError(409, "enrollment_not_pending", "There is no pending enrollment to confirm. Start again.");
 
+export const passkeyLimit = () =>
+  new HttpError(409, "passkey_limit", "You already have 10 passkeys.");
+
 export const csrfFailed = (message = "CSRF verification failed.") =>
   new HttpError(403, "csrf_failed", message);
 

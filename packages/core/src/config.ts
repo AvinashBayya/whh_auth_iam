@@ -91,7 +91,6 @@ export type AppConfig = Readonly<{
      */
     smtp: { host: string; port: number; user: string; pass: string; allowPlaintext: boolean } | undefined;
   };
-  webauthn: { rpId: string; rpName: string; origin: string } | undefined;
   passwordBlocklist: { path: string | undefined; apiUrl: string | undefined };
   warnings: string[];
 }>;
@@ -148,7 +147,6 @@ function makeReader(env: Record<string, string | undefined>, problems: string[])
     return def;
   };
   return {
-    has: (k: string): boolean => raw(k) !== undefined,
     str(k: string, { def, required = true, pattern, max = 2048 }: { def?: string; required?: boolean; pattern?: RegExp; max?: number } = {}): string | undefined {
       const v = raw(k);
       if (v === undefined) return unset(k, def, required);
@@ -408,22 +406,11 @@ export function loadConfig(env: Record<string, string | undefined> = process.env
   }
   if (strict && emailProvider === "console") problems.push(`EMAIL_PROVIDER must not be console in ${nodeEnv}`);
 
-  // ---- optional groups (all-or-nothing)
-  const wa = ["WEBAUTHN_RP_ID", "WEBAUTHN_RP_NAME", "WEBAUTHN_ORIGIN"];
-  let webauthn: { rpId: string; rpName: string; origin: string } | undefined;
-  if (wa.some((k) => r.has(k))) {
-    const rpId = r.str("WEBAUTHN_RP_ID", { pattern: /^[a-z0-9.-]+$/i });
-    const rpName = r.str("WEBAUTHN_RP_NAME");
-    const origin = r.origin("WEBAUTHN_ORIGIN");
-    const waHost = origin ? new URL(origin).hostname.toLowerCase() : undefined;
-    const rp = rpId?.toLowerCase();
-    if (rp && waHost && waHost !== rp && !waHost.endsWith("." + rp)) {
-      problems.push("WEBAUTHN_RP_ID must equal or be a registrable suffix of the WEBAUTHN_ORIGIN host");
-    }
-    if (rpId && rpName && origin) {
-      webauthn = { rpId, rpName, origin };
-    }
+  for (const k of ["WEBAUTHN_RP_ID", "WEBAUTHN_RP_NAME", "WEBAUTHN_ORIGIN"]) {
+    if (env[k] !== undefined) warnings.push(`${k} is no longer used and is ignored: passkeys belong to the host of APP_ORIGIN (Stage 4a, B-5)`);
   }
+
+  // ---- optional
   const blocklistPath = r.str("PASSWORD_BLOCKLIST_PATH", { required: false });
   const blocklistApi = r.url("PASSWORD_BLOCKLIST_API_URL", { protocols: ["https:"], required: false });
   if (blocklistPath && blocklistApi) problems.push("set only one of PASSWORD_BLOCKLIST_PATH or PASSWORD_BLOCKLIST_API_URL");
@@ -474,7 +461,6 @@ export function loadConfig(env: Record<string, string | undefined> = process.env
     },
     quotas: { users: must(quotas.users), oidcApps: must(quotas.oidcApps) },
     email: { provider: must(emailProvider), from: must(emailFrom), smtp },
-    webauthn,
     passwordBlocklist: { path: blocklistPath, apiUrl: blocklistApi?.toString() },
     warnings,
   });
@@ -496,7 +482,6 @@ export function summarize(cfg: AppConfig) {
     rateLimits: cfg.rateLimits,
     quotas: cfg.quotas,
     email: { provider: cfg.email.provider, from: cfg.email.from },
-    webauthn: cfg.webauthn ? { rpId: cfg.webauthn.rpId } : null,
     warnings: cfg.warnings,
   };
 }

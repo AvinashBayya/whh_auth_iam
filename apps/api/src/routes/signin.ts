@@ -4,9 +4,9 @@
 //
 // Rule 19: the password step, the second factor and enrollment are the same functions as the
 // JSON routes (flows/). Rule 20: a user without a password gets the generic failure, from
-// those functions. Every page has the page headers, no script and no outside resource. Every
-// form post needs the library's _interaction cookie for this uid, an allowed Origin and the
-// page's CSRF token (decision A-6).
+// those functions. Every page has the page headers, no script (but for the passkey pages, stage 4a
+// contract section 2.9) and no outside resource. Every form post needs the library's _interaction
+// cookie for this uid, an allowed Origin and the page's CSRF token (decision A-6).
 import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
 import type Provider from "oidc-provider";
 import { errors as oidcErrors } from "oidc-provider";
@@ -19,12 +19,16 @@ import type { FullMailer } from "../email/mailer.ts";
 import { confirmTotpEnrollment, startTotpEnrollment } from "../flows/enroll.ts";
 import { passwordLogin } from "../flows/login.ts";
 import { secondFactorLogin } from "../flows/mfa-login.ts";
+import { finishPasskeyRegistration, startPasskeyRegistration } from "../flows/passkeys.ts";
 import { clearCookieHeader, computeCsrfToken, mfaCookieHeader, parseCookie, sessionCookieHeader, verifyCsrfToken } from "../http/cookies.ts";
 import { HttpError } from "../http/errors.ts";
 import { auditWriteFailed, clientIp, clientUserAgent, requireAllowedOrigin, type FormCsrf } from "../http/guards.ts";
-import { emailSchema, mfaVerifyBodySchema, totpCodeSchema } from "../http/schemas.ts";
 import {
-  enrollCodePage, enrolledPage, enrollStartPage, errorPage, PAGE_HEADERS, secondFactorPage, signInPage, STYLESHEET,
+  emailSchema, jsonText, mfaVerifyBodySchema, passkeyNameSchema, registrationResponseSchema, totpCodeSchema,
+} from "../http/schemas.ts";
+import {
+  enrollCodePage, enrolledPage, enrollStartPage, errorPage, PAGE_HEADERS, PASSKEY_PAGE_HEADERS, PASSKEY_SCRIPT,
+  registerPasskeyPage, secondFactorPage, signInPage, STYLESHEET,
 } from "../oidc/pages.ts";
 import { applicationAccess } from "../oidc/account.ts";
 import { OIDC_PATHS, wantsSecondFactor } from "../oidc/provider.ts";
@@ -45,6 +49,7 @@ type Interaction = Awaited<ReturnType<Provider["interactionDetails"]>>;
 
 const LOGIN_FAILED = "The organisation, email or password is not right.";
 const CODE_FAILED = "That code did not work.";
+const PASSKEY_NOT_ADDED = "That passkey could not be added.";
 const GONE = "This sign-in has expired. Go back to the application and start again.";
 const SCOPES = new Set(["openid", "profile", "email", "offline_access"]);
 
@@ -65,9 +70,9 @@ export function signinRoutes(deps: SigninDeps) {
   const csrfFor = (uid: string): string => computeCsrfToken(cfg.keys.csrfSecret, `interaction:${uid}`);
   const formCsrf = (uid: string, submitted: unknown): FormCsrf => ({ bindTo: `interaction:${uid}`, submitted });
 
-  const page = (reply: FastifyReply, status: number, html: string, cookies: string[] = []) => {
+  const page = (reply: FastifyReply, status: number, html: string, cookies: string[] = [], headers = PAGE_HEADERS) => {
     if (cookies.length) reply.header("Set-Cookie", cookies);
-    return reply.code(status).headers({ ...PAGE_HEADERS }).type("text/html; charset=utf-8").send(html);
+    return reply.code(status).headers({ ...headers }).type("text/html; charset=utf-8").send(html);
   };
   const failPage = (reply: FastifyReply, status: number, title: string, sentence: string, headers: Record<string, string> = {}) =>
     reply.code(status).headers({ ...PAGE_HEADERS, ...headers }).type("text/html; charset=utf-8").send(errorPage(title, sentence));
@@ -227,6 +232,7 @@ export function signinRoutes(deps: SigninDeps) {
     });
 
     app.get("/signin/style.css", async (_req, reply) => reply.type("text/css; charset=utf-8").send(STYLESHEET));
+    app.get("/signin/passkey.js", async (_req, reply) => reply.type("text/javascript; charset=utf-8").send(PASSKEY_SCRIPT));
 
     /** The checks of every form post (section 5.1). Returns the interaction, or answers and returns null. */
     async function formPost(req: FastifyRequest<{ Params: { uid: string } }>, reply: FastifyReply): Promise<Interaction | null> {
@@ -304,6 +310,23 @@ export function signinRoutes(deps: SigninDeps) {
       return proceed(req, reply, await interactionOf(req, reply, uid) ?? interaction, session, cookies);
     });
 
+    /** A password that adding a factor needs: the enrollment page again, asking for it. Null for any other error. */
+    const askPasswordAgain = (reply: FastifyReply, uid: string, appName: string, err: unknown) => {
+      if (!(err instanceof HttpError) || (err.code !== "password_required" && err.code !== "invalid_credentials")) return null;
+      const error = err.code === "invalid_credentials" ? "That password is not right." : "Enter your password to continue.";
+      return page(reply, err.statusCode, enrollStartPage({ uid, csrf: csrfFor(uid), appName, askPassword: true, error }));
+    };
+    /** The enrollment page again, with what went wrong. */
+    const enrollAgain = async (req: FastifyRequest, reply: FastifyReply, uid: string, appName: string, status: number, error: string) => {
+      const session = await productSession(parseCookie(req.headers.cookie, cfg.session.cookieName), clock);
+      return page(reply, status, enrollStartPage({ uid, csrf: csrfFor(uid), appName, askPassword: !session?.passwordFresh, error }));
+    };
+    /** The session after a confirmed factor took over from one signed in during this sign-in: it is signed in here too. */
+    async function keepSignedIn(req: FastifyRequest, reply: FastifyReply, interaction: Interaction, before: ProductSession | null, rawToken: string) {
+      const after = await productSession(rawToken, clock);
+      if (after && before && signedInHere(interaction) === before.sessionId) await markSignedIn(req, reply, after.sessionId);
+    }
+
     // Section 5.5.
     app.post<{ Params: { uid: string } }>("/interaction/:uid/enroll/start", async (req, reply) => {
       const interaction = await formPost(req, reply);
@@ -315,10 +338,8 @@ export function signinRoutes(deps: SigninDeps) {
       try {
         started = await startTotpEnrollment(req, deps, { ...(f.password !== undefined ? { currentPassword: f.password } : {}), csrf: formCsrf(uid, f.csrf) });
       } catch (err) {
-        if (err instanceof HttpError && (err.code === "password_required" || err.code === "invalid_credentials")) {
-          const error = err.code === "invalid_credentials" ? "That password is not right." : "Enter your password to continue.";
-          return page(reply, err.statusCode, enrollStartPage({ uid, csrf: csrfFor(uid), appName, askPassword: true, error }));
-        }
+        const asked = askPasswordAgain(reply, uid, appName, err);
+        if (asked) return asked;
         throw err;
       }
       return page(reply, 200, enrollCodePage({ uid, csrf: csrfFor(uid), appName, secret: started.secret, qrSvg: renderSVG(started.otpauth_uri) }));
@@ -344,11 +365,52 @@ export function signinRoutes(deps: SigninDeps) {
         }
         throw err;
       }
-      // The new session took over from one signed in during this sign-in: it is signed in here too.
-      const after = await productSession(done.session.rawToken, clock);
-      if (after && before && signedInHere(interaction) === before.sessionId) await markSignedIn(req, reply, after.sessionId);
+      await keepSignedIn(req, reply, interaction, before, done.session.rawToken);
       return page(reply, 200, enrolledPage({ uid, csrf: csrfFor(uid), appName, codes: done.recoveryCodes }),
         [sessionCookieHeader(cfg.session.cookieName, done.session.rawToken)]);
+    });
+
+    // Stage 4a contract section 6.1: a passkey in place of the app.
+    app.post<{ Params: { uid: string } }>("/interaction/:uid/enroll/passkey/start", async (req, reply) => {
+      const interaction = await formPost(req, reply);
+      if (!interaction) return reply;
+      const uid = interaction.uid;
+      const f = fields(req);
+      const appName = (await findApplicationByKey(String(interaction.params.client_id)))?.name ?? "";
+      const name = passkeyNameSchema.safeParse(f.name);
+      if (!name.success) return enrollAgain(req, reply, uid, appName, 400, "Give the passkey a name of 1 to 64 characters.");
+      let started;
+      try {
+        started = await startPasskeyRegistration(req, deps, { ...(f.password !== undefined ? { currentPassword: f.password } : {}), csrf: formCsrf(uid, f.csrf) });
+      } catch (err) {
+        const asked = askPasswordAgain(reply, uid, appName, err);
+        if (asked) return asked;
+        throw err;
+      }
+      return page(reply, 200, registerPasskeyPage({ action: `/interaction/${uid}/enroll/passkey`, csrf: csrfFor(uid), name: name.data, options: started.options }),
+        [], PASSKEY_PAGE_HEADERS);
+    });
+
+    const passkeyFields = z.object({ name: passkeyNameSchema, passkey: jsonText(registrationResponseSchema) });
+    app.post<{ Params: { uid: string } }>("/interaction/:uid/enroll/passkey", async (req, reply) => {
+      const interaction = await formPost(req, reply);
+      if (!interaction) return reply;
+      const uid = interaction.uid;
+      const f = fields(req);
+      const appName = (await findApplicationByKey(String(interaction.params.client_id)))?.name ?? "";
+      const before = await productSession(parseCookie(req.headers.cookie, cfg.session.cookieName), clock);
+      const parsed = passkeyFields.safeParse(f);
+      if (!parsed.success) return enrollAgain(req, reply, uid, appName, 401, PASSKEY_NOT_ADDED);
+      let done;
+      try {
+        done = await finishPasskeyRegistration(req, deps, { ...parsed.data, csrf: formCsrf(uid, f.csrf) });
+      } catch (err) {
+        if (err instanceof HttpError && err.code === "mfa_verification_failed") return enrollAgain(req, reply, uid, appName, 401, PASSKEY_NOT_ADDED);
+        throw err;
+      }
+      if (done.session) await keepSignedIn(req, reply, interaction, before, done.session.rawToken);
+      return page(reply, 200, enrolledPage({ uid, csrf: csrfFor(uid), appName, codes: done.recoveryCodes }),
+        done.session ? [sessionCookieHeader(cfg.session.cookieName, done.session.rawToken)] : []);
     });
 
     app.post<{ Params: { uid: string } }>("/interaction/:uid/continue", async (req, reply) => {

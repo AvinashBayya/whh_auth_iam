@@ -11,7 +11,7 @@ import { mfaNotEnrolled, mfaRequiredByPolicy } from "../http/errors.ts";
 import {
   AuditedFailure, clientIp, clientUserAgent, lockOwnAccount, requireFreshStepUp, runWithAuth, settleFailures,
 } from "../http/guards.ts";
-import { codeBodySchema, startTotpBodySchema } from "../http/schemas.ts";
+import { codeBodySchema, startEnrollmentBodySchema } from "../http/schemas.ts";
 import type { Clock } from "../security/clock.ts";
 import { deleteSecondFactor, hasSecondFactor, loadConfirmedEnrollment, replaceRecoveryCodes } from "../security/mfa.ts";
 
@@ -56,7 +56,7 @@ export function mfaRoutes(deps: MfaDeps): FastifyPluginAsyncZod {
     //    last 10 minutes. If not the answer is 403 password_required, and the request is sent
     //    again with `current_password`. A session cookie on its own is not enough to give an
     //    account a second factor.
-    app.post("/me/mfa/totp/start", { schema: { body: startTotpBodySchema } }, async (req, reply) => {
+    app.post("/me/mfa/totp/start", { schema: { body: startEnrollmentBodySchema } }, async (req, reply) => {
       const payload = await startTotpEnrollment(req, deps, { currentPassword: req.body?.current_password, csrf: true });
       return reply.status(200).send(payload);
     });

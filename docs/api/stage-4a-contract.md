@@ -56,9 +56,9 @@ passkey autofill, account pages for the authenticator app.
 
 ### 2.2 The library
 
-`@simplewebauthn/server`, installed in the build: version pinned exactly, licence checked to be
-permissive, added to the allowlist in `scripts/check-no-egress.mjs` with the reason, recorded in
-`docs/DECISIONS.md`. Brief rule 1: every registration and authentication response is verified by
+`@simplewebauthn/server` 14.2.1 (MIT; the packages it brings are MIT, BSD-3-Clause, Apache-2.0 or
+0BSD): version pinned exactly, in the allowlist of `scripts/check-no-egress.mjs` with the reason,
+recorded in `docs/DECISIONS.md` (decision 134). Brief rule 1: every registration and authentication response is verified by
 the library; no attestation, assertion, CBOR or COSE data is parsed or checked by the service's
 own code.
 
@@ -85,14 +85,18 @@ Verification:
   with the library's own decoder. The reason: to verify an attestation certificate chain the
   library can download revocation lists from addresses written in the certificate, which is an
   outbound call (CLAUDE.md rule 5) to an address the sender chose. The library's metadata
-  service is never started. **Verified at install:** every path in the library that can make a
-  network call, and that with these two measures none is reached. If the library has a setting
-  that keeps verification from fetching, it is used as well and this paragraph says so.
+  service is never started. **Verified at install** (14.2.1): the library can make a network call
+  in two places only. `isCertRevoked()` is reached only from the check of a certificate chain,
+  which only the formats with an attestation certificate use; the metadata services fetch only
+  after `initialize()`, which nothing calls. With these two measures neither is reached. The
+  library has no setting that keeps verification from fetching.
+  **A known limit:** the WebAuthn standard lets an authenticator answer a request for `none` with
+  a self attestation (format `packed`, no certificate). Browsers normally replace it with `none`;
+  where one does not, the passkey is refused with reason `attestation` (section 15).
 - **Sign count.** The library is given a stored count of 0, so it never refuses on the count
   itself. The service applies the design's rule (section 2.7) to the count that the library
-  returns after it has verified the signature. The reason: as far as is known before install, the
-  library compares the count before it checks the signature (**verified at install**), so a
-  refusal by the library could come from a forged response, and anyone who knew a credential's id
+  returns after it has verified the signature. The reason: the library compares the count before
+  it checks the signature (**verified at install**, 14.2.1), so a refusal by the library could come from a forged response, and anyone who knew a credential's id
   could get it disabled. The service's rule is applied either way.
 - A credential is found by the response's `rawId`, decoded from base64url with Node's `Buffer`,
   within one organisation only.
@@ -275,9 +279,9 @@ One table, `webauthn_challenges` (section 9), for every WebAuthn exchange. Each 
   empty, and the server shows the page's failure. It holds no other logic. No server check relies
   on it: the server verifies what it sends as if it came from anywhere.
 - The script lives in `apps/api/src`, so the no-outside-calls check scans it, and the real-browser
-  tests run it in Chromium and Firefox.
+  tests run it in Chromium (decision 133).
 - A browser without those functions cannot use passkeys on these pages; it can still sign in with
-  a password. The browser versions that have them are recorded at build.
+  a password. The tested browsers, Chromium 161 and Firefox 162, both have them.
 
 ### 2.10 Errors added
 
@@ -945,15 +949,15 @@ step runs in a real browser**: Chromium through Playwright, with the browser's W
 authenticator set up through its DevTools protocol. No test builds, edits or replays a WebAuthn
 response by hand, and no test helper does (CLAUDE.md rule 3). A test may ask the browser for
 different options (for example another relying party id, or attestation `direct`) and post what
-the browser made. The JSON routes are driven from a page of the service's origin, which calls the
-browser's `navigator.credentials` and `fetch`.
+the browser made. For the JSON routes, a page of the service's origin calls the browser's
+`navigator.credentials` with the options a route gave, and the test posts what the browser made to
+the route. The pages are used in the browser itself, with their own script.
 
 **Firefox (verified at build).** Playwright offers a virtual authenticator for Chromium only.
-Firefox has a built-in test token (the preference `security.webauth.webauthn_enable_softtoken`).
-If it gives discoverable credentials with user verification, test 27's passkey flows run in
-Firefox with it. If it cannot, the passkey flows run in Chromium only, every other browser test
-still runs in both, and it is recorded in `docs/DECISIONS.md` (the owner's answer, 24 December
-2026).
+Firefox's built-in test token (the preference `security.webauth.webauthn_enable_softtoken`) refuses
+every request, because it waits for a virtual authenticator that Playwright cannot add. So the
+passkey flows run in Chromium only, and every other browser test runs in both (the owner's answer,
+24 December 2026; decision 133).
 
 Stage 3 fixes (built in Phase 0, `docs/STAGE-4A-AUDIT.md` section 2)
 
@@ -1033,8 +1037,8 @@ Pages and browsers
 26. Only passkey pages carry the script, with exactly section 2.9's policy; every other page has
     no `<script>` element and stage 3's policy; no page has an inline script or an event-handler
     attribute; the script is served at its fixed path with its headers.
-27. In Chromium and Firefox: the demo product's sign-in and sign-out, password plus passkey,
-    password-less sign-in, and adding a passkey on the account pages.
+27. In Chromium and Firefox: the demo product's sign-in and sign-out. In Chromium: password plus
+    passkey, password-less sign-in, and adding a passkey on the account pages.
 
 Hygiene
 
@@ -1140,4 +1144,7 @@ Each is also recorded in `docs/DECISIONS.md` (126 to 130).
   with it and their product grants, as removing it would (section 2.4).
 - **P-3.** Changing `APP_ORIGIN` makes every passkey unusable (section 2.1). Proposal: say so in
   the install guide (stage 6).
+- **P-4.** A passkey with a self attestation is refused (section 2.2). Proposal: if a real device
+  is refused with reason `attestation`, accept the format `packed` when it holds no certificate: it
+  is verified with the passkey's own key, and nothing is fetched.
 - A browser without the WebAuthn JSON functions cannot use passkeys on the pages (section 2.9).

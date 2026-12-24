@@ -22,6 +22,8 @@ const nameArg = process.argv.find((a) => a.startsWith("--name="))?.slice("--name
 // --browser: the real-browser tests (apps/api/tests/browser, Playwright; decision 125) instead of the
 // others. They need the browsers: npx playwright install chromium firefox.
 const browserArg = process.argv.includes("--browser");
+// --all: both, in one run, so that the coverage counts what only a real browser can test (decision 133).
+const allArg = process.argv.includes("--all");
 const port = process.env.IAM_DB_PORT ?? "5433";
 const ownerUrl = new URL(process.env.OWNER_DATABASE_URL ?? `postgres://iam_owner:iam_owner_dev@127.0.0.1:${port}/postgres`);
 const testDb = process.env.TEST_DB ?? "iam_test";
@@ -82,10 +84,14 @@ if (!onlyArg) {
 }
 
 console.log("4/4 integration & acceptance tests (as the runtime role iam_app)");
-const testDir = path.join(root, "apps", "api", "tests", ...(browserArg ? ["browser"] : []));
-let testFiles = (await readdir(testDir)).filter((f) => f.endsWith(".test.ts")).sort();
+const testDir = path.join(root, "apps", "api", "tests");
+let testFiles = [];
+for (const dir of allArg ? ["", "browser"] : [browserArg ? "browser" : ""]) {
+  const names = (await readdir(path.join(testDir, dir))).filter((f) => f.endsWith(".test.ts")).sort();
+  testFiles.push(...names.map((f) => path.join(dir, f)));
+}
 if (onlyArg) {
-  testFiles = testFiles.filter((f) => f === onlyArg);
+  testFiles = testFiles.filter((f) => path.basename(f) === onlyArg);
   if (testFiles.length === 0) {
     console.error(`No test file matched --only=${onlyArg}`);
     process.exit(1);

@@ -93,10 +93,37 @@ export const mfaVerifyBodySchema = z
   })
   .refine((b) => (b.code === undefined) !== (b.recovery_code === undefined), "send exactly one of code or recovery_code");
 
-// POST /me/mfa/totp/start. No body at all is the usual case. The password is sent only when the
-// service has asked for it (403 password_required).
+// POST /me/mfa/totp/start and POST /me/mfa/passkeys/options. No body at all is the usual case. The
+// password is sent only when the service has asked for it (403 password_required).
 // A request with no body reaches the validator as null, so null is accepted as "no body".
-export const startTotpBodySchema = z.strictObject({ current_password: currentPasswordAgain }).nullish();
+export const startEnrollmentBodySchema = z.strictObject({ current_password: currentPasswordAgain }).nullish();
+
+// ---- stage 4a: what the browser's credential.toJSON() gives. Only the shape is checked here; the
+// WebAuthn library verifies the content. Fields a browser adds are dropped.
+
+const base64url = z.string().regex(/^[A-Za-z0-9_-]+$/, "must be base64url");
+
+export const registrationResponseSchema = z.object({
+  id: base64url,
+  rawId: base64url,
+  type: z.literal("public-key"),
+  response: z.object({
+    clientDataJSON: base64url,
+    attestationObject: base64url,
+    transports: z.array(z.string().max(32)).max(10).optional(),
+  }),
+  clientExtensionResults: z.object({}),
+});
+
+export const passkeyNameSchema = z.string().trim().min(1, "must be 1 to 64 characters").max(64, "must be 1 to 64 characters").default("Passkey");
+
+export const registerPasskeyBodySchema = z.strictObject({ name: passkeyNameSchema, passkey: registrationResponseSchema });
+
+/** The same as JSON text, in a page's form field. */
+export const jsonText = <T extends z.ZodType>(schema: T) =>
+  z.string().transform((text, ctx): unknown => {
+    try { return JSON.parse(text); } catch { ctx.addIssue("must be JSON"); return z.NEVER; }
+  }).pipe(schema);
 
 export const forgotPasswordBodySchema = z.strictObject({ email: emailSchema });
 

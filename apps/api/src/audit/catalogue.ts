@@ -59,6 +59,9 @@ export const AUDIT_CATALOGUE = {
   "application.enable": ["organisation", "operator"],
   "application.revoke": ["organisation", "operator"],
   "audit.export": ["organisation", "operator"],
+  // Stage 4a: passkeys
+  "mfa.passkey.start": ["organisation"],
+  "mfa.passkey.register": ["organisation"],
   // Stage 3: the operator chain
   "platform.application.create": ["operator"],
   "platform.application.list": ["operator"],

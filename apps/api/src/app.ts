@@ -16,6 +16,7 @@ import { applicationRoutes } from "./routes/applications.ts";
 import { auditRoutes } from "./routes/audit.ts";
 import { loadSigningKeys } from "./db/oidc-records.ts";
 import { createProvider, openSigningKeys } from "./oidc/provider.ts";
+import { passkeyRoutes } from "./routes/passkeys.ts";
 import { passwordRoutes } from "./routes/password.ts";
 import { signupRoutes } from "./routes/signup.ts";
 import { userRoutes } from "./routes/users.ts";
@@ -171,6 +172,7 @@ export async function buildApp(opts: BuildAppOptions) {
   await app.register(mfaAuthRoutes({ config: cfg, mailer, clock }));
   await app.register(meRoutes(cfg));
   await app.register(mfaRoutes({ config: cfg, mailer, dummyHash, clock }));
+  await app.register(passkeyRoutes({ config: cfg, mailer, dummyHash, clock }));
   await app.register(passwordRoutes({ config: cfg, mailer, blocklist, dummyHash, clock }));
   await app.register(invitationRoutes({ config: cfg, mailer, blocklist, dummyHash, clock }));
   await app.register(userRoutes({ config: cfg, mailer, clock }));

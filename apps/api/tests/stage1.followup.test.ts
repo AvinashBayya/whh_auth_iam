@@ -28,6 +28,7 @@ import { hashToken } from "../src/db/auth-context.ts";
 import { pool } from "../src/db/tenant-db.ts";
 import { createDummyHash, loadBlocklist } from "../src/security/passwords.ts";
 import { STAGE3_ROUTES } from "./stage3-routes.ts";
+import { STAGE4A_ROUTES } from "./stage4a-routes.ts";
 import {
   addUser, must, ALT_PW, cookieFrom, createOrg, json, login, loginSession, ORIGIN, testConfig, THIRD_PW, whoAmI,
   type ApiError, type App, type SentMail, type Signed, type TotpStart,
@@ -87,9 +88,13 @@ const PUBLIC = [
   // The sign-in pages (M-2 approval).
   "GET /signin/style.css", "GET /interaction/:uid", "POST /interaction/:uid/login", "POST /interaction/:uid/mfa",
   "POST /interaction/:uid/enroll/start", "POST /interaction/:uid/enroll/confirm", "POST /interaction/:uid/continue",
+  // Stage 4a: a passkey on the enrollment page, and the passkey pages' script.
+  "GET /signin/passkey.js", "POST /interaction/:uid/enroll/passkey/start", "POST /interaction/:uid/enroll/passkey",
 ];
 /** The routes that have opted in to an enroll_only session: who am I, sign out, and enrolling. */
-const ENROLL_ONLY_ALLOWED = ["GET /me", "POST /auth/logout", "GET /me/mfa", "POST /me/mfa/totp/start", "POST /me/mfa/totp/confirm"];
+const ENROLL_ONLY_ALLOWED = ["GET /me", "POST /auth/logout", "GET /me/mfa", "POST /me/mfa/totp/start", "POST /me/mfa/totp/confirm",
+  // Stage 4a: a passkey can be the first second factor too.
+  "GET /me/mfa/passkeys", "POST /me/mfa/passkeys/options", "POST /me/mfa/passkeys"];
 /** Everything else needs a full session. The body is a valid one, so that only the session decides. */
 const FULL_ONLY: Record<string, { payload?: Record<string, unknown> }> = {
   "GET /me/sessions": {},
@@ -545,8 +550,9 @@ test("M-3: with the logger on, every endpoint succeeds at least once, and no sec
   // 1. Every route in the app's table was answered with a success at least once in this run.
   for (const route of routeTable(A)) {
     // The owner's decision on M-3 (option A): the stage 3 routes are toured, and checked the same
-    // way, by stage3.acceptance.test.ts (stage3-routes.ts).
-    if (STAGE3_ROUTES.includes(route)) continue;
+    // way, by stage3.acceptance.test.ts (stage3-routes.ts). The stage 4a routes need a real browser:
+    // browser/passkeys.test.ts tours and checks them the same way (stage4a-routes.ts).
+    if ([...STAGE3_ROUTES, ...STAGE4A_ROUTES].includes(route)) continue;
     const [method, pattern] = route.split(" ");
     const shape = new RegExp(`^${pattern.replace(/:[a-z]+/g, "[^/?]+")}(\\?.*)?$`);
     assert.ok(answered.some((r) => r.method === method && shape.test(r.url) && r.status >= 200 && r.status < 300), `${route} never succeeded in this run`);

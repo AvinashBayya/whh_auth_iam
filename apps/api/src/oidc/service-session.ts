@@ -64,12 +64,15 @@ export async function productSession(rawToken: string | undefined, clock: Clock)
   return found === UNAUTHENTICATED ? null : found;
 }
 
-/** `amr` and `acr` from the session's methods (section 2.5). */
+/** `amr` and `acr` from the session's methods (stage 4a contract section 2.5). */
 export function methodsOf(session: Pick<ProductSession, "authMethods">): { amr: string[]; acr: "urn:whh:acr:pwd" | "urn:whh:acr:mfa" } {
   const m = new Set(session.authMethods);
-  if (m.has("otp")) return { amr: ["pwd", "otp", "mfa"], acr: "urn:whh:acr:mfa" };
-  if (m.has("recovery")) return { amr: ["pwd", "mfa"], acr: "urn:whh:acr:mfa" };
-  return { amr: ["pwd"], acr: "urn:whh:acr:pwd" };
+  const passkey = m.has("passkey");
+  const mfa = passkey || m.has("otp") || m.has("recovery");
+  return {
+    amr: [...(m.has("pwd") ? ["pwd"] : []), ...(m.has("otp") ? ["otp"] : []), ...(passkey ? ["hwk", "user"] : []), ...(mfa ? ["mfa"] : [])],
+    acr: mfa ? "urn:whh:acr:mfa" : "urn:whh:acr:pwd",
+  };
 }
 
 /**

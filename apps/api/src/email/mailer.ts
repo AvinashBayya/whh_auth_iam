@@ -27,6 +27,8 @@ export interface SecurityMailer {
   sendAccountBlocked(to: string, slug: string, blockedEmail: string, unlockRequired: boolean): Promise<void>;
   /** In place of sendPasswordResetRequired(…, true), when nobody in the organisation may unlock the account. */
   sendOperatorUnlockRequired(to: string, slug: string): Promise<void>;
+  // Stage 4a, contract section 2.12.
+  sendPasskeyAdded(to: string, slug: string): Promise<void>;
 }
 
 export type FullMailer = Mailer & SecurityMailer;
@@ -90,6 +92,10 @@ export const messages = {
   unlockRequired: (): Message => ({
     subject: "Your password no longer works: ask for your account to be unlocked",
     text: `Someone entered the correct password for your account and then got the second sign-in step wrong, again and again: your password has now been blocked three times or more without a completed sign-in in between. Nobody got in: the second sign-in step held.\n\nWhoever is doing this seems to learn each new password, so "Forgot password" will no longer unblock the account. Ask an owner of your organisation to unlock it (an administrator can also do this if you are a member or an auditor). The people who are allowed to unlock your account have been told. You will then be emailed a link to set a new password.\n\nYour authenticator app and recovery codes are unchanged, and you will still need them. If the wrong codes were your own, the same steps apply.`,
+  }),
+  passkeyAdded: (): Message => ({
+    subject: "A passkey was added to your account",
+    text: `A passkey was added to your account. It can now be used to sign in.\n\n${CONTACT}`,
   }),
   /** As unlockRequired, when nobody in the organisation is allowed to unlock this account. */
   operatorUnlockRequired: (): Message => ({
@@ -178,6 +184,7 @@ export function createMailer(cfg: AppConfig): FullMailer {
     sendAccountBlocked: (to, slug, blockedEmail, unlockRequired) =>
       deliver(to, messages.accountBlocked(blockedEmail, unlockRequired, `${cfg.origins.web}/t/${encodeURIComponent(slug)}/login`), "account blocked"),
     sendOperatorUnlockRequired: (to) => deliver(to, messages.operatorUnlockRequired(), "operator unlock required"),
+    sendPasskeyAdded: (to) => deliver(to, messages.passkeyAdded(), "passkey added"),
     sendPasswordKnown: (to, slug) =>
       deliver(to, messages.passwordKnown(`${cfg.origins.web}/t/${encodeURIComponent(slug)}/login`), "password known"),
   };
@@ -191,7 +198,7 @@ export function completeMailer(m: Mailer & Partial<SecurityMailer>, onMissing: (
   const names: (keyof SecurityMailer)[] = [
     "sendPasswordReset", "sendMfaEnrolled", "sendMfaRemoved", "sendMfaReset",
     "sendRecoveryCodeUsed", "sendPasswordChanged", "sendPasswordResetDone", "sendPasswordResetRequired",
-    "sendPasswordKnown", "sendAccountBlocked", "sendOperatorUnlockRequired",
+    "sendPasswordKnown", "sendAccountBlocked", "sendOperatorUnlockRequired", "sendPasskeyAdded",
   ];
   const filled: Partial<SecurityMailer> = {};
   for (const name of names) {

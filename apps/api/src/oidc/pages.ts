@@ -1,8 +1,9 @@
 // The HTML pages of product sign-in: the library's error page, its sign-out pages, and (build item
 // 5) the sign-in pages. docs/api/stage-3-contract.md section 5.
 //
-// Server-rendered, no JavaScript and no outside resource. Every value shown goes through
-// escapeHtml(), the only escaping function of the pages.
+// Server-rendered, no JavaScript and no outside resource. The one exception is the passkey pages,
+// which load PASSKEY_SCRIPT (docs/api/stage-4a-contract.md section 2.9). Every value shown goes
+// through escapeHtml(), the only escaping function of the pages.
 
 /** The response headers of every page (section 5.1). */
 export const PAGE_HEADERS: Readonly<Record<string, string>> = Object.freeze({
@@ -15,6 +16,12 @@ export const PAGE_HEADERS: Readonly<Record<string, string>> = Object.freeze({
   "Referrer-Policy": "same-origin",
 });
 
+/** The response headers of a passkey page: it may load this service's own script. */
+export const PASSKEY_PAGE_HEADERS: Readonly<Record<string, string>> = Object.freeze({
+  ...PAGE_HEADERS,
+  "Content-Security-Policy": "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; base-uri 'none'; frame-ancestors 'none'",
+});
+
 const ESCAPES: Readonly<Record<string, string>> = { "&": "&amp;", "<": "&lt;", ">": "&gt;", "\"": "&quot;", "'": "&#39;" };
 
 /** HTML-escapes a value for an element's text or a quoted attribute. */
@@ -23,7 +30,7 @@ export function escapeHtml(value: string): string {
 }
 
 /** A whole page. `title` is escaped here; `body` must already be safe HTML built with escapeHtml(). */
-export function renderPage(title: string, body: string): string {
+export function renderPage(title: string, body: string, head = ""): string {
   return `<!DOCTYPE html>
 <html lang="en">
 <head>
@@ -31,7 +38,7 @@ export function renderPage(title: string, body: string): string {
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>${escapeHtml(title)}</title>
 <link rel="stylesheet" href="/signin/style.css">
-</head>
+${head}</head>
 <body>
 <main>
 <h1>${escapeHtml(title)}</h1>
@@ -61,6 +68,34 @@ button{margin-top:1.2rem;padding:.55rem 1.2rem;border:0;border-radius:6px;backgr
 .qr svg{width:12rem;height:12rem}
 .hint{color:#57606a;font-size:.9rem}
 `;
+
+/**
+ * The one script (GET /signin/passkey.js). It asks the browser for a passkey, and posts what the
+ * browser made in the form it was asked from. It decides nothing: the server verifies the result.
+ */
+export const PASSKEY_SCRIPT = `// Passkeys: give the form's options to the browser, and post the browser's answer with the form.
+for (const form of document.querySelectorAll("form[data-passkey]")) {
+  form.addEventListener("submit", async (event) => {
+    event.preventDefault();
+    const { options, passkey } = form.elements;
+    form.querySelector("button").disabled = true;
+    try {
+      const asked = JSON.parse(options.value);
+      const credential = form.dataset.passkey === "create"
+        ? await navigator.credentials.create({ publicKey: PublicKeyCredential.parseCreationOptionsFromJSON(asked) })
+        : await navigator.credentials.get({ publicKey: PublicKeyCredential.parseRequestOptionsFromJSON(asked) });
+      passkey.value = JSON.stringify(credential.toJSON());
+    } catch {
+      passkey.value = ""; // cancelled, or a browser without passkeys: the server shows the page's failure
+    }
+    form.submit();
+  });
+}
+`;
+const PASSKEY_SCRIPT_TAG = `<script src="/signin/passkey.js" defer></script>\n`;
+/** The script's two fields. `options` has no name, so it is not sent back. */
+const passkeyFields = (options: object): string =>
+  `<input type="hidden" id="options" value="${escapeHtml(JSON.stringify(options))}">\n<input type="hidden" name="passkey">`;
 
 const errorLine = (error: string | undefined): string => (error ? `<p class="error">${escapeHtml(error)}</p>\n` : "");
 const csrfField = (csrf: string): string => `<input type="hidden" name="csrf" value="${escapeHtml(csrf)}">`;
@@ -93,16 +128,36 @@ ${csrfField(v.csrf)}
 </form>`);
 }
 
-/** Section 5.5, first step. The password is asked for when this session's check is not fresh. */
+/**
+ * Section 5.5, first step: the authenticator app, or a passkey (stage 4a contract section 6.1). The
+ * password is asked for when this session's check is not fresh.
+ */
 export function enrollStartPage(v: { uid: string; csrf: string; appName: string; askPassword: boolean; error?: string }): string {
-  const password = v.askPassword
-    ? `<label for="password">Your password</label>\n<input type="password" id="password" name="password" autocomplete="current-password" required>\n`
+  const password = (id: string) => v.askPassword
+    ? `<label for="${id}">Your password</label>\n<input type="password" id="${id}" name="password" autocomplete="current-password" required>\n`
     : "";
-  return renderPage("Set up a second factor", `${intro(v.appName)}${errorLine(v.error)}<p>Your account needs a second factor: an authenticator app on your phone.</p>
+  return renderPage("Set up a second factor", `${intro(v.appName)}${errorLine(v.error)}<p>Your account needs a second factor: an authenticator app on your phone, or a passkey.</p>
 <form method="post" action="/interaction/${escapeHtml(v.uid)}/enroll/start">
 ${csrfField(v.csrf)}
-${password}<button type="submit">Set up</button>
+${password("password")}<button type="submit">Set up an authenticator app</button>
+</form>
+<form method="post" action="/interaction/${escapeHtml(v.uid)}/enroll/passkey/start">
+${csrfField(v.csrf)}
+<label for="name">Name for the passkey</label>
+<input type="text" id="name" name="name" maxlength="64" placeholder="Passkey" autocomplete="off">
+${password("passkey_password")}<button type="submit">Add a passkey</button>
 </form>`);
+}
+
+/** Stage 4a contract section 6.1: a passkey page, where the browser makes the passkey. */
+export function registerPasskeyPage(v: { action: string; csrf: string; name: string; options: object }): string {
+  return renderPage("Add a passkey", `<p>Your browser will ask you to confirm with your fingerprint, face, PIN or security key.</p>
+<form method="post" action="${escapeHtml(v.action)}" data-passkey="create">
+${csrfField(v.csrf)}
+<input type="hidden" name="name" value="${escapeHtml(v.name)}">
+${passkeyFields(v.options)}
+<button type="submit">Continue</button>
+</form>`, PASSKEY_SCRIPT_TAG);
 }
 
 /** Section 5.5, second step: the secret as text and as a QR code (inline SVG made here), and the code. */

@@ -15,9 +15,9 @@ Last updated: 2026-12-24, Claude Opus 5.6 in Claude Code (VS Code extension).
 | Brief | `docs/stage-4a-prompt.md` (the owner's file; untracked, never committed, like `docs/prompts/`) |
 | Phase | 2 (build), started on 24 December 2026 with the owner's answers to the Phase 1 report (approvals 17 to 21). Items and their state: "Phase 2 items" below. Phase 1: the contract, `0873abc`. Phase 0: built and answered (approval 14) |
 | Branch | `stage-4a`, from `main` at `f0ff5c3` |
-| Last commit | The commit that adds this version: Phase 2 item 2 (one answer to "has a second factor?", sessions and recovery codes per factor). Before it: `7d67c2b` (item 1, the passkey schema), `4541b63` (STATE only) |
-| Pushed? | `7d67c2b` pushed (CI 51535531209: success in all three jobs, conclusion only; the last log read in full is 51528464527 on `0873abc`). This commit: pushed with it; its CI result goes into the next version |
-| Tests on last commit | Run on 24 December on this commit's code (its index, copied out): `npm test` exit 0 (no-outside-calls 56 files); `npm run test:db:coverage` 247/247 pass, lines 96.98%, branches 88.51% (gate 96.23 / 86.64), 6 SQL tests pass, catalogue 55 pairs; the superuser run 247/247; `npm run test:browser` 2/2; `npx eslint .` and `npx knip` clean |
+| Last commit | The commit that adds this version: Phase 2 item 3 (adding a passkey). Before it: `f62682c` (item 2), `7d67c2b` (item 1) |
+| Pushed? | `f62682c` pushed (CI 51537711196: success in all three jobs, conclusion only; the last log read in full is 51528464527 on `0873abc`). This commit: pushed with it; its CI log is to be read in full, because the workflow changed; the result goes into the next version |
+| Tests on last commit | Run on 24 December on this commit's code (its index, copied out; only this file changed after): `npm test` exit 0 (no-outside-calls 59 files, 9 runtime dependencies); `npm run test:db:coverage`, which now runs both suites, 264/264 pass, lines 97.2%, branches 88.68% (gate 96.23 / 86.64), 6 SQL tests pass, catalogue 57 pairs; the superuser run 247/247; `npm run test:browser` with a superuser owner 17/17; `npx eslint .` and `npx knip` clean |
 
 ## Phase 0 baseline (21-22 December 2026)
 
@@ -93,10 +93,10 @@ In the brief's order (contract `docs/api/stage-4a-contract.md`), each test first
 | # | Item | State |
 |---|---|---|
 | 1 | Migration `017_passkeys.sql`, `db/tests/stage4a_tables.sql`, prune | Done, `7d67c2b`. SQL tests seen failing first; four breaks of the migration each caught. Lists that gained an entry (permission 1): the prune table list in `stage3.operator.test.ts`, the SQL files in `stage2.acceptance.test.ts` test 28, the created tables in `stage3.acceptance.test.ts` test 36 |
-| 2 | `user_has_second_factor()` and its six call sites (section 2.3), sessions and recovery codes (2.4, 2.8) | Done, this commit. Seven tests in `stage4a.passkeys.test.ts`, written first and seen failing, except the enrollment page's (written after the code; its page is new). 16 breaks of the code each caught. Existing test changed: `stage2.acceptance.test.ts` test 3 (approval 18). Stage 2 contract section 15 points to the changes. That a product grant of a passkey session still refreshes after the app is removed (B-2) is tested in the browser with item 4 |
-| 3 | `@simplewebauthn/server` (licence, exact pin, allowlist, DECISIONS, the "verified at install" items of 2.2), registration; the `WEBAUTHN_*` settings removed | Next |
-| 4 | A passkey as the second factor and at step-up | |
-| 5 | Password-less sign-in | |
+| 2 | `user_has_second_factor()` and its six call sites (section 2.3), sessions and recovery codes (2.4, 2.8) | Done, `f62682c`. Seven tests in `stage4a.passkeys.test.ts`, written first and seen failing, except the enrollment page's (written after the code; its page is new). 16 breaks of the code each caught. Existing test changed: `stage2.acceptance.test.ts` test 3 (approval 18). Stage 2 contract section 15 points to the changes. That a product grant of a passkey session still refreshes after the app is removed (B-2) is tested in the browser with item 4 |
+| 3 | `@simplewebauthn/server` 14.2.1 (decision 134), registration on the JSON API and the enrollment page (sections 2.2, 2.6, 2.9, 3, 6.1); the `WEBAUTHN_*` settings removed (approval 10) | Done, this commit. 15 tests in `browser/passkeys.test.ts` with Chromium's own virtual authenticator, 13 written first and seen failing on the committed code, for the missing routes; two written after the code (the enrollment page's forms; an authenticator that names no model). 33 breaks of the code: 30 caught. One (an AAGUID of zeros kept) led to the test on it. Two are caught only by tests that come with item 4: a session that ends between the account's lock and its replacement, and a first passkey added during a sign-in with `prompt=login`. Firefox cannot run them (decision 133); the coverage run now includes the browser suite, and CI runs it under both owners. Lists that gained entries (permission 1): `stage1.followup.test.ts` `PUBLIC`, `ENROLL_ONLY_ALLOWED`, and the routes its tour leaves to another file (`stage4a-routes.ts`), which `browser/passkeys.test.ts` checks the same way. For the report: a self attestation is refused (contract section 15, P-4) |
+| 4 | A passkey as the second factor and at step-up | Written, all its tests pass; its breaks and the full check are running. In the working tree, not committed |
+| 5 | Password-less sign-in | Begun: tests written first and seen failing, code written. In the working tree, not committed |
 | 6 | Password removal; invitation completed with a passkey | |
 | 7 | Management pages | |
 | 8 | Emails and events | |
@@ -104,8 +104,7 @@ In the brief's order (contract `docs/api/stage-4a-contract.md`), each test first
 
 ## Uncommitted work
 
-Item 3 (registration) is in progress in the working tree, not in this commit: the `WEBAUTHN_*`
-settings removed, tests and code written, the library not installed yet. `docs/prompts/` and `docs/stage-4a-prompt.md` are the owner's
+Items 4 and 5 of Phase 2, in the working tree, being finished in this session. `docs/prompts/` and `docs/stage-4a-prompt.md` are the owner's
 and are never committed. Nothing is kept only in a temporary folder (the owner's working rule):
 F3 is committed (`984a10e`, decision 120); the commands it was rebuilt with (below, "Kept outside
 the repository") are no longer needed. F1 is `8191466`, F2 `7eb66f6`.

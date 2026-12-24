@@ -13,6 +13,7 @@ import path from "node:path";
 const root = path.join(path.dirname(fileURLToPath(import.meta.url)), "..");
 // Every runtime dependency is listed here with the reason it is allowed. Adding one is a decision.
 const ALLOWED_DEPENDENCIES = {
+  "@simplewebauthn/server": "WebAuthn verification for passkeys (stage 4a brief, rule 1; pinned 14.2.1, MIT). It can fetch in two places, and neither is reached: certificate revocation lists, only for an attestation with certificates, and every attestation format but `none` is refused before it verifies (apps/api/src/security/passkeys.ts); and the FIDO metadata service, only after MetadataService.initialize(), which nothing calls",
   "@node-rs/argon2": "Argon2id password hashing (native binding, offline-installable)",
   fastify: "HTTP server framework",
   "fastify-type-provider-zod": "Zod schema validation integration for Fastify",

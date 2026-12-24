@@ -167,13 +167,13 @@ export type RotatableSession = {
  *
  * The new session keeps the old one's password-check time, unless `passwordVerifiedAt` says the
  * password has just been verified again. It keeps what the old one recorded about how it was signed
- * in, and adds `used`, a method that this request has just checked.
+ * in, and adds `used`, a second factor that this request has just checked.
  */
 export async function rotateSession(
   db: PoolClient, current: RotatableSession, cfg: AppConfig,
   next: {
     scope: SessionScope; mfaVerifiedAt: Date | null; ip: string | null; userAgent: string | null;
-    passwordVerifiedAt?: Date; used?: "otp";
+    passwordVerifiedAt?: Date; used?: SecondFactor;
   },
 ): Promise<NewSession | null> {
   const policy = await loadPolicy(db, current.tenantId, cfg);
@@ -187,9 +187,11 @@ export async function rotateSession(
   if (old.rowCount !== 1) return null;
   const { passwordVerifiedAt, used, ...rest } = next;
   const { auth_methods: methods, passkey_ids: passkeyIds } = old.rows[0];
+  const method = used === undefined ? [] : [used === "app" ? "otp" : "passkey"];
   return createSession(db, {
-    tenantId: current.tenantId, userId: current.userId, policy, ...rest, passkeyIds,
-    authMethods: used === undefined || methods.includes(used) ? methods : [...methods, used],
+    tenantId: current.tenantId, userId: current.userId, policy, ...rest,
+    authMethods: [...new Set([...methods, ...method])],
+    passkeyIds: typeof used === "object" ? [...passkeyIds, used.passkeyId] : passkeyIds,
     passwordVerifiedAt: passwordVerifiedAt ?? old.rows[0].password_verified_at,
     rotatedFrom: { id: current.sessionId, authTime: current.authTime, absoluteExpiresAt: current.absoluteExpiresAt },
   });

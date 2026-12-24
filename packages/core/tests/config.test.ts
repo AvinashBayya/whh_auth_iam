@@ -91,13 +91,16 @@ fails({ ...t, TEST_DATABASE_URL: "postgres://iam_owner:pw@localhost:5432/iam_dev
 fails({ ...t, TEST_DATABASE_URL: undefined }, "TEST_DATABASE_URL");
 
 // optional groups
-fails({ ...dev(), WEBAUTHN_RP_ID: "example.org" }, "WEBAUTHN_RP_NAME");
-loadConfig({ ...dev(), WEBAUTHN_RP_ID: "localhost", WEBAUTHN_RP_NAME: "IAM", WEBAUTHN_ORIGIN: "http://localhost:5173" });
 fails({ ...dev(), PASSWORD_BLOCKLIST_PATH: "/x", PASSWORD_BLOCKLIST_API_URL: "https://x.example" }, "only one");
-// passkey domain must match on a dot boundary
-fails({ ...dev(), WEBAUTHN_RP_ID: "example.org", WEBAUTHN_RP_NAME: "IAM", WEBAUTHN_ORIGIN: "https://evilexample.org" }, "WEBAUTHN_RP_ID");
-loadConfig({ ...dev(), WEBAUTHN_RP_ID: "example.org", WEBAUTHN_RP_NAME: "IAM", WEBAUTHN_ORIGIN: "https://login.example.org" });
-loadConfig({ ...dev(), WEBAUTHN_RP_ID: "example.org", WEBAUTHN_RP_NAME: "IAM", WEBAUTHN_ORIGIN: "https://example.org" });
+// The passkeys' relying party comes from APP_ORIGIN alone (Stage 4a, B-5; the owner's approval 10).
+// The WEBAUTHN_* settings are not read, whatever they say; one that is still set is named in a warning.
+const webauthnWarnings = (env: Record<string, string>) =>
+  loadConfig({ ...dev(), ...env }).warnings.filter((w) => w.startsWith("WEBAUTHN_")).map((w) => w.split(" ", 1)[0]);
+assert.deepEqual(webauthnWarnings({}), []);
+assert.deepEqual(webauthnWarnings({ WEBAUTHN_RP_ID: "example.org" }), ["WEBAUTHN_RP_ID"]);
+assert.deepEqual(webauthnWarnings({ WEBAUTHN_RP_ID: "example.org", WEBAUTHN_RP_NAME: "IAM", WEBAUTHN_ORIGIN: "not an origin" }),
+  ["WEBAUTHN_RP_ID", "WEBAUTHN_RP_NAME", "WEBAUTHN_ORIGIN"]);
+assert.equal("webauthn" in loadConfig({ ...dev(), WEBAUTHN_RP_ID: "localhost", WEBAUTHN_RP_NAME: "IAM", WEBAUTHN_ORIGIN: "http://localhost:5173" }), false);
 
 // a valid random key that happens to contain "xxx" or "todo" must be accepted
 const withText = (txt: string) => {

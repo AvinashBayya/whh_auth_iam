@@ -43,7 +43,9 @@ jobs:
         env:
           PGPASSWORD: postgres_ci
         run: psql -h 127.0.0.1 -U postgres -v ON_ERROR_STOP=1 -f docker/initdb/01-owner.sql
-      - name: Migration, isolation, integration, and acceptance tests (non-superuser owner), with coverage (.c8rc.json; fails below the gate of decision 119)
+      - name: Install the browsers (Playwright 1.66.1, Apache-2.0; Chromium and Firefox; decision 125)
+        run: npx playwright install --with-deps chromium firefox
+      - name: Migration, isolation, integration, acceptance and real-browser tests (non-superuser owner), with coverage (.c8rc.json; fails below the gate of decision 119)
         env:
           OWNER_DATABASE_URL: postgres://iam_owner:iam_owner_dev@127.0.0.1:5432/postgres
         run: npm run test:db:coverage
@@ -62,13 +64,11 @@ jobs:
           OWNER_DATABASE_URL: postgres://postgres:postgres_ci@127.0.0.1:5432/postgres
           TEST_DB: iam_test_su
         run: npm run test:db
-      - name: Real browsers (Playwright 1.66.1, Apache-2.0; Chromium and Firefox; the demo product's sign-in and sign-out; decision 125)
+      - name: Real browsers with a superuser owner (the demo product in Chromium and Firefox, passkeys in Chromium; decisions 125 and 133)
         env:
-          OWNER_DATABASE_URL: postgres://iam_owner:iam_owner_dev@127.0.0.1:5432/postgres
+          OWNER_DATABASE_URL: postgres://postgres:postgres_ci@127.0.0.1:5432/postgres
           TEST_DB: iam_test_browser
-        run: |
-          npx playwright install --with-deps chromium firefox
-          npm run test:browser
+        run: npm run test:browser
       - name: Migration by an owner that did not create the runtime role warns and still applies
         env:
           PGPASSWORD: postgres_ci

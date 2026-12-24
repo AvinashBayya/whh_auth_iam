@@ -32,7 +32,7 @@ npm run db:up       # start PostgreSQL 16 in Docker
 npm run test:db     # fresh test database, migration, isolation, integration & acceptance tests
 npm run test:acceptance         # Stage 1 acceptance tests only
 npm run test:acceptance:stage2  # Stage 2 acceptance tests only
-npm run test:browser            # real browsers: Chromium and Firefox through Playwright
+npm run test:browser            # real browsers: Chromium and Firefox through Playwright (passkeys: Chromium)
 ```
 
 `npm run test:browser` needs the two browsers once: `npx playwright install chromium firefox`
