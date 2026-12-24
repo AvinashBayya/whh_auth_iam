@@ -15,9 +15,9 @@ Last updated: 2026-12-23, Claude Opus 5.5 in Claude Code (VS Code extension).
 | Brief | `docs/stage-4a-prompt.md` (the owner's file; untracked, never committed, like `docs/prompts/`) |
 | Phase | 0 (baseline, Stage 3 fixes, CI checks). Report to the owner before Phase 1 |
 | Branch | `stage-4a`, from `main` at `f0ff5c3` |
-| Last commit | The commit that adds this version: "test(browser): Playwright; the demo product's sign-in and sign-out in Chromium and Firefox". Before it: `8ed91b4` (Semgrep findings) |
-| Pushed? | `8ed91b4` pushed. This commit: not yet |
-| Tests on last commit | Run on this commit's tree: `npm test` exit 0; `npm run test:db:coverage` 240/240 pass, lines 96.96%, branches 88.43% (gate 96.23 / 86.64); the superuser run 240/240; `npm run test:browser` 2/2 (Chromium, Firefox); SQL tests all pass; `tsc` clean; `npx eslint .` and `npx knip` clean over all code, tests included. On `8ed91b4`, the same counts without the browser tests |
+| Last commit | The commit that adds this version: "ci: the browser test's made-up password recorded for gitleaks". Before it: `fd32652` (Playwright) |
+| Pushed? | `fd32652` pushed. This commit: not yet |
+| Tests on last commit | Run on this commit's code (this commit changes only `.gitleaksignore` and documents after `fd32652`): `npm test` exit 0; `npm run test:db:coverage` 240/240 pass, lines 96.96%, branches 88.43% (gate 96.23 / 86.64); the superuser run 240/240; `npm run test:browser` 2/2 (Chromium, Firefox); SQL tests all pass; `tsc` clean; `npx eslint .` and `npx knip` clean over all code, tests included |
 
 ## Phase 0 baseline (21-22 December 2026)
 
@@ -31,18 +31,22 @@ Last updated: 2026-12-23, Claude Opus 5.5 in Claude Code (VS Code extension).
 
 ## CI on this branch (latest read in full)
 
-CI 51518885845 on `8ed91b4` (Semgrep findings), read in full on 24 December: every step of the three
-jobs passed. `test`: `npm test`; `npx eslint .` and `npx knip` clean (the new steps); 240 of 240 under
-each owner; Stage 1 and 2 files alone 23 and 28; coverage 97.3% lines, 88.5% branches; `npm audit`
-four moderate. `secrets-and-known-holes`: gitleaks 93 commits, no leaks; OSV nothing High or Critical
-(three below High, the same as before). `security-mistakes`: Semgrep 74 rules on 63 files, 0
-findings (39 files left out by its default ignore list, the tests among them). Warnings, all known:
-`npm ci` says glob 13.0.7 is deprecated; Node's `NODE_TLS_REJECT_UNAUTHORIZED` warning, set on
-purpose by a Stage 2 test (Stage 3 report). The four moderate advisories are in development tools only
-(c8 11 → test-exclude → glob 13.0.7 and minimatch 10.2.6: GHSA-qxr8-q827-836c, GHSA-g3hv-75wg-m249,
-GHSA-c859-jr93-m5j4), below the High gate; `npm audit fix --force` would move c8 back to 10.1.3. For
-the owner, in the Phase 0 report. Earlier: CI 51515139313 (`d2df4ee`) failed only in Semgrep's first
-run, three findings (decision 124); 51515033721 (`3bbefbc`) and 51511930444 (`5c38943`) success.
+CI 51520868466 on `fd32652` (Playwright), read in full on 24 December. `test` passed: `npm test`;
+`npx eslint .` and `npx knip` clean; 240 of 240 under each owner; Stage 1 and 2 files alone 23 and
+28; the real browsers 2 of 2 (Chromium 161, Firefox 162; `--with-deps` installed 39 system packages
+and upgraded 3); coverage 97.3% lines, 88.49% branches; `npm audit` four moderate.
+`security-mistakes` passed: Semgrep 74 rules on 63 files, 0 findings (40 files left out by its default
+ignore list, the tests among them). `secrets-and-known-holes` failed in gitleaks only: one finding,
+the browser test's made-up password (`demo-product.test.ts:34`, the same value as
+`stage3.demo.test.ts`), now recorded in `.gitleaksignore` by fingerprint, as the five before it
+(this commit); 94 commits scanned. OSV: nothing High or Critical (three below High, as before).
+Warnings, all known: `npm ci` says glob 13.0.7 is deprecated; Node's `NODE_TLS_REJECT_UNAUTHORIZED`
+warning, set on purpose by a Stage 2 test (Stage 3 report). The four moderate advisories are in
+development tools only (c8 11 → test-exclude → glob 13.0.7 and minimatch 10.2.6:
+GHSA-qxr8-q827-836c, GHSA-g3hv-75wg-m249, GHSA-c859-jr93-m5j4), below the High gate; `npm audit fix
+--force` would move c8 back to 10.1.3. For the owner, in the Phase 0 report. Earlier: CI 51518885845
+(`8ed91b4`) every step passed, read in full; 51515139313 (`d2df4ee`) failed only in Semgrep's first
+run, three findings (decision 124).
 
 ## Phase 0 items
 
@@ -65,8 +69,8 @@ run, three findings (decision 124); 51515033721 (`3bbefbc`) and 51511930444 (`5c
 ## Next step
 
 Phase 0 is built: F1 to F5, gitleaks, OSV, c8 with its gate, ESLint and knip over all code, Semgrep
-and Playwright, each in CI. Left: read the CI log of this commit in full, then the Phase 0 report to
-the owner. Do not start Phase 1 before the owner answers that report. Before every commit from now
+and Playwright, each in CI. Left: read the CI log of this commit in full (gitleaks must pass), then the
+Phase 0 report to the owner. Do not start Phase 1 before the owner answers that report. Before every commit from now
 on: `npm test`, `npm run test:db:coverage`, the superuser run and `npm run test:browser`.
 
 ## Uncommitted work

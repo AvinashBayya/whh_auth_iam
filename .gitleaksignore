@@ -7,3 +7,4 @@ dd4fb35a98c8fc23f83ec0c58cd7d61c319aa1a4a87aa1ea1f349b9b737ff7d4:apps/api/tests/
 80df51317e34bd6934d71e4f73a84832b75fd81b12785ac6176c51601bb62162:apps/api/tests/stage3.acceptance.test.ts:generic-api-key:913
 405e216d3b96964bc8afc71f500e06669d475433bcb5948a4ebd187d5faca439:apps/api/tests/stage3.demo.test.ts:generic-api-key:116
 d89378589a0adb685222fb24ce904e25b14a171ba293a812187d24bd72da2e7a:apps/api/tests/stage1.followup.test.ts:generic-api-key:83
+fd32652499303a895b06adc89404a5f4a59abfb2243fe609bbca81676a0c06d0:apps/api/tests/browser/demo-product.test.ts:generic-api-key:34
