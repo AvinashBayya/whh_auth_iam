@@ -24,10 +24,10 @@ What `iam recover-owner` does, by hand:
 
 It does not change the role, the policy or any other user.
 
-From this moment until the owner has set up an authenticator app again, the account is **in
-recovery**: the old password opens nothing, and "forgot password" answers as usual but sends
-nothing. The link made in this procedure is the only way in. If it runs out unused, run the
-procedure again; nothing else can issue another.
+From this moment until the owner has set up a second factor again (an authenticator app or a
+passkey), the account is **in recovery**: the old password opens nothing, and "forgot password"
+answers as usual but sends nothing. The link made in this procedure is the only way in. If it runs
+out unused, run the procedure again; nothing else can issue another.
 
 ## Who
 
@@ -156,9 +156,9 @@ schema unnoticed. If you change it, run the tests.
 
 1. Give the link to the owner through the verified channel, and through nothing else. It works
    once and for 30 minutes. Do not open it, and never set a password for them.
-2. The owner sets a new password with the link and logs in. Their first session can only set up
-   an authenticator app. Ask them to confirm when it is done and to store the new recovery
-   codes. Until then the account stays in recovery.
+2. The owner sets a new password with the link and logs in. Their first session can only set up a
+   second factor: an authenticator app or a passkey. Ask them to confirm when it is done and to
+   store the new recovery codes. Until then the account stays in recovery.
 3. If the link ran out before it was used, run the procedure again from step 1, with a new token.
 4. Close the ticket with: who asked, how they were verified, who ran and who checked the steps,
    the time, and the organisation slug. Do not put any secret, code, token or link in the ticket.

@@ -61,16 +61,16 @@ export const messages = {
     text: `Someone asked to reset the password for this account. To choose a new password, open:\n\n${link}\n\nThis link works once and expires in 30 minutes. If you did not ask for it, ignore this email: your password has not changed. Resetting the password does not remove your second sign-in step.`,
   }),
   mfaEnrolled: (): Message => ({
-    subject: "A second sign-in step was set up on your account",
-    text: `An authenticator app was set up for your account, and new recovery codes were issued. Any earlier authenticator and recovery codes no longer work.\n\n${CONTACT}`,
+    subject: "An authenticator app was set up on your account",
+    text: `An authenticator app was set up as a second sign-in step for your account. An app you used before no longer works. Passkeys and recovery codes you already had still do.\n\n${CONTACT}`,
   }),
   mfaRemoved: (): Message => ({
-    subject: "The second sign-in step was removed from your account",
-    text: `The authenticator app and recovery codes were removed from your account. It is now protected by its password only.\n\n${CONTACT}`,
+    subject: "The authenticator app was removed from your account",
+    text: `The authenticator app was removed from your account. If it was your only second sign-in step, your recovery codes were removed too, and your account is now protected by its password only.\n\n${CONTACT}`,
   }),
   mfaReset: (): Message => ({
     subject: "An administrator reset your second sign-in step",
-    text: `An administrator of your organisation reset the authenticator app and recovery codes on your account, and you have been signed out everywhere. The next time you sign in you will be asked to set up an authenticator app again.\n\n${CONTACT}`,
+    text: `An administrator of your organisation removed every second sign-in step from your account: the authenticator app, passkeys and recovery codes. You have been signed out everywhere. If your organisation requires a second sign-in step, you will be asked to set one up the next time you sign in.\n\nIf your account has no password, choose "Forgot password" on the sign-in page to set one.\n\n${CONTACT}`,
   }),
   recoveryCodeUsed: (remaining: number): Message => ({
     subject: "A recovery code was used to sign in to your account",
@@ -90,11 +90,11 @@ export const messages = {
   }),
   passwordResetRequired: (signInPage: string): Message => ({
     subject: "Your password no longer works: reset it to sign in",
-    text: `Someone entered the correct password for your account and then got the second sign-in step wrong 10 times in a row. That means your password may be known to someone else, so it has stopped working. Nobody got in: the second sign-in step held.\n\nTo sign in again, set a new password. Go to the sign-in page and choose "Forgot password":\n\n${signInPage}\n\nYour authenticator app and recovery codes are unchanged, and you will still need them. If the wrong codes were your own, the same steps apply.\n\n${CONTACT}`,
+    text: `Someone entered the correct password for your account and then got the second sign-in step wrong 10 times in a row. That means your password may be known to someone else, so it has stopped working. Nobody got in: the second sign-in step held.\n\nTo sign in again, set a new password. Go to the sign-in page and choose "Forgot password":\n\n${signInPage}\n\nYour second sign-in step is unchanged, and you will still need it. If the wrong codes were your own, the same steps apply.\n\n${CONTACT}`,
   }),
   unlockRequired: (): Message => ({
     subject: "Your password no longer works: ask for your account to be unlocked",
-    text: `Someone entered the correct password for your account and then got the second sign-in step wrong, again and again: your password has now been blocked three times or more without a completed sign-in in between. Nobody got in: the second sign-in step held.\n\nWhoever is doing this seems to learn each new password, so "Forgot password" will no longer unblock the account. Ask an owner of your organisation to unlock it (an administrator can also do this if you are a member or an auditor). The people who are allowed to unlock your account have been told. You will then be emailed a link to set a new password.\n\nYour authenticator app and recovery codes are unchanged, and you will still need them. If the wrong codes were your own, the same steps apply.`,
+    text: `Someone entered the correct password for your account and then got the second sign-in step wrong, again and again: your password has now been blocked three times or more without a completed sign-in in between. Nobody got in: the second sign-in step held.\n\nWhoever is doing this seems to learn each new password, so "Forgot password" will no longer unblock the account. Ask an owner of your organisation to unlock it (an administrator can also do this if you are a member or an auditor). The people who are allowed to unlock your account have been told. You will then be emailed a link to set a new password.\n\nYour second sign-in step is unchanged, and you will still need it. If the wrong codes were your own, the same steps apply.`,
   }),
   passkeyAdded: (): Message => ({
     subject: "A passkey was added to your account",

@@ -48,7 +48,7 @@ export const mfaVerificationFailed = () =>
   new HttpError(401, "mfa_verification_failed", "Verification failed.");
 
 export const stepUpRequired = () =>
-  new HttpError(403, "step_up_required", "Confirm your one-time code to continue.");
+  new HttpError(403, "step_up_required", "Confirm your second factor to continue.");
 
 // A first enrollment needs the password to have been verified on this session in the last 10
 // minutes. Send the request again with the current password.

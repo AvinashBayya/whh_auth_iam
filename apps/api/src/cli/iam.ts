@@ -41,7 +41,7 @@ async function main(argv: string[]): Promise<void> {
     console.log(
       `Second factor removed, sessions ended and the old password made unusable for ${res.ownerEmail}.\n` +
       `One-time setup link (valid until ${res.expiresAt.toISOString()}, usable once):\n${res.resetLink}\n` +
-      "The owner sets a new password with it, signs in, and must set up an authenticator app before doing anything else.\n" +
+      "The owner sets a new password with it, signs in, and must set up a second factor before doing anything else.\n" +
       "If the link runs out unused, run this command again.",
     );
     return;

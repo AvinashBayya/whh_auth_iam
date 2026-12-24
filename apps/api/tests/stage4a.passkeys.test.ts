@@ -12,6 +12,8 @@ import { runKeysCommand } from "../src/cli/keys.ts";
 import { runPruneCommand } from "../src/cli/prune.ts";
 import { runRecoverOwner } from "../src/cli/recover-owner.ts";
 import { pool, withTenant } from "../src/db/tenant-db.ts";
+import { messages } from "../src/email/mailer.ts";
+import { stepUpRequired } from "../src/http/errors.ts";
 import { replaceRecoveryCodes } from "../src/security/mfa.ts";
 import { createDummyHash, loadBlocklist } from "../src/security/passwords.ts";
 import {
@@ -324,4 +326,26 @@ test("6. an administrator's reset, the owner recovery and the runbook remove eve
   const db = await pool.connect();
   try { await db.query(block.replace(/:'(\w+)'/g, (_m, name: string) => `'${vars[name]}'`)); } finally { db.release(); }
   assert.deepEqual(await factors(byHand.tenantId, h.userId), NOTHING);
+});
+
+test("a request for step-up asks for no one-time code: the account may have a passkey only", () => {
+  assert.equal(stepUpRequired().message, "Confirm your second factor to continue.");
+});
+
+test("the emails about second factors are true for an account with passkeys too (section 2.12)", () => {
+  const text = (m: { subject: string; text: string }) => `${m.subject}\n${m.text}`;
+  // An app is added beside a passkey, or replaces an app: the recovery codes stay (section 2.8).
+  assert.doesNotMatch(text(messages.mfaEnrolled()), /new recovery codes|recovery codes no longer/);
+  assert.match(text(messages.mfaEnrolled()), /app you used before no longer works/);
+  // The app goes, and a passkey may be left.
+  assert.match(text(messages.mfaRemoved()), /If it was your only second sign-in step/);
+  assert.doesNotMatch(messages.mfaRemoved().subject, /second sign-in step was removed/);
+  // An administrator's reset takes every kind, and an account may have no password (sections 5.2, 7).
+  assert.match(text(messages.mfaReset()), /passkeys/);
+  assert.match(text(messages.mfaReset()), /no password.*Forgot password/);
+  // A blocked password, of someone who may have no app.
+  for (const blocked of [messages.passwordResetRequired("https://web.example.test"), messages.unlockRequired()]) {
+    assert.match(blocked.text, /Your second sign-in step is unchanged, and you will still need it\./);
+    assert.doesNotMatch(blocked.text, /authenticator app/);
+  }
 });

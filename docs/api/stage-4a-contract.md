@@ -218,12 +218,13 @@ One table, `webauthn_challenges` (section 9), for every WebAuthn exchange. Each 
   the attempt is counted on the login challenge, reserved on the account under the row lock and
   verified there, and a refused one counts as a wrong second factor: toward the per-window lock,
   toward the ten in a row (stage 2 section 2.8), and for the "someone has your password" email.
-- **Password-less.** Once the credential is found in the organisation, the attempt goes through
-  the same functions: a locked or blocked account is refused and nothing is verified. A refused
+- **Password-less.** Once the credential is found in the organisation, the attempt goes through the
+  same functions: a locked or blocked account is refused and nothing is verified. A refused
   assertion, or one that another request overtook, counts toward the per-window lock only, **never
-  toward the ten in a row** (the owner's decision on P-1): no password was given, so it says
-  nothing about the password, and anyone who knows a credential's id can send one. The "someone has your password" email is not sent, for the
-  same reason. A credential that is not found counts against no account.
+  toward the ten in a row** (the owner's decision on P-1): no password was given, so it says nothing
+  about the password, and anyone who knows a credential's id can send one. The "someone has your
+  password" email is not sent, for the same reason. A credential that is not found counts against no
+  account.
 - **Step-up.** As stage 2: a refused passkey counts on the session only, and the fifth refusal on
   a session ends it.
 - **Refused** means: anything the library refuses (signature, challenge, origin, relying party,
@@ -323,7 +324,9 @@ public key, a credential id, a user handle or a passkey's name. A passkey is nam
 Sent after the answer through `notify()`, as stage 2 section 2.11: a mail failure never changes
 the answer. No email holds a passkey's name, a credential id, an address or anything else taken
 from the request. An administrator's reset still sends one `mfa_reset` email, which covers every
-kind.
+kind. The stage 2 emails keep their occasions; five are reworded where they were true only of an
+account with an app and no passkey: `mfa_enrolled` and `mfa_removed` (about the app; the recovery
+codes follow section 2.8), `mfa_reset`, and the two about a blocked password.
 
 ### 2.13 Settings
 
@@ -868,7 +871,7 @@ whose options it carries. Recovery codes are not offered (stage 2). It posts to
   passkey, the recovery codes and the target's open WebAuthn challenges. Sessions and challenges
   as stage 2. An account with no password then has no way in but the emailed reset link (section
   5.2), which gives it a password; its next sign-in follows the policy (enrollment where MFA is
-  required). The answer, the audit and the email are unchanged.
+  required). The answer and the audit are unchanged; the email is reworded (section 2.12).
 - `iam recover-owner` and the hosted runbook (`docs/runbooks/owner-recovery.md`) also remove every
   passkey and the owner's open WebAuthn challenges. The runbook's SQL gains the statements; the
   tests that run the runbook's SQL (stage 2 acceptance test 24, `r2-1c`, `r3-1`) cover them.
