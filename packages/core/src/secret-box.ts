@@ -48,7 +48,8 @@ export function seal({ masterKey, keyVersion, tenantId, userId, enrollmentId, pl
 export function open({ masterKeys, keyVersion, tenantId, userId, enrollmentId, ciphertext, nonce }: OpenInput): Buffer {
   const masterKey = masterKeys[keyVersion];
   if (!masterKey) throw new Error("Unknown key version");
-  const d = createDecipheriv("aes-256-gcm", dataKey(masterKey, tenantId, keyVersion), nonce);
+  // The tag is 16 bytes; Node would accept a shorter one (decision 124).
+  const d = createDecipheriv("aes-256-gcm", dataKey(masterKey, tenantId, keyVersion), nonce, { authTagLength: 16 });
   d.setAAD(aad(tenantId, userId, enrollmentId));
   d.setAuthTag(ciphertext.subarray(ciphertext.length - 16));
   return Buffer.concat([d.update(ciphertext.subarray(0, ciphertext.length - 16)), d.final()]);
@@ -95,7 +96,7 @@ export function openFor({ masterKeys, keyVersion, purpose, id, ciphertext, nonce
   const masterKey = masterKeys[keyVersion];
   if (!masterKey) throw new Error("Unknown key version");
   if (ciphertext.length < 16) throw new Error("Sealed value too short");
-  const d = createDecipheriv("aes-256-gcm", purposeKey(masterKey, purpose, keyVersion), nonce);
+  const d = createDecipheriv("aes-256-gcm", purposeKey(masterKey, purpose, keyVersion), nonce, { authTagLength: 16 });
   d.setAAD(ad);
   d.setAuthTag(ciphertext.subarray(ciphertext.length - 16));
   return Buffer.concat([d.update(ciphertext.subarray(0, ciphertext.length - 16)), d.final()]);

@@ -139,7 +139,9 @@ export async function buildApp(opts: BuildAppOptions) {
     // and userinfo.
     if (isOidcPath(req.url)) return;
     if (typeof origin === "string" && allowedOrigins.has(origin)) {
-      reply.header("Access-Control-Allow-Origin", origin);
+      // Semgrep reads this as the request choosing the allowed origin. It is not: the header is
+      // sent only when the origin equals a configured one, so it names one of those (decision 124).
+      reply.header("Access-Control-Allow-Origin", origin); // nosemgrep: javascript.express.security.cors-misconfiguration.cors-misconfiguration
       reply.header("Access-Control-Allow-Credentials", "true");
       reply.header("Vary", "Origin");
       if (req.method === "OPTIONS") {
