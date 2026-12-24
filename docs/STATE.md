@@ -15,9 +15,9 @@ Last updated: 2026-12-23, Claude Opus 5.5 in Claude Code (VS Code extension).
 | Brief | `docs/stage-4a-prompt.md` (the owner's file; untracked, never committed, like `docs/prompts/`) |
 | Phase | 0 (baseline, Stage 3 fixes, CI checks). Report to the owner before Phase 1 |
 | Branch | `stage-4a`, from `main` at `f0ff5c3` |
-| Last commit | The commit that adds this version: "knip(tests): six test-helper exports no other file uses are module-local". Before it: `5c38943` (lint part B) |
-| Pushed? | `5c38943` pushed. This commit: not yet |
-| Tests on last commit | Run on this commit's tree: `npm test` exit 0; `npm run test:db:coverage` 239/239 pass, lines 96.96%, branches 88.43% (gate 96.23 / 86.64); the superuser run 239/239; SQL tests all pass; `tsc` clean; `npx eslint .` and `npx knip` clean over all code, tests included. On `5c38943` (lint part B), the same counts (a first superuser run there was cut short by Windows standby, 10:03 to 10:09 on 24 December, and passed when run again in full) |
+| Last commit | The commit that adds this version: "ci: ESLint and knip over all code, tests included (closes B-8)". Before it: `75c4515` (test-helper exports) |
+| Pushed? | `5c38943` pushed. `75c4515` and this commit: not yet |
+| Tests on last commit | Run on this commit's code (this commit and `75c4515` change only the CI file and documents after the run): `npm test` exit 0; `npm run test:db:coverage` 239/239 pass, lines 96.96%, branches 88.43% (gate 96.23 / 86.64); the superuser run 239/239; SQL tests all pass; `tsc` clean; `npx eslint .` and `npx knip` clean over all code, tests included. On `5c38943` (lint part B), the same counts (a first superuser run there was cut short by Windows standby, 10:03 to 10:09 on 24 December, and passed when run again in full) |
 
 ## Phase 0 baseline (21-22 December 2026)
 
@@ -54,16 +54,18 @@ and 51318715321 (`56f926b`): success (conclusion only).
 | 3 | F5 (Low): hosted/production refuses a superuser, table-owning or BYPASSRLS runtime role | Done, `a555a7b` (decision 114) |
 | 4 | CI checks: gitleaks and OSV-Scanner | In CI (decision 116), green in CI 50998940197: no leaks; OSV nothing High or Critical. OSV's deprecated `--output` flag replaced by `--output-file` in `047d6b3` |
 | 4 | CI checks: c8 | In CI (decision 117): baseline lines 96.73%, branches 87.64%. Gate from this commit (owner, B-9; decision 119): fails below 96.23% / 86.64%. CI 51268146648 measured 97.2% / 87.87% |
-| 4 | CI checks: ESLint (strict type-checked), knip | Service code, `packages/core`, demo and scripts clean in `047d6b3` and checked in CI (step "Code rules"; decision 118). Test files (approval 7), in separate commits with both suites before and after, no assertion value or text changed: (A) `3d126b9`, the node:test exception (`test()`, `describe()` and their hooks only, test files only) and ESLint's own fixes, 1,214 findings to 559; (B) `5c38943`, the rest by hand, 559 to 0 (`npx eslint .` clean over all code): `x!` becomes `must(x)` (helpers.ts: fails with an assertion error where `!` failed with a TypeError), answers typed with `.json<T>()` and named answer types in helpers.ts, `String()` around numbers in messages, unused names removed, and five per-line exceptions, each with its reason (three `no-unnecessary-condition` where another callback changes a variable, one `unbound-method`, one `no-confusing-void-expression`); every scripted change checked by script, the rest read line by line; (C) this commit: the six exports no other file uses (`STRONG_PW` in `helpers.ts`, `PAGE_ROUTES`, `TENANT_ROUTES`, `AUDIT_ROUTES` in `stage3-routes.ts`, `CHALLENGE` and `backTo()` in `stage3.browser.ts`) are module-local, each still used in its own file, so `npx knip` is clean; next, ESLint and knip as CI steps over all code (closes B-8) |
+| 4 | CI checks: ESLint (strict type-checked), knip | Done, in CI over all code (decision 123). Service code, `packages/core`, demo and scripts clean in `047d6b3` and checked in CI (step "Code rules"; decision 118). Test files (approval 7), in separate commits with both suites before and after, no assertion value or text changed: (A) `3d126b9`, the node:test exception (`test()`, `describe()` and their hooks only, test files only) and ESLint's own fixes, 1,214 findings to 559; (B) `5c38943`, the rest by hand, 559 to 0 (`npx eslint .` clean over all code): `x!` becomes `must(x)` (helpers.ts: fails with an assertion error where `!` failed with a TypeError), answers typed with `.json<T>()` and named answer types in helpers.ts, `String()` around numbers in messages, unused names removed, and five per-line exceptions, each with its reason (three `no-unnecessary-condition` where another callback changes a variable, one `unbound-method`, one `no-confusing-void-expression`); every scripted change checked by script, the rest read line by line; (C) `75c4515`: the six exports no other file uses (`STRONG_PW` in `helpers.ts`, `PAGE_ROUTES`, `TENANT_ROUTES`, `AUDIT_ROUTES` in `stage3-routes.ts`, `CHALLENGE` and `backTo()` in `stage3.browser.ts`) are module-local, each still used in its own file, so `npx knip` is clean. CI (this commit, decision 123): step "Code rules" runs `npx eslint .` and a new step runs `npx knip`, over all code, tests included; any finding fails. Audit B-8 closed |
 | 4 | CI checks: Semgrep CE, Playwright (Chromium, Firefox) | Approved by the owner (approvals 8 and 9); not yet built |
 | 5 | `docs/STAGE-4A-AUDIT.md` | Done, `39fb4f1` |
 
 ## Next step
 
-Finish Phase 0 with the owner's answers (approvals 4 to 13): F1, F2 and F3 are done. Left: the
-test-file lint (approval 7, separate commits, both suites before and after), then ESLint and knip
-as CI steps over all code (closes B-8); Semgrep in CI (approval 8); Playwright (approval 9). Then
-the report before Phase 1. Do not start Phase 1 before the owner answers that report.
+Finish Phase 0 with the owner's answers (approvals 4 to 13): F1, F2, F3, the test-file lint and
+ESLint and knip in CI are done. Left: Semgrep in CI (approval 8; Docker image 1.190.0 pinned by
+digest, packs `p/typescript` and `p/nodejs`, `--metrics=off`; read its first CI log and fix or
+record each finding); Playwright (approval 9; 1.66.1, browsers in `%LOCALAPPDATA%\ms-playwright`,
+`npm run test:browser` for the demo product's sign-in and sign-out in Chromium and Firefox, a CI
+step). Then the report before Phase 1. Do not start Phase 1 before the owner answers that report.
 
 ## Uncommitted work
 

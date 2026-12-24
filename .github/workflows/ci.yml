@@ -35,9 +35,10 @@ jobs:
       - run: npm ci
       - name: Unit tests, no-outside-calls check, type check
         run: npm test
-      # Test files join this step once their findings are fixed (decision 118).
-      - name: Code rules (ESLint, typescript-eslint strict type-checked; service, core, demo product, scripts)
-        run: npx eslint apps/api/src packages/core/src examples scripts eslint.config.mjs
+      - name: Code rules (ESLint, typescript-eslint strict type-checked, over all code, tests included; any finding fails; decision 123)
+        run: npx eslint .
+      - name: Unused files, exports and dependencies (knip, over all code, tests included; any finding fails; decision 123)
+        run: npx knip
       - name: Create the non-superuser owner role
         env:
           PGPASSWORD: postgres_ci
