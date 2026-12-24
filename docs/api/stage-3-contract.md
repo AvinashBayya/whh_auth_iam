@@ -958,6 +958,7 @@ Deletes, in every organisation:
 | `password_reset_tokens`, `email_verification_tokens` | used or expired more than 1 hour ago |
 | `invitations` | accepted or expired more than 1 hour ago (verified at build: there is no revoked state; revoking an invitation deletes its row) |
 | `mfa_pending_enrollments` | expired more than 1 hour ago |
+| `webauthn_challenges` | used or expired more than 1 hour ago (Stage 4a contract section 9) |
 | `rate_limits` | whose window ended more than 1 hour ago: the window start is more than 25 hours ago (the longest window is 24 hours, and the table does not store each bucket's window) |
 
 Never `audit_events`, `platform_audit_events` or their chain heads. The hour of grace covers

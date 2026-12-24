@@ -1649,8 +1649,8 @@ test("28. db/tests/rls_isolation.sql and db/tests/audit_tamper.sql still pass, w
     await migrate(target.toString(), (m) => applied.push(m));
     assert.ok(applied.some((m) => m.includes("003_stage2_mfa.sql")), applied.join("; "));
     const results = await runSqlTests(target.toString());
-    // Stage 3 added three files (approved by the owner); the two above are unchanged.
-    assert.deepEqual(results.map((r) => r.file), ["audit_tamper.sql", "operator_only.sql", "platform_audit_tamper.sql", "rls_isolation.sql", "stage3_tables.sql"]);
+    // Stage 3 added three files (approved by the owner) and Stage 4a one; the two above are unchanged.
+    assert.deepEqual(results.map((r) => r.file), ["audit_tamper.sql", "operator_only.sql", "platform_audit_tamper.sql", "rls_isolation.sql", "stage3_tables.sql", "stage4a_tables.sql"]);
     for (const r of results) assert.match(r.notice, /PASSED/);
   } finally {
     await admin.query(`DROP DATABASE IF EXISTS ${dbName} WITH (FORCE)`).catch(() => {});

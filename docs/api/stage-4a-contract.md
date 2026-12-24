@@ -1,7 +1,9 @@
 # Stage 4a contract: passkeys, several second factors, password-less accounts
 
-Status: written before the code (Stage 4a, Phase 1). If the code has to depart from it, change
-this document first, in the same pull request. Items marked **verified at install** depend on how
+Status: written before the code (Stage 4a, Phase 1), and changed on 24 December 2026 by the
+owner's answers to the Phase 1 report (P-1 and P-2 in section 15, sections 2.4, 2.7, 11 and 12;
+decision 131), also before the code. If the code has to depart from it, change this document
+first, in the same pull request. Items marked **verified at install** depend on how
 `@simplewebauthn/server` behaves and are confirmed, with a test, when it is installed. Items marked
 **verified at build** depend on what the browsers can do and are confirmed when the test is
 written. If either differs, this document is changed in that commit and the change is reported.
@@ -152,6 +154,11 @@ Verification:
     instead.
   - The answer to the request is the same in every case. When the current session was ended, its
     next request is `401 unauthenticated`, and the page says so (section 6.3).
+- **Disabling a passkey for its sign count** (section 2.7) ends every session of the user that used
+  it, with their product grants, exactly as removing it does when another factor remains
+  (`revoked_reason` `passkey_disabled`). This is the owner's decision on P-2. At step-up that can
+  be the current session: the answer is the same refusal, and its next request is
+  `401 unauthenticated`.
 - Migration 014's rule (F4) is unchanged: a product record made with a second factor is live only
   while its service session has `mfa_verified_at`. With the rule above, a refresh after the factor
   used at sign-in was removed fails, and a refresh after another factor was removed goes on.
@@ -207,10 +214,11 @@ One table, `webauthn_challenges` (section 9), for every WebAuthn exchange. Each 
   verified there, and a refused one counts as a wrong second factor: toward the per-window lock,
   toward the ten in a row (stage 2 section 2.8), and for the "someone has your password" email.
 - **Password-less.** Once the credential is found in the organisation, the attempt goes through
-  the same functions: a locked or blocked account is refused and nothing is verified, and a
-  refused assertion counts as a wrong second factor, toward the window and toward the ten. The
-  "someone has your password" email is not sent, since no password was given. A credential that
-  is not found counts against no account.
+  the same functions: a locked or blocked account is refused and nothing is verified. A refused
+  assertion counts toward the per-window lock only, **never toward the ten in a row** (the owner's
+  decision on P-1): no password was given, so it says nothing about the password, and anyone who
+  knows a credential's id can send one. The "someone has your password" email is not sent, for the
+  same reason. A credential that is not found counts against no account.
 - **Step-up.** As stage 2: a refused passkey counts on the session only, and the fifth refusal on
   a session ends it.
 - **Refused** means: anything the library refuses (signature, challenge, origin, relying party,
@@ -218,9 +226,9 @@ One table, `webauthn_challenges` (section 9), for every WebAuthn exchange. Each 
   count. A challenge that is used or expired is refused and counts nowhere on the account, as a
   dead login challenge does in stage 2.
 - **Sign count.** When the stored count is above zero and the verified new count is not above it,
-  the sign-in or step-up is refused, the credential is disabled (`disabled_at`) in that same
-  committed transaction, `mfa.passkey.disable` is written after it, and the user is emailed. A
-  count that is zero and stays zero is accepted.
+  the sign-in or step-up is refused, the credential is disabled (`disabled_at`) and the sessions
+  that used it are ended (section 2.4) in that same committed transaction, `mfa.passkey.disable` is
+  written after it, and the user is emailed. A count that is zero and stays zero is accepted.
 - A **disabled** passkey is refused everywhere and stays on the account until it is removed. It
   still counts in `user_has_second_factor()`, so the account does not become one without a second
   factor, and it still counts toward the limit of 10.
@@ -770,9 +778,8 @@ registration logic is written twice.
 
   Audit: `auth.passkey.login` (success, resource the session, `metadata.passkey` the passkey's row
   id); `auth.passkey.login` (failure, `metadata.reason` as in section 8, with the actor once the
-  credential's owner is known); `mfa.passkey.disable`; `auth.lockout`;
-  `auth.password.reset_required`. An unknown organisation is written to the application log
-  only.
+  credential's owner is known); `mfa.passkey.disable`; `auth.lockout`. An unknown organisation is
+  written to the application log only.
 
 ### 6.3 Account pages: managing passkeys (new)
 
@@ -859,7 +866,7 @@ Added. Names may be added, never renamed or reused (stage 3 section 9).
 | `mfa.passkey.start` | organisation | success, failure | user | success: `first`; failure: `limit` | registration started |
 | `mfa.passkey.register` | organisation | success, failure | passkey (success), user (failure) | success: `first`, `via` (`account` or `invitation`); failure: `not_pending`, `bad_passkey`, `attestation`, `duplicate`, `limit` | registered, failed |
 | `auth.passkey.login` | organisation, log | success, failure | session (success), user or organisation (failure) | success: `passkey`; failure: `challenge_dead`, `unknown_passkey`, `not_active`, `disabled_passkey`, `bad_passkey`, `sign_count`, `locked`, `password_reset_required`, `overtaken` | passkey sign-in succeeded, failed |
-| `mfa.passkey.disable` | organisation | failure | passkey | `reason` `sign_count`, `stored_count`, `received_count`, `via` (`second_factor`, `passwordless`, `step_up`) | credential disabled for a sign-count problem |
+| `mfa.passkey.disable` | organisation | failure | passkey | `reason` `sign_count`, `stored_count`, `received_count`, `via` (`second_factor`, `passwordless`, `step_up`), `sessions_ended` | credential disabled for a sign-count problem |
 | `mfa.passkey.rename` | organisation | success | passkey | — | passkey renamed |
 | `mfa.passkey.remove` | organisation | success, failure | passkey | success: `last`, `sessions_ended`; failure: `policy`, `passkey_required` | passkey removed |
 | `auth.password.remove` | organisation | success, failure | user | success: `sessions_revoked`; failure: `passkey_required` | password removed |
@@ -878,7 +885,7 @@ Existing names, new values:
 - `auth.step_up.required`, `auth.password.required`, `auth.password.confirm`: `metadata.action`
   `mfa.passkey.start`, `mfa.passkey.remove`, `auth.password.remove`.
 - `user.activated` (success): `metadata.method` `passkey`.
-- `sessions.revoked_reason` (a column, not an event): `password_removed` added.
+- `sessions.revoked_reason` (a column, not an event): `password_removed` and `passkey_disabled` added.
 
 `docs/events.md` gets a row for each new name and the new values. Stage 3's test 28 and test 28
 below check the document, the constant and every chain of the run.
@@ -944,7 +951,9 @@ browser's `navigator.credentials` and `fetch`.
 **Firefox (verified at build).** Playwright offers a virtual authenticator for Chromium only.
 Firefox has a built-in test token (the preference `security.webauth.webauthn_enable_softtoken`).
 If it gives discoverable credentials with user verification, test 27's passkey flows run in
-Firefox with it. If it cannot, I stop and report before test 27 is changed.
+Firefox with it. If it cannot, the passkey flows run in Chromium only, every other browser test
+still runs in both, and it is recorded in `docs/DECISIONS.md` (the owner's answer, 24 December
+2026).
 
 Stage 3 fixes (built in Phase 0, `docs/STAGE-4A-AUDIT.md` section 2)
 
@@ -998,12 +1007,14 @@ Sign-in
 18. A sign-in without user verification (an authenticator that does not verify its user) is
     refused, for both kinds and at step-up.
 19. A count that does not increase (the same credential copied to a second virtual authenticator,
-    one use behind) disables the credential and emails the user; a count that stays zero works
+    one use behind) disables the credential, ends the sessions that used it with their product
+    grants, and emails the user; a count that stays zero works
     (**verified at build**: an authenticator that does not count; if neither browser offers one,
     I report it).
-20. Refused passkey assertions count toward the stage 2 lockout and block exactly as wrong codes
-    do: the window lock, the ten in a row, the emails; password-less refusals count toward both,
-    without the "someone has your password" email.
+20. Refused passkey assertions after a correct password count toward the stage 2 lockout and block
+    exactly as wrong codes do: the window lock, the ten in a row, the emails. Password-less
+    refusals count toward the window lock only, never toward the ten, and send no "someone has
+    your password" email.
 21. `prompt=login` and `max_age` accept a fresh passkey sign-in, of both kinds.
 22. Step-up accepts a passkey, on the JSON API and on the account pages; a refusal counts on the
     session only.
@@ -1049,9 +1060,9 @@ coverage numbers do not depend on timing.
   settings: the owner's approval 10 (B-5).
 - `apps/api/tests/stage2.acceptance.test.ts`, test 3, lines 244 to 245 and 252: they assert that
   replacing the app makes a new batch of recovery codes and that the old codes stop working.
-  Under B-3 they are kept. **This needs the owner's approval** (asked in the Phase 1 report).
-  Proposal: those lines assert instead that the answer has no `recovery_codes` and that an old
-  code still signs in, once.
+  Under B-3 they are kept. Those lines assert instead that the answer has no `recovery_codes` and
+  that an old code still signs in, once (the owner's approval, 24 December 2026). Stage 2
+  acceptance test 15 still proves that regenerating recovery codes cancels every old code.
 - Lists that gain entries (brief rule 5a, named in the report): the catalogue and document checks,
   the prune table list, the route lists of the hygiene tests, the SQL tests' table list.
 - Anything else the build turns up is stopped and asked about first.
@@ -1072,8 +1083,8 @@ Each is also recorded in `docs/DECISIONS.md` (126 to 130).
 - **Adding a passkey to an account that has a factor touches no session**; a first passkey
   rotates the session and ends the others, as the app's first enrollment does. Confirming the app
   is unchanged in every case; only its recovery codes follow B-3.
-- **Password-less refusals count as wrong second factors**, toward the window and the ten, without
-  the "someone has your password" email (section 2.7; open item P-1).
+- **Password-less refusals count toward the window lock only**, never toward the ten, without the
+  "someone has your password" email (section 2.7; the owner's decision on P-1).
 - **One challenge table for every exchange**, each challenge tied to what the browser already
   proves and used once, success or not (section 2.6).
 - **JSON routes for every passkey action; pages call the same functions.** Password-less sign-in
@@ -1120,13 +1131,13 @@ Each is also recorded in `docs/DECISIONS.md` (126 to 130).
 - Passkey autofill (conditional mediation) and hints.
 - Account pages for the authenticator app; it is managed through the JSON API and the enrollment
   page.
-- **P-1.** Anyone who knows one of a user's credential ids can send refused assertions to the
-  passkey sign-in page, and ten in a row block the account until a reset (section 2.7). Credential
-  ids leave the service only in the options: after a correct password (the second factor) and to
-  a signed-in session (step-up, registration). Proposal: count password-less refusals toward the
-  per-window lock only.
-- **P-2.** A passkey disabled for its sign count leaves the sessions made with it alive.
-  Proposal: end them, with their grants, as removing it would (section 2.4).
+- **P-1 (decided, 24 December 2026).** Anyone who knows one of a user's credential ids can send
+  refused assertions to the passkey sign-in page. They count toward the per-window lock only, never
+  toward the ten (section 2.7). Failures after a correct password count as wrong second factors, as
+  before. What remains: such a person can keep the account locked for a window at a time, as anyone
+  who knows an email address can with wrong passwords (stage 1).
+- **P-2 (decided, 24 December 2026).** A passkey disabled for its sign count ends the sessions made
+  with it and their product grants, as removing it would (section 2.4).
 - **P-3.** Changing `APP_ORIGIN` makes every passkey unusable (section 2.1). Proposal: say so in
   the install guide (stage 6).
 - A browser without the WebAuthn JSON functions cannot use passkeys on the pages (section 2.9).

@@ -2063,7 +2063,8 @@ test("36. db/tests/rls_isolation.sql and db/tests/audit_tamper.sql pass, with ev
     for (const m of (await readFile(join(ROOT, "db", "migrations", f), "utf8")).matchAll(/CREATE TABLE (?:IF NOT EXISTS )?([a-z_]+)/g)) created.add(m[1]);
   }
   assert.deepEqual([...created].sort(), ["application_entitlements", "application_redirect_uris", "application_roles", "application_secrets",
-    "applications", "oidc_records", "platform_audit_chain_head", "platform_audit_events", "signing_keys", "user_application_roles"]);
+    "applications", "oidc_records", "platform_audit_chain_head", "platform_audit_events", "signing_keys", "user_application_roles",
+    "webauthn_challenges"]);
   const sqlFiles = (await readdir(join(ROOT, "db", "tests"))).filter((n) => n.endsWith(".sql"));
   const sqlText = (await Promise.all(sqlFiles.map((n) => readFile(join(ROOT, "db", "tests", n), "utf8")))).join("\n");
   for (const table of created) assert.match(sqlText, new RegExp(`\\b${table}\\b`), `${table} is in no database test`);

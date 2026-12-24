@@ -10,6 +10,7 @@
 //   email_verification_tokens  used or expired
 //   invitations              accepted or expired (a revoked invitation is deleted when it is revoked)
 //   mfa_pending_enrollments  expired
+//   webauthn_challenges      expired or used
 //   rate_limits              whose window ended: started more than 25 hours ago (the longest window
 //                            is 24 hours)
 //
@@ -36,6 +37,7 @@ const PER_TENANT: Array<[string, string]> = [
   ["email_verification_tokens", `DELETE FROM email_verification_tokens WHERE used_at < now() - ${GRACE} OR expires_at < now() - ${GRACE}`],
   ["invitations", `DELETE FROM invitations WHERE accepted_at < now() - ${GRACE} OR expires_at < now() - ${GRACE}`],
   ["mfa_pending_enrollments", `DELETE FROM mfa_pending_enrollments WHERE expires_at < now() - ${GRACE}`],
+  ["webauthn_challenges", `DELETE FROM webauthn_challenges WHERE used_at < now() - ${GRACE} OR expires_at < now() - ${GRACE}`],
 ];
 
 async function prune(db: OperatorDb): Promise<Record<string, number>> {

@@ -5,7 +5,7 @@ a session and updates it after every build item and before it stops. Keep it sho
 replace old content, do not append a diary. History lives in git, `docs/DECISIONS.md` and the
 stage reports.
 
-Last updated: 2026-12-24, Claude Opus 5.5 in Claude Code (VS Code extension).
+Last updated: 2026-12-24, Claude Opus 5.6 in Claude Code (VS Code extension).
 
 ## Where the work is
 
@@ -13,11 +13,11 @@ Last updated: 2026-12-24, Claude Opus 5.5 in Claude Code (VS Code extension).
 |---|---|
 | Stage | 4a — passkeys, several second factors, Stage 3 fixes, free CI checks |
 | Brief | `docs/stage-4a-prompt.md` (the owner's file; untracked, never committed, like `docs/prompts/`) |
-| Phase | 1 (contract): `docs/api/stage-4a-contract.md` written and committed in `0873abc`, before any code (decisions 126 to 130); reported to the owner; Phase 2 waits for the answer. Phase 0 built, reported on 24 December 2026 and answered the same day (approval 14) |
+| Phase | 2 (build), started on 24 December 2026 with the owner's answers to the Phase 1 report (approvals 17 to 21). Items and their state: "Phase 2 items" below. Phase 1: the contract, `0873abc`. Phase 0: built and answered (approval 14) |
 | Branch | `stage-4a`, from `main` at `f0ff5c3` |
-| Last commit | The commit that adds this version (STATE only: the CI result below). Before it: `0873abc` "docs: Stage 4a contract (Phase 1), written before any code"; before that `e438633` (the owner's answers to the Phase 0 report) |
-| Pushed? | `0873abc` pushed (CI 51528464527: success, read in full). This commit (STATE only): pushed; its CI conclusion is given in the Phase 1 report, not here |
-| Tests on last commit | Run on 24 December on this commit's tree (code unchanged since `fd32652`; `0873abc` and this commit change documents only): `npm test` exit 0 (no-outside-calls 56 files, `tsc` clean); `npm run test:db:coverage` 240/240 pass, lines 96.96%, branches 88.43% (gate 96.23 / 86.64), 5 SQL tests pass, catalogue 55 pairs; the superuser run 240/240; `npm run test:browser` 2/2 (Chromium, Firefox); `npx eslint .` and `npx knip` clean over all code, tests included |
+| Last commit | The commit that adds this version: Phase 2 item 1 (the passkey schema). Before it: `4541b63` (STATE only), `0873abc` (the contract, Phase 1) |
+| Pushed? | `4541b63` pushed (CI 51529846427: success, conclusion only; 51528464527 on `0873abc` read in full). This commit: pushed with it; its CI result goes into the next version |
+| Tests on last commit | Run on 24 December on this commit's code (its index, copied out): `npm test` exit 0 (no-outside-calls 56 files); `npm run test:db:coverage` 241/241 pass, lines 96.96%, branches 88.43% (gate 96.23 / 86.64), 6 SQL tests pass, catalogue 55 pairs; the superuser run 241/241; `npm run test:browser` 2/2; `npx eslint .` and `npx knip` clean. The first run failed under the superuser owner only: a count in `stage4a_tables.sql` (C5) relied on row level security; it now names the organisation |
 
 ## Phase 0 baseline (21-22 December 2026)
 
@@ -81,16 +81,26 @@ run, three findings (decision 124).
 
 ## Next step
 
-Wait for the owner's answer to the Phase 1 report ("Waiting for the owner"). Then Phase 2, in the
-brief's order, each item test-first and committed with its tests: (1) migration `017_passkeys.sql`
-and `db/tests/stage4a_tables.sql` (contract section 9); (2) `user_has_second_factor()` and its six
-call sites (section 2.3); (3) install `@simplewebauthn/server` (licence, exact pin, no-outside-calls
-allowlist, DECISIONS; the three "verified at install" items of section 2.2) and registration;
-(4) a passkey as the second factor and at step-up; (5) password-less sign-in; (6) password removal
-and invitation by passkey; (7) management pages; (8) emails and events; (9) the integration guide.
-Remove the `WEBAUTHN_*` settings with item 3 (approval 10). Before every commit: `npm test`,
-`npm run test:db:coverage`, the superuser run, `npm run test:browser`, `npx eslint .` and
+The first item of "Phase 2 items" that is not done, test first, committed with its tests. Then the
+Phase 2 report; Phase 3 (one independent review) after the owner's answer. Before every commit:
+`npm test`, `npm run test:db:coverage`, the superuser run, `npm run test:browser`, `npx eslint .` and
 `npx knip`.
+
+## Phase 2 items
+
+In the brief's order (contract `docs/api/stage-4a-contract.md`), each test first.
+
+| # | Item | State |
+|---|---|---|
+| 1 | Migration `017_passkeys.sql`, `db/tests/stage4a_tables.sql`, prune | Done, this commit. SQL tests seen failing first; four breaks of the migration each caught. Lists that gained an entry (permission 1): the prune table list in `stage3.operator.test.ts`, the SQL files in `stage2.acceptance.test.ts` test 28, the created tables in `stage3.acceptance.test.ts` test 36 |
+| 2 | `user_has_second_factor()` and its six call sites (section 2.3), sessions and recovery codes (2.4, 2.8) | Next |
+| 3 | `@simplewebauthn/server` (licence, exact pin, allowlist, DECISIONS, the "verified at install" items of 2.2), registration; the `WEBAUTHN_*` settings removed | |
+| 4 | A passkey as the second factor and at step-up | |
+| 5 | Password-less sign-in | |
+| 6 | Password removal; invitation completed with a passkey | |
+| 7 | Management pages | |
+| 8 | Emails and events | |
+| 9 | Integration guide | |
 
 ## Uncommitted work
 
@@ -101,16 +111,7 @@ the repository") are no longer needed. F1 is `8191466`, F2 `7eb66f6`.
 
 ## Waiting for the owner
 
-The Phase 1 report (24 December 2026), its questions:
-
-1. May Phase 2 start on this contract?
-2. Stage 2 acceptance test 3 (`stage2.acceptance.test.ts` lines 244 to 245 and 252) asserts that
-   replacing the app makes a new batch of recovery codes and kills the old ones; B-3 keeps them
-   (contract section 12). Change those lines to assert that no new batch is returned and an old
-   code still works once?
-3. Open items P-1 and P-2 (contract section 15): count password-less refusals toward the window
-   lock only, instead of also toward the ten as the brief says? End the sessions made with a
-   passkey that is disabled for its sign count?
+Nothing. The next report is due when Phase 2 is done.
 
 ## Approvals in force
 
@@ -172,6 +173,20 @@ The owner's answers to the Phase 0 report of 24 December 2026 (the same day):
     Next recheck: at the start of Stage 4b.
 16. **`D:\iam-service-stage0\stage4a-parked\` deleted** (F3's recovery commands; F3 is `984a10e`).
     Done on 24 December 2026.
+
+The owner's answers to the Phase 1 report (24 December 2026):
+
+17. **Phase 2 may start.** Every test written first. Report when Phase 2 is done.
+18. **Stage 2 acceptance test 3** (`stage2.acceptance.test.ts` lines 244 to 245 and 252) may change:
+    replacing the app returns no new recovery codes, and an old code still signs in once.
+    Acceptance test 15 must still prove that regenerating recovery codes cancels every old code.
+19. **P-1.** Failed password-less passkey sign-ins count toward the temporary lock only, never
+    toward the ten-failure block. Failures after a correct password count as wrong second factors.
+20. **P-2.** A passkey disabled for its use count ends the sessions made with it and their product
+    grants, as removing it would. Audit and email as specified.
+21. **Firefox.** If Playwright's virtual authenticator does not work in Firefox, do not stop: the
+    passkey browser tests run in Chromium only, every other browser test in both; recorded in
+    `docs/DECISIONS.md`.
 
 Used so far (name each in the Phase 0 report): permission 1 in `stage1.followup.test.ts` test L-9,
 one entry in its list of direct pool queries (`db/runtime-role.ts: query`) and one name in its

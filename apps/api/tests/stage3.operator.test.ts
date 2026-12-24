@@ -444,7 +444,7 @@ test("iam prune: deletes what section 8.1 lists, one hour after it stopped being
   const counts = event.metadata.counts as Record<string, number>;
   assert.deepEqual(Object.keys(event.metadata), ["counts"], "counts only");
   assert.deepEqual(Object.keys(counts).sort(), ["email_verification_tokens", "invitations", "mfa_challenges", "mfa_pending_enrollments",
-    "oidc_records", "password_reset_tokens", "rate_limits", "sessions"]);
+    "oidc_records", "password_reset_tokens", "rate_limits", "sessions", "webauthn_challenges"]);
   for (const [table, n] of Object.entries(due)) assert.equal(counts[table], n, table);
   assert.ok(counts.password_reset_tokens >= 2 && counts.email_verification_tokens >= 2 && counts.invitations >= 2 && counts.mfa_pending_enrollments >= 1, JSON.stringify(counts));
 
