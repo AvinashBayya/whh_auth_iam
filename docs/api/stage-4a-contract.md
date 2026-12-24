@@ -503,7 +503,9 @@ Order of checks, under the user's row lock, as `DELETE /me/mfa`: the passkey is 
 `403 mfa_required_by_policy`; if the account has no password and no other passkey that is not
 disabled, `409 passkey_required`; fresh step-up (`403 step_up_required`).
 
-Response `204`. Effects, in one transaction: the passkey and its open challenges are deleted;
+Response `204`. Effects, in one transaction: the passkey is deleted, with the user's open
+challenges of the kinds it could answer (`second_factor`, `step_up`; nobody knows yet whose passkey
+would answer a `passwordless` one);
 sessions as section 2.4; the recovery codes, if it was the last factor (section 2.8). Then the
 `passkey_removed` email.
 
@@ -803,13 +805,17 @@ Pages for a signed-in person, outside any product sign-in, under `/account/`. St
   signed in." An `enroll_only` session: `403` and "Set up a second factor first." Neither page
   has a link built from the request.
 - After a form succeeds, the list is shown again (`200`) with a one-line notice.
+- A name that is empty or too long: `400`, the list with "Give the passkey a name of 1 to 64
+  characters." A passkey that is not the person's: `404`, the list with "That passkey is not on your
+  account."
 
 Routes:
 
 - `GET /account/passkeys`: the person's passkeys (name, when added, when last used, "disabled"
   when it is), each with a rename form and a remove button; an "Add a passkey" form (a name, and a
   password field when the account has no second factor and its password check is older than 10
-  minutes); "Remove password" when the account has a password and at least one passkey; whether
+  minutes); "Remove password" when the account has a password and at least one passkey that is not
+  disabled; whether
   the account has an authenticator app (managed through the JSON API and the enrollment page).
   Script-free.
 - `POST /account/passkeys/add` (`name`, `password` optional, `csrf`): the function of

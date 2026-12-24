@@ -4,6 +4,7 @@
 // Server-rendered, no JavaScript and no outside resource. The one exception is the passkey pages,
 // which load PASSKEY_SCRIPT (docs/api/stage-4a-contract.md section 2.9). Every value shown goes
 // through escapeHtml(), the only escaping function of the pages.
+import type { Passkey } from "../security/passkeys.ts";
 
 /** The response headers of every page (section 5.1). */
 export const PAGE_HEADERS: Readonly<Record<string, string>> = Object.freeze({
@@ -67,6 +68,8 @@ button{margin-top:1.2rem;padding:.55rem 1.2rem;border:0;border-radius:6px;backgr
 .codes{columns:2}
 .qr svg{width:12rem;height:12rem}
 .hint{color:#57606a;font-size:.9rem}
+.passkeys{list-style:none;padding:0}
+.passkeys li{border-top:1px solid #d0d7de;padding:.8rem 0}
 `;
 
 /**
@@ -101,6 +104,15 @@ const errorLine = (error: string | undefined): string => (error ? `<p class="err
 const csrfField = (csrf: string): string => `<input type="hidden" name="csrf" value="${escapeHtml(csrf)}">`;
 const intro = (appName: string): string => `<p>to continue to ${escapeHtml(appName)}</p>\n`;
 
+/** What went wrong while adding a passkey, by the error's code (`name`: the name's own check). */
+export const ADDING = {
+  name: "Give the passkey a name of 1 to 64 characters.",
+  password_required: "Enter your password to continue.",
+  invalid_credentials: "That password is not right.",
+  mfa_verification_failed: "That passkey could not be added.",
+  passkey_limit: "You already have 10 passkeys.",
+};
+
 /** Section 5.3. `org` is pre-filled from the request's org parameter, or kept from the last try. */
 export function signInPage(v: { uid: string; csrf: string; appName: string; org: string; email: string; error?: string }): string {
   return renderPage("Sign in", `${intro(v.appName)}${errorLine(v.error)}<form method="post" action="/interaction/${escapeHtml(v.uid)}/login">
@@ -132,16 +144,12 @@ ${passkeyFields(v.options)}
 </form>`, PASSKEY_SCRIPT_TAG);
 }
 
-/**
- * Section 5.4, with what the account has (stage 4a contract section 6.1): a form for a passkey, which
- * makes it a passkey page, and a form for a one-time code or a recovery code.
- */
-export function secondFactorPage(v: {
-  uid: string; csrf: string; appName: string; org: string; methods: readonly string[]; passkeyOptions?: object; error?: string;
-}): string {
-  const form = (attribute: string, body: string) => `<form method="post" action="/interaction/${escapeHtml(v.uid)}/mfa"${attribute}>
-${csrfField(v.csrf)}
-<input type="hidden" name="org" value="${escapeHtml(v.org)}">
+/** What the person can confirm with, and the options of their passkeys: with them the page is a passkey page. */
+type Usable = { methods: readonly string[]; passkeyOptions?: object; error?: string };
+/** A form for a passkey, and a form for a one-time code or a recovery code, as the account has them. */
+function factorForms(action: string, hidden: string, v: Usable): string {
+  const form = (attribute: string, body: string) => `<form method="post" action="${escapeHtml(action)}"${attribute}>
+${hidden}
 ${body}
 </form>`;
   const app = v.methods.includes("totp");
@@ -155,9 +163,20 @@ ${body}
     ...(v.passkeyOptions ? [form(` data-passkey="get"`, `${passkeyFields(v.passkeyOptions)}\n<button type="submit">Use a passkey</button>`)] : []),
     ...(code || recovery ? [form("", `${code}${recovery}<button type="submit">Continue</button>`)] : []),
   ];
-  return renderPage("Second factor", `${intro(v.appName)}${errorLine(v.error)}${forms.join("\n")
-    || "<p>None of your second factors can be used. Ask your organisation's administrator to reset them.</p>"}`,
-  v.passkeyOptions ? PASSKEY_SCRIPT_TAG : "");
+  return forms.join("\n") || "<p>None of your second factors can be used. Ask your organisation's administrator to reset them.</p>";
+}
+
+/** Section 5.4, with what the account has (stage 4a contract section 6.1). */
+export function secondFactorPage(v: Usable & { uid: string; csrf: string; appName: string; org: string }): string {
+  const hidden = `${csrfField(v.csrf)}\n<input type="hidden" name="org" value="${escapeHtml(v.org)}">`;
+  return renderPage("Second factor", `${intro(v.appName)}${errorLine(v.error)}${factorForms(`/interaction/${v.uid}/mfa`, hidden, v)}`,
+    v.passkeyOptions ? PASSKEY_SCRIPT_TAG : "");
+}
+
+/** Stage 4a contract section 6.4. */
+export function stepUpPage(v: Usable & { csrf: string }): string {
+  return renderPage("Confirm it's you", `${errorLine(v.error)}${factorForms("/account/step-up", csrfField(v.csrf), v)}`,
+    v.passkeyOptions ? PASSKEY_SCRIPT_TAG : "");
 }
 
 /**
@@ -222,4 +241,43 @@ export function enrolledPage(v: { uid: string; csrf: string; appName: string; co
 ${csrfField(v.csrf)}
 <button type="submit">Continue</button>
 </form>`);
+}
+
+/** Stage 4a contract section 6.3: the recovery codes that came with a first passkey. */
+export function accountCodesPage(codes: readonly string[]): string {
+  return renderPage("Your recovery codes", `${recoveryCodes(codes)}<p><a href="/account/passkeys">Back to your passkeys</a></p>`);
+}
+
+const day = (at: Date): string => at.toISOString().slice(0, 10);
+
+/** Stage 4a contract section 6.3: a person's passkeys, and what else their account signs in with. */
+export function accountPage(v: {
+  csrf: string; passkeys: readonly Passkey[]; passwordSet: boolean; app: boolean; askPassword: boolean; notice?: string; error?: string;
+}): string {
+  const csrf = csrfField(v.csrf);
+  const passkeys = v.passkeys.map((p) => `<li><strong>${escapeHtml(p.name)}</strong>${p.disabled_at ? " (disabled)" : ""}
+<p class="hint">Added ${day(p.created_at)}. ${p.last_used_at ? `Last used ${day(p.last_used_at)}.` : "Not used yet."}</p>
+<form method="post" action="/account/passkeys/${escapeHtml(p.id)}/rename">
+${csrf}
+<input type="text" name="name" maxlength="64" aria-label="New name" placeholder="New name" autocomplete="off" required>
+<button type="submit">Rename</button>
+</form>
+<form method="post" action="/account/passkeys/${escapeHtml(p.id)}/remove">
+${csrf}
+<button type="submit">Remove</button>
+</form></li>
+`).join("");
+  return renderPage("Your passkeys", `${v.notice ? `<p>${escapeHtml(v.notice)}</p>\n` : ""}${errorLine(v.error)}${passkeys ? `<ul class="passkeys">\n${passkeys}</ul>` : "<p>You have no passkeys yet.</p>"}
+<form method="post" action="/account/passkeys/add">
+${csrf}
+<label for="name">Name for the new passkey</label>
+<input type="text" id="name" name="name" maxlength="64" placeholder="Passkey" autocomplete="off">
+${v.askPassword ? `<label for="password">Your password</label>\n<input type="password" id="password" name="password" autocomplete="current-password" required>\n` : ""}<button type="submit">Add a passkey</button>
+</form>
+<p>Authenticator app: ${v.app ? "set up" : "not set up"}.</p>
+${v.passwordSet && v.passkeys.some((p) => !p.disabled_at) ? `<form method="post" action="/account/password/remove">
+${csrf}
+<p>You can sign in with a passkey alone, without a password.</p>
+<button type="submit">Remove password</button>
+</form>` : ""}`);
 }

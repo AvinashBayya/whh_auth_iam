@@ -24,11 +24,12 @@ import { passkeySignIn, startPasskeySignIn } from "../flows/passwordless.ts";
 import { clearCookieHeader, computeCsrfToken, mfaCookieHeader, parseCookie, sessionCookieHeader, verifyCsrfToken } from "../http/cookies.ts";
 import { HttpError } from "../http/errors.ts";
 import { auditWriteFailed, clientIp, clientUserAgent, requireAllowedOrigin, type FormCsrf } from "../http/guards.ts";
+import { failPage, fields, sendPage as page, servePages } from "../http/page-routes.ts";
 import {
-  authenticationResponseSchema, emailSchema, jsonText, mfaVerifyBodySchema, passkeyNameSchema, registrationResponseSchema, totpCodeSchema,
+  authenticationResponseSchema, emailSchema, jsonText, mfaVerifyBodySchema, passkeyFormSchema, passkeyNameSchema, totpCodeSchema,
 } from "../http/schemas.ts";
 import {
-  enrollCodePage, enrolledPage, enrollStartPage, errorPage, PAGE_HEADERS, PASSKEY_PAGE_HEADERS, PASSKEY_SCRIPT,
+  ADDING, enrollCodePage, enrolledPage, enrollStartPage, PAGE_HEADERS, PASSKEY_PAGE_HEADERS, PASSKEY_SCRIPT,
   passkeySignInPage, registerPasskeyPage, secondFactorPage, signInPage, STYLESHEET,
 } from "../oidc/pages.ts";
 import { applicationAccess } from "../oidc/account.ts";
@@ -52,16 +53,9 @@ const LOGIN_FAILED = "The organisation, email or password is not right.";
 const CODE_FAILED = "That code did not work.";
 const PASSKEY_FAILED = "That passkey did not work.";
 const PASSKEY_SIGN_IN_FAILED = "That passkey could not sign you in.";
-const PASSKEY_NOT_ADDED = "That passkey could not be added.";
 const GONE = "This sign-in has expired. Go back to the application and start again.";
+const NOT_ACCEPTED = "This form could not be accepted. Go back to the application and start again.";
 const SCOPES = new Set(["openid", "profile", "email", "offline_access"]);
-
-/** Page fields: the first value of each, empty ones left out ("send exactly one of" stays exact). */
-function fields(req: FastifyRequest): Partial<Record<string, string>> {
-  const body = req.body;
-  if (!body || typeof body !== "object") return {};
-  return Object.fromEntries(Object.entries(body as Record<string, unknown>).filter((e): e is [string, string] => typeof e[1] === "string" && e[1] !== ""));
-}
 
 export function signinRoutes(deps: SigninDeps) {
   const { config: cfg, provider, clock } = deps;
@@ -73,12 +67,6 @@ export function signinRoutes(deps: SigninDeps) {
   const csrfFor = (uid: string): string => computeCsrfToken(cfg.keys.csrfSecret, `interaction:${uid}`);
   const formCsrf = (uid: string, submitted: unknown): FormCsrf => ({ bindTo: `interaction:${uid}`, submitted });
 
-  const page = (reply: FastifyReply, status: number, html: string, cookies: string[] = [], headers = PAGE_HEADERS) => {
-    if (cookies.length) reply.header("Set-Cookie", cookies);
-    return reply.code(status).headers({ ...headers }).type("text/html; charset=utf-8").send(html);
-  };
-  const failPage = (reply: FastifyReply, status: number, title: string, sentence: string, headers: Record<string, string> = {}) =>
-    reply.code(status).headers({ ...PAGE_HEADERS, ...headers }).type("text/html; charset=utf-8").send(errorPage(title, sentence));
 
   /** The interaction of this page: the library's _interaction cookie must name this uid. */
   async function interactionOf(req: FastifyRequest, reply: FastifyReply, uid: string): Promise<Interaction | null> {
@@ -209,30 +197,7 @@ export function signinRoutes(deps: SigninDeps) {
 
   // eslint-disable-next-line @typescript-eslint/require-await -- Fastify's async plugin form; it only registers routes
   return async function routes(app: FastifyInstance): Promise<void> {
-    // Form posts on these routes only, within the service's 16 KB body limit. JSON is not taken here.
-    app.removeAllContentTypeParsers();
-    app.addContentTypeParser("application/x-www-form-urlencoded", { parseAs: "string" }, (_req, body, done) => {
-      const out: Record<string, string> = {};
-      for (const [k, v] of new URLSearchParams(String(body))) if (!Object.hasOwn(out, k)) out[k] = v;
-      done(null, out);
-    });
-
-    // Every failure of a page is a page.
-    app.setErrorHandler((caught, req, reply) => {
-      const err = caught instanceof Error ? caught : new Error("non-error thrown");
-      if (err instanceof HttpError) {
-        if (err.statusCode === 429) return failPage(reply, 429, "Too many requests", "Too many requests. Please try again later.", err.headers ?? {});
-        if (err.statusCode === 403) return failPage(reply, 403, "Sign-in error", "This form could not be accepted. Go back to the application and start again.");
-        if (err.statusCode === 401) return failPage(reply, 401, "Sign-in error", GONE);
-        return failPage(reply, err.statusCode, "Sign-in error", "The request could not be completed.", err.headers ?? {});
-      }
-      const code = (err as { code?: unknown }).code;
-      if (code === "FST_ERR_CTP_BODY_TOO_LARGE") return failPage(reply, 413, "Sign-in error", "The form was too large.");
-      if (code === "FST_ERR_CTP_INVALID_MEDIA_TYPE") return failPage(reply, 415, "Sign-in error", "The form could not be read.");
-      if (code === "40P01") return failPage(reply, 503, "Sign-in error", "The service is busy. Please try again.", { "Retry-After": "1" });
-      req.log.error({ event: "page.error", err: { name: typeof err.name === "string" ? err.name : "Error", ...(typeof code === "string" && /^[0-9A-Z]{5}$/.test(code) ? { code } : {}) } }, "unhandled request error");
-      return failPage(reply, 500, "Sign-in error", "Something went wrong. Please try again.");
-    });
+    servePages(app, "Sign-in error", (err) => ({ 401: GONE, 403: NOT_ACCEPTED })[err.statusCode]);
 
     app.get("/signin/style.css", async (_req, reply) => reply.type("text/css; charset=utf-8").send(STYLESHEET));
     app.get("/signin/passkey.js", async (_req, reply) => reply.type("text/javascript; charset=utf-8").send(PASSKEY_SCRIPT));
@@ -244,7 +209,7 @@ export function signinRoutes(deps: SigninDeps) {
       if (!interaction) { failPage(reply, 400, "Sign-in error", GONE); return null; }
       requireAllowedOrigin(req, cfg);
       if (!verifyCsrfToken(cfg.keys.csrfSecret, `interaction:${req.params.uid}`, fields(req).csrf)) {
-        failPage(reply, 403, "Sign-in error", "This form could not be accepted. Go back to the application and start again.");
+        failPage(reply, 403, "Sign-in error", NOT_ACCEPTED);
         return null;
       }
       return interaction;
@@ -366,8 +331,7 @@ export function signinRoutes(deps: SigninDeps) {
     /** A password that adding a factor needs: the enrollment page again, asking for it. Null for any other error. */
     const askPasswordAgain = (reply: FastifyReply, uid: string, appName: string, err: unknown) => {
       if (!(err instanceof HttpError) || (err.code !== "password_required" && err.code !== "invalid_credentials")) return null;
-      const error = err.code === "invalid_credentials" ? "That password is not right." : "Enter your password to continue.";
-      return page(reply, err.statusCode, enrollStartPage({ uid, csrf: csrfFor(uid), appName, askPassword: true, error }));
+      return page(reply, err.statusCode, enrollStartPage({ uid, csrf: csrfFor(uid), appName, askPassword: true, error: ADDING[err.code] }));
     };
     /** The enrollment page again, with what went wrong. */
     const enrollAgain = async (req: FastifyRequest, reply: FastifyReply, uid: string, appName: string, status: number, error: string) => {
@@ -431,7 +395,7 @@ export function signinRoutes(deps: SigninDeps) {
       const f = fields(req);
       const appName = (await findApplicationByKey(String(interaction.params.client_id)))?.name ?? "";
       const name = passkeyNameSchema.safeParse(f.name);
-      if (!name.success) return enrollAgain(req, reply, uid, appName, 400, "Give the passkey a name of 1 to 64 characters.");
+      if (!name.success) return enrollAgain(req, reply, uid, appName, 400, ADDING.name);
       let started;
       try {
         started = await startPasskeyRegistration(req, deps, { ...(f.password !== undefined ? { currentPassword: f.password } : {}), csrf: formCsrf(uid, f.csrf) });
@@ -444,7 +408,6 @@ export function signinRoutes(deps: SigninDeps) {
         [], PASSKEY_PAGE_HEADERS);
     });
 
-    const passkeyFields = z.object({ name: passkeyNameSchema, passkey: jsonText(registrationResponseSchema) });
     app.post<{ Params: { uid: string } }>("/interaction/:uid/enroll/passkey", async (req, reply) => {
       const interaction = await formPost(req, reply);
       if (!interaction) return reply;
@@ -452,13 +415,13 @@ export function signinRoutes(deps: SigninDeps) {
       const f = fields(req);
       const appName = (await findApplicationByKey(String(interaction.params.client_id)))?.name ?? "";
       const before = await productSession(parseCookie(req.headers.cookie, cfg.session.cookieName), clock);
-      const parsed = passkeyFields.safeParse(f);
-      if (!parsed.success) return enrollAgain(req, reply, uid, appName, 401, PASSKEY_NOT_ADDED);
+      const parsed = passkeyFormSchema.safeParse(f);
+      if (!parsed.success) return enrollAgain(req, reply, uid, appName, 401, ADDING.mfa_verification_failed);
       let done;
       try {
         done = await finishPasskeyRegistration(req, deps, { ...parsed.data, csrf: formCsrf(uid, f.csrf) });
       } catch (err) {
-        if (err instanceof HttpError && err.code === "mfa_verification_failed") return enrollAgain(req, reply, uid, appName, 401, PASSKEY_NOT_ADDED);
+        if (err instanceof HttpError && err.code === "mfa_verification_failed") return enrollAgain(req, reply, uid, appName, 401, ADDING.mfa_verification_failed);
         throw err;
       }
       if (done.session) await keepSignedIn(req, reply, interaction, before, done.session.rawToken);
@@ -480,7 +443,7 @@ export function signinRoutes(deps: SigninDeps) {
         if (stored) {
           requireAllowedOrigin(req, cfg);
           if (!verifyCsrfToken(cfg.keys.csrfSecret, `interaction:${uid}`, fields(req).csrf)) {
-            return failPage(reply, 403, "Sign-in error", "This form could not be accepted. Go back to the application and start again.");
+            return failPage(reply, 403, "Sign-in error", NOT_ACCEPTED);
           }
           return reply.code(303).headers({ ...PAGE_HEADERS, Location: authorizationAgain(stored.params, false) }).send();
         }

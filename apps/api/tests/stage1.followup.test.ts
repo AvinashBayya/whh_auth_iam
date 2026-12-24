@@ -92,6 +92,9 @@ const PUBLIC = [
   "GET /signin/passkey.js", "POST /interaction/:uid/enroll/passkey/start", "POST /interaction/:uid/enroll/passkey",
   "POST /t/:slug/auth/mfa/options", "POST /interaction/:uid/passkey/start", "POST /interaction/:uid/passkey",
   "POST /t/:slug/invitations/accept/options",
+  // The account pages need a full session too, and refuse with a page: browser/passkeys.test.ts tests each.
+  "GET /account/passkeys", "POST /account/passkeys/add", "POST /account/passkeys/register", "POST /account/passkeys/:id/rename",
+  "POST /account/passkeys/:id/remove", "POST /account/password/remove", "POST /account/step-up",
 ];
 /** The routes that have opted in to an enroll_only session: who am I, sign out, and enrolling. */
 const ENROLL_ONLY_ALLOWED = ["GET /me", "POST /auth/logout", "GET /me/mfa", "POST /me/mfa/totp/start", "POST /me/mfa/totp/confirm",
@@ -107,6 +110,8 @@ const FULL_ONLY: Record<string, { payload?: Record<string, unknown> }> = {
   "POST /auth/step-up": { payload: { code: "123456" } },
   "POST /auth/step-up/options": {}, // stage 4a
   "DELETE /me/password": {},
+  "PATCH /me/mfa/passkeys/:id": { payload: { name: "A name" } },
+  "DELETE /me/mfa/passkeys/:id": {},
   "POST /invitations": { payload: { email: "someone@m2.test", role: "member" } },
   "GET /invitations": {},
   "DELETE /invitations/:id": {},

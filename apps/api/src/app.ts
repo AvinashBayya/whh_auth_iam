@@ -8,6 +8,7 @@ import { authRoutes } from "./routes/auth.ts";
 import { healthRoutes } from "./routes/health.ts";
 import { invitationRoutes } from "./routes/invitations.ts";
 import { meRoutes } from "./routes/me.ts";
+import { accountRoutes } from "./routes/account.ts";
 import { mfaAuthRoutes } from "./routes/mfa-auth.ts";
 import { mfaRoutes } from "./routes/mfa.ts";
 import { isOidcPath, oidcRoutes } from "./routes/oidc.ts";
@@ -188,6 +189,7 @@ export async function buildApp(opts: BuildAppOptions) {
   app.decorate("oidcReady", provider !== undefined);
   await app.register(oidcRoutes({ config: cfg, provider, clock }));
   await app.register(signinRoutes({ config: cfg, provider, mailer, dummyHash, clock }));
+  await app.register(accountRoutes({ config: cfg, mailer, dummyHash, clock }));
 
   return app;
 }

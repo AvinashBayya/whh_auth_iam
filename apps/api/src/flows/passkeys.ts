@@ -1,19 +1,37 @@
-// Adding a passkey, shared by the JSON routes (routes/passkeys.ts) and the pages (routes/signin.ts):
-// docs/api/stage-4a-contract.md section 3.
+// Adding and naming a passkey, shared by the JSON routes (routes/passkeys.ts) and the pages
+// (routes/signin.ts, routes/account.ts): docs/api/stage-4a-contract.md section 3.
 import type { FastifyRequest } from "fastify";
 import type { RegistrationResponseJSON } from "@simplewebauthn/server";
 import type { NewSession } from "../db/sessions.ts";
 import { auditInTx, withTenant } from "../db/tenant-db.ts";
 import { notify } from "../email/mailer.ts";
-import { mfaVerificationFailed, passkeyLimit } from "../http/errors.ts";
+import { mfaVerificationFailed, notFound, passkeyLimit } from "../http/errors.ts";
 import {
-  AuditedFailure, clientIp, clientUserAgent, lockOwnAccount, mfaAccountRateLimit, runWithAuth, settleFailures, type FormCsrf,
+  AuditedFailure, clientIp, clientUserAgent, isPasswordFresh, lockOwnAccount, mfaAccountRateLimit, runWithAuth, settleFailures,
+  type AuthGuardOptions, type FormCsrf,
 } from "../http/guards.ts";
-import { hasSecondFactor, replaceRecoveryCodes } from "../security/mfa.ts";
+import { hasSecondFactor, loadConfirmedEnrollment, replaceRecoveryCodes } from "../security/mfa.ts";
 import {
-  countPasskeys, MAX_PASSKEYS, registrationOptions, storePasskey, useUpChallenge, verifyRegistration, type Passkey, type VerifiedPasskey,
+  countPasskeys, listPasskeys, MAX_PASSKEYS, registrationOptions, renamePasskey, storePasskey, useUpChallenge, verifyRegistration, type Passkey, type VerifiedPasskey,
 } from "../security/passkeys.ts";
 import { sessionWithFactor, startAddingFactor, type EnrollDeps } from "./enroll.ts";
+
+/** The user's passkeys, and what else their account signs in with. `askPassword`: adding one now needs the password. */
+export async function listOwnPasskeys(
+  req: FastifyRequest, deps: Pick<EnrollDeps, "config" | "clock">, opts: Pick<AuthGuardOptions, "allowEnrollOnly" | "session">,
+): Promise<{ sessionId: string; passkeys: Passkey[]; passwordSet: boolean; app: boolean; askPassword: boolean }> {
+  return runWithAuth(req, deps.config, opts, async (ctx, db) => {
+    const row = (await db.query<{ password_set: boolean; password_verified_at: Date | null }>(
+      `SELECT u.password_hash IS NOT NULL AS password_set, s.password_verified_at
+         FROM users u JOIN sessions s ON s.tenant_id = u.tenant_id AND s.user_id = u.id
+        WHERE s.tenant_id = $1 AND s.id = $2`, [ctx.tenantId, ctx.sessionId])).rows[0];
+    return {
+      sessionId: ctx.sessionId, passkeys: await listPasskeys(db, ctx), passwordSet: row.password_set,
+      app: (await loadConfirmedEnrollment(db, ctx)) !== null,
+      askPassword: !ctx.hasConfirmedMfa && !isPasswordFresh(row.password_verified_at, deps.clock()),
+    };
+  });
+}
 
 /** The options of a new passkey, for the browser. */
 export async function startPasskeyRegistration(req: FastifyRequest, deps: EnrollDeps, input: { currentPassword?: string; csrf: true | FormCsrf }) {
@@ -75,4 +93,19 @@ export async function finishPasskeyRegistration(
 
   notify(req.log, "passkey_added", () => mailer.sendPasskeyAdded(done.who.email, done.who.slug));
   return done;
+}
+
+/** Gives the user's passkey another name. No step-up: no check relies on a name. */
+export async function nameOwnPasskey(
+  req: FastifyRequest, deps: Pick<EnrollDeps, "config">, input: { id: string; name: string; csrf: true | FormCsrf },
+): Promise<Passkey> {
+  return runWithAuth(req, deps.config, { csrf: input.csrf }, async (ctx, db) => {
+    const passkey = await renamePasskey(db, ctx, input.id, input.name);
+    if (!passkey) throw notFound();
+    await auditInTx(db, ctx.tenantId, {
+      actorUserId: ctx.userId, action: "mfa.passkey.rename", resourceType: "passkey", resourceId: passkey.id,
+      outcome: "success", ip: clientIp(req), userAgent: clientUserAgent(req),
+    });
+    return passkey;
+  });
 }

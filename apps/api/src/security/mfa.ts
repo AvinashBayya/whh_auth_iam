@@ -172,14 +172,19 @@ export async function deleteEverySecondFactor(db: PoolClient, owner: Owner): Pro
 }
 
 /**
- * Remove the user's app, with any pending secret. TRUE when it was their last second factor: the
- * recovery codes go only then (section 2.8), with whatever else belonged to having one.
+ * Remove one of the user's factors: the app, with any pending secret, or a passkey, with the open
+ * challenges that it could answer. `none` when they do not have it. `last` when it was their last second
+ * factor: the recovery codes go only then (section 2.8), with whatever else belonged to having one.
  */
-export async function deleteSecondFactor(db: PoolClient, owner: Owner): Promise<boolean> {
+export async function deleteSecondFactor(db: PoolClient, owner: Owner, factor: SecondFactor): Promise<"none" | "one" | "last"> {
   const p = [owner.tenantId, owner.userId];
-  await db.query("DELETE FROM mfa_enrollments WHERE tenant_id = $1 AND user_id = $2", p);
-  await db.query("DELETE FROM mfa_pending_enrollments WHERE tenant_id = $1 AND user_id = $2", p);
-  const last = !(await hasSecondFactor(db, owner));
-  if (last) await deleteEverySecondFactor(db, owner);
-  return last;
+  const gone = factor === "app"
+    ? await db.query("DELETE FROM mfa_enrollments WHERE tenant_id = $1 AND user_id = $2 AND confirmed_at IS NOT NULL", p)
+    : await db.query("DELETE FROM webauthn_credentials WHERE tenant_id = $1 AND user_id = $2 AND id = $3", [...p, factor.passkeyId]);
+  if (gone.rowCount !== 1) return "none";
+  if (factor === "app") await db.query("DELETE FROM mfa_pending_enrollments WHERE tenant_id = $1 AND user_id = $2", p);
+  else await db.query("DELETE FROM webauthn_challenges WHERE tenant_id = $1 AND user_id = $2 AND purpose IN ('second_factor', 'step_up')", p);
+  if (await hasSecondFactor(db, owner)) return "one";
+  await deleteEverySecondFactor(db, owner);
+  return "last";
 }

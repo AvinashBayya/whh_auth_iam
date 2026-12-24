@@ -63,6 +63,8 @@ export const AUDIT_CATALOGUE = {
   "mfa.passkey.start": ["organisation"],
   "mfa.passkey.register": ["organisation"],
   "mfa.passkey.disable": ["organisation"],
+  "mfa.passkey.rename": ["organisation"],
+  "mfa.passkey.remove": ["organisation"],
   "auth.passkey.login": ["organisation", "log"],
   "auth.password.remove": ["organisation"],
   // Stage 3: the operator chain

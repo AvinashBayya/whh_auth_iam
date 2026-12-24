@@ -262,6 +262,15 @@ test("7. (B-2) removing the app ends the sessions that used it and leaves a pass
   expectError(await verify(A, two.org.slug, ch, { code: codeFor(two.owner.secret) }), 401, "mfa_verification_failed");
 });
 
+test("7. removing the app takes a replacement that was only started with it, also when a passkey is left", async () => {
+  const { org, owner: o } = await orgWithEnrolledOwner(A, sentA, "remove-app-replacing");
+  await passkeyRow(org.tenantId, o.userId);
+  assert.equal((await startTotp(o.session)).statusCode, 200);
+  assert.deepEqual(await factors(org.tenantId, o.userId), { ...NOTHING, apps: 1, pending: 1, passkeys: 1, codes: 10 });
+  assert.equal((await removeApp(o.session)).statusCode, 204);
+  assert.deepEqual(await factors(org.tenantId, o.userId), { ...NOTHING, passkeys: 1, codes: 10 });
+});
+
 test("7. the last factor follows stage 2: refused under the policy, and the session that asked keeps only what the password gives", async () => {
   const { org, owner: o } = await orgWithEnrolledOwner(A, sentA, "remove-last");
   expectError(await removeApp(o.session), 403, "mfa_required_by_policy");

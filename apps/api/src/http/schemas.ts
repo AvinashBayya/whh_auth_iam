@@ -95,7 +95,7 @@ export const startEnrollmentBodySchema = z.strictObject({ current_password: curr
 
 const base64url = z.string().regex(/^[A-Za-z0-9_-]+$/, "must be base64url");
 
-export const registrationResponseSchema = z.object({
+const registrationResponseSchema = z.object({
   id: base64url,
   rawId: base64url,
   type: z.literal("public-key"),
@@ -133,7 +133,9 @@ export const stepUpBodySchema = z
   .strictObject({ code: totpCodeSchema.optional(), passkey: authenticationResponseSchema.optional() })
   .refine(exactlyOne, "send exactly one of code or passkey");
 
-export const passkeyNameSchema = z.string().trim().min(1, "must be 1 to 64 characters").max(64, "must be 1 to 64 characters").default("Passkey");
+const passkeyName = z.string().trim().min(1, "must be 1 to 64 characters").max(64, "must be 1 to 64 characters");
+export const passkeyNameSchema = passkeyName.default("Passkey");
+export const renamePasskeyBodySchema = z.strictObject({ name: passkeyName });
 
 // Accepting an invitation: a password, or a passkey and its name.
 export const invitationTokenBodySchema = z.strictObject({ token: z.string().min(1, "is required").max(512) });
@@ -148,11 +150,13 @@ export const acceptInvitationBodySchema = z
 
 export const registerPasskeyBodySchema = z.strictObject({ name: passkeyNameSchema, passkey: registrationResponseSchema });
 
-/** The same as JSON text, in a page's form field. */
+/** JSON text, in a page's form field. */
 export const jsonText = <T extends z.ZodType>(schema: T) =>
   z.string().transform((text, ctx): unknown => {
     try { return JSON.parse(text); } catch { ctx.addIssue("must be JSON"); return z.NEVER; }
   }).pipe(schema);
+/** A page's form with a new passkey. */
+export const passkeyFormSchema = z.object({ name: passkeyNameSchema, passkey: jsonText(registrationResponseSchema) });
 
 export const forgotPasswordBodySchema = z.strictObject({ email: emailSchema });
 

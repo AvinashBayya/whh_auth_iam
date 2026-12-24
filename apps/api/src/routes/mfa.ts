@@ -2,23 +2,22 @@
 // Contract: docs/api/stage-2-contract.md sections 3 and 5.
 import type { FastifyPluginAsyncZod } from "fastify-type-provider-zod";
 import type { AppConfig } from "../../../../packages/core/src/config.ts";
-import { endSecondFactorOfSessions, endSessionsThatUsed, loadPolicy, shownSession } from "../db/sessions.ts";
+import { shownSession } from "../db/sessions.ts";
 import { auditInTx } from "../db/tenant-db.ts";
+import type { FullMailer } from "../email/mailer.ts";
 import { confirmTotpEnrollment, startTotpEnrollment } from "../flows/enroll.ts";
-import { notify, type FullMailer } from "../email/mailer.ts";
+import { removeSecondFactor } from "../flows/remove-factor.ts";
 import { sessionCookieHeader } from "../http/cookies.ts";
-import { mfaNotEnrolled, mfaRequiredByPolicy } from "../http/errors.ts";
-import {
-  AuditedFailure, clientIp, clientUserAgent, lockOwnAccount, requireFreshStepUp, runWithAuth, settleFailures,
-} from "../http/guards.ts";
+import { mfaNotEnrolled } from "../http/errors.ts";
+import { clientIp, clientUserAgent, lockOwnAccount, requireFreshStepUp, runWithAuth, settleFailures } from "../http/guards.ts";
 import { codeBodySchema, startEnrollmentBodySchema } from "../http/schemas.ts";
 import type { Clock } from "../security/clock.ts";
-import { deleteSecondFactor, hasSecondFactor, loadConfirmedEnrollment, replaceRecoveryCodes } from "../security/mfa.ts";
+import { hasSecondFactor, replaceRecoveryCodes } from "../security/mfa.ts";
 
 export type MfaDeps = { config: AppConfig; mailer: FullMailer; dummyHash: string; clock: Clock };
 
 export function mfaRoutes(deps: MfaDeps): FastifyPluginAsyncZod {
-  const { config: cfg, mailer, clock } = deps;
+  const { config: cfg, clock } = deps;
 
   // eslint-disable-next-line @typescript-eslint/require-await -- Fastify's async plugin form; it only registers routes
   return async (app) => {
@@ -74,39 +73,7 @@ export function mfaRoutes(deps: MfaDeps): FastifyPluginAsyncZod {
     // Remove your own authenticator app. As the last second factor, never while the organisation
     // requires one (stage 4a contract sections 2.3 and 2.4).
     app.delete("/me/mfa", async (req, reply) => {
-      const ip = clientIp(req);
-      const ua = clientUserAgent(req);
-
-      const who = await settleFailures(req, deps, () =>
-        runWithAuth(req, cfg, { csrf: true }, async (ctx, db) => {
-          // The account's row lock first; what is decided below is read under it.
-          await lockOwnAccount(db, ctx);
-          if ((await loadConfirmedEnrollment(db, ctx)) === null) throw mfaNotEnrolled();
-          // Removed first, so that "was it the last?" is asked of what is left. A refusal below
-          // ends the transaction, and the app is still there.
-          const last = await deleteSecondFactor(db, ctx);
-          if (last && (await loadPolicy(db, ctx.tenantId, cfg)).mfa_required) {
-            throw new AuditedFailure(mfaRequiredByPolicy(), ctx.tenantId, {
-              actorUserId: ctx.userId, action: "mfa.totp.remove", resourceType: "user", resourceId: ctx.userId,
-              outcome: "failure", metadata: { reason: "policy" },
-            });
-          }
-          requireFreshStepUp(ctx, cfg, clock(), "mfa.totp.remove");
-
-          if (last) await endSecondFactorOfSessions(db, ctx.tenantId, ctx.userId, ctx.sessionId);
-          else await endSessionsThatUsed(db, ctx.tenantId, ctx.userId, "app", "mfa_removed");
-          const w = (await db.query<{ email: string; slug: string }>(
-            `SELECT u.email, t.slug FROM users u JOIN tenants t ON t.id = u.tenant_id WHERE u.id = $1 AND u.tenant_id = $2`,
-            [ctx.userId, ctx.tenantId],
-          )).rows[0];
-          await auditInTx(db, ctx.tenantId, {
-            actorUserId: ctx.userId, action: "mfa.totp.remove", resourceType: "user", resourceId: ctx.userId,
-            outcome: "success", ip, userAgent: ua,
-          });
-          return w;
-        }));
-
-      notify(req.log, "mfa_removed", () => mailer.sendMfaRemoved(who.email, who.slug));
+      await removeSecondFactor(req, deps, "app", true);
       return reply.status(204).send();
     });
 

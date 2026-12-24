@@ -22,4 +22,14 @@ export const STAGE4A_ROUTES: readonly string[] = [
   // Accounts without a password (section 5).
   "DELETE /me/password",
   "POST /t/:slug/invitations/accept/options",
+  // Managing passkeys, on the JSON API (section 3) and on the account pages (sections 6.3, 6.4).
+  "PATCH /me/mfa/passkeys/:id",
+  "DELETE /me/mfa/passkeys/:id",
+  "GET /account/passkeys",
+  "POST /account/passkeys/add",
+  "POST /account/passkeys/register",
+  "POST /account/passkeys/:id/rename",
+  "POST /account/passkeys/:id/remove",
+  "POST /account/password/remove",
+  "POST /account/step-up",
 ];

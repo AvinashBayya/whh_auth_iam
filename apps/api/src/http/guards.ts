@@ -3,6 +3,7 @@ import type { FastifyRequest } from "fastify";
 import type { PoolClient } from "pg";
 import type { AppConfig } from "../../../../packages/core/src/config.ts";
 import { can, mayResetMfa, UNAUTHENTICATED, withAuth, type AuthContext, type Role } from "../db/auth-context.ts";
+import type { NewSession } from "../db/sessions.ts";
 import { auditInTx, rateLimitHit, recordAudit, withTenant, type AuditEvent } from "../db/tenant-db.ts";
 import { notify, type SecurityMailer } from "../email/mailer.ts";
 import type { Clock } from "../security/clock.ts";
@@ -120,15 +121,18 @@ export async function recordFailure(req: FastifyRequest, tenantId: string, event
 export type RateLimitSpec = { key: string; windowSeconds: number; max: number };
 
 /**
- * The CSRF token of a sign-in page (stage 3, decision A-6): a hidden form field, computed for
- * `interaction:{uid}` instead of the session id. The same check as the header token, on another
- * binding; there is no option that skips it.
+ * The CSRF token of a page: a hidden form field, computed for `interaction:{uid}` on the sign-in pages
+ * (stage 3, decision A-6), and for `account:{session id}` on the account pages (stage 4a), instead
+ * of the session id. The same check as the header token, on another binding; there is no option that
+ * skips it.
  */
-export type FormCsrf = { bindTo: string; submitted: unknown };
+export type FormCsrf = { bindTo: "account" | `interaction:${string}`; submitted: unknown };
 
 export type AuthGuardOptions = {
-  /** `true`: the X-CSRF-Token header, bound to the session. A FormCsrf: a sign-in page's form field. */
+  /** `true`: the X-CSRF-Token header, bound to the session. A FormCsrf: a page's form field. */
   csrf?: true | FormCsrf;
+  /** The session that this request has just made in place of the one in its cookie. */
+  session?: NewSession;
   /**
    * Let an `enroll_only` session call this route. The default is the safe one: a route is
    * `full`-only unless it says otherwise (contract 2.5). Only GET /me, logout and the
@@ -199,15 +203,15 @@ async function guarded<T>(
   opts: AuthGuardOptions,
   handler: (ctx: AuthContext, db: PoolClient) => Promise<T>,
 ): Promise<T> {
-  const rawToken = parseCookie(req.headers.cookie, cfg.session.cookieName);
+  const rawToken = opts.session?.rawToken ?? parseCookie(req.headers.cookie, cfg.session.cookieName);
   const result = await withAuth(rawToken, async (stored, db) => {
     const ctx = effectiveSession(stored);
     if (!ctx) throw unauthenticated();
 
     if (opts.csrf) {
       requireAllowedOrigin(req, cfg);
-      const [bindTo, submitted] = opts.csrf === true ? [ctx.sessionId, req.headers["x-csrf-token"]] : [opts.csrf.bindTo, opts.csrf.submitted];
-      if (!verifyCsrfToken(cfg.keys.csrfSecret, bindTo, submitted)) {
+      const { bindTo, submitted } = opts.csrf === true ? { bindTo: ctx.sessionId, submitted: req.headers["x-csrf-token"] } : opts.csrf;
+      if (!verifyCsrfToken(cfg.keys.csrfSecret, bindTo === "account" ? `account:${ctx.sessionId}` : bindTo, submitted)) {
         throw csrfFailed("Invalid or missing CSRF token.");
       }
     }

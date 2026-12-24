@@ -285,6 +285,13 @@ export async function storePasskey(db: PoolClient, owner: Owner, name: string, p
   return r.rows.at(0) ?? null;
 }
 
+/** Null when it is not the user's. */
+export async function renamePasskey(db: PoolClient, owner: Owner, id: string, name: string): Promise<Passkey | null> {
+  return (await db.query<Passkey>(
+    `UPDATE webauthn_credentials SET name = $4 WHERE tenant_id = $1 AND user_id = $2 AND id = $3 RETURNING ${SHOWN}`,
+    [owner.tenantId, owner.userId, id, name])).rows.at(0) ?? null;
+}
+
 /** The user's passkeys, oldest first. */
 export async function listPasskeys(db: PoolClient, owner: Owner): Promise<Passkey[]> {
   return (await db.query<Passkey>(

@@ -2,11 +2,11 @@
 import type { FastifyPluginAsyncZod } from "fastify-type-provider-zod";
 import { shownSession } from "../db/sessions.ts";
 import type { EnrollDeps } from "../flows/enroll.ts";
-import { finishPasskeyRegistration, startPasskeyRegistration } from "../flows/passkeys.ts";
+import { finishPasskeyRegistration, listOwnPasskeys, nameOwnPasskey, startPasskeyRegistration } from "../flows/passkeys.ts";
+import { removeSecondFactor } from "../flows/remove-factor.ts";
 import { sessionCookieHeader } from "../http/cookies.ts";
-import { runWithAuth } from "../http/guards.ts";
-import { registerPasskeyBodySchema, startEnrollmentBodySchema } from "../http/schemas.ts";
-import { listPasskeys, type Passkey } from "../security/passkeys.ts";
+import { registerPasskeyBodySchema, renamePasskeyBodySchema, startEnrollmentBodySchema, uuidParamsSchema } from "../http/schemas.ts";
+import type { Passkey } from "../security/passkeys.ts";
 
 const shown = (p: Passkey) => ({
   ...p,
@@ -21,12 +21,8 @@ export function passkeyRoutes(deps: EnrollDeps): FastifyPluginAsyncZod {
   // eslint-disable-next-line @typescript-eslint/require-await -- Fastify's async plugin form; it only registers routes
   return async (app) => {
     app.get("/me/mfa/passkeys", async (req, reply) => {
-      const payload = await runWithAuth(req, cfg, { allowEnrollOnly: true }, async (ctx, db) => {
-        const user = (await db.query<{ password_set: boolean }>(
-          "SELECT password_hash IS NOT NULL AS password_set FROM users WHERE tenant_id = $1 AND id = $2", [ctx.tenantId, ctx.userId])).rows[0];
-        return { passkeys: (await listPasskeys(db, ctx)).map(shown), password_set: user.password_set };
-      });
-      return reply.status(200).send(payload);
+      const own = await listOwnPasskeys(req, deps, { allowEnrollOnly: true });
+      return reply.status(200).send({ passkeys: own.passkeys.map(shown), password_set: own.passwordSet });
     });
 
     app.post("/me/mfa/passkeys/options", { schema: { body: startEnrollmentBodySchema } }, async (req, reply) => {
@@ -42,6 +38,14 @@ export function passkeyRoutes(deps: EnrollDeps): FastifyPluginAsyncZod {
         ...(done.recoveryCodes ? { recovery_codes: done.recoveryCodes } : {}),
         ...(done.session ? { session: shownSession(done.session) } : {}),
       });
+    });
+
+    app.patch("/me/mfa/passkeys/:id", { schema: { params: uuidParamsSchema, body: renamePasskeyBodySchema } }, async (req, reply) =>
+      reply.status(200).send(shown(await nameOwnPasskey(req, deps, { id: req.params.id, name: req.body.name, csrf: true }))));
+
+    app.delete("/me/mfa/passkeys/:id", { schema: { params: uuidParamsSchema } }, async (req, reply) => {
+      await removeSecondFactor(req, deps, { passkeyId: req.params.id }, true);
+      return reply.status(204).send();
     });
   };
 }
