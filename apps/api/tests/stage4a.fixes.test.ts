@@ -99,7 +99,7 @@ async function startsAndListens(env: Record<string, string | undefined>): Promis
     await new Promise<void>((resolve, reject) => {
       child.stdout.on("data", (d: Buffer) => { out += d.toString(); if (out.includes("iam api listening")) resolve(); });
       child.stderr.on("data", (d: Buffer) => { err += d.toString(); });
-      child.once("exit", (code) => { reject(new Error(`the service stopped (exit ${code}): ${err}`)); });
+      child.once("exit", (code) => { reject(new Error(`the service stopped (exit ${String(code)}): ${err}`)); });
     });
   } finally {
     child.kill();

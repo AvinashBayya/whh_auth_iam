@@ -29,7 +29,7 @@ export class Jar {
   private readonly cookies = new Map<string, { name: string; value: string; path: string }>();
   take(res: Res): void {
     const sc = res.headers["set-cookie"];
-    for (const line of Array.isArray(sc) ? sc : sc ? [String(sc)] : []) {
+    for (const line of Array.isArray(sc) ? sc : sc ? [sc] : []) {
       const [pair, ...attrs] = line.split(";").map((s) => s.trim());
       const name = pair.slice(0, pair.indexOf("="));
       const value = pair.slice(pair.indexOf("=") + 1);
@@ -103,7 +103,7 @@ export class Browser {
     this.jar.take(res);
     if (res.statusCode < 300 || res.statusCode >= 400) {
       const policy = res.headers["referrer-policy"];
-      this.pagePolicy = policy === undefined ? undefined : String(policy);
+      this.pagePolicy = policy === undefined ? undefined : policy;
     }
   }
 
@@ -198,7 +198,7 @@ export type Tokens = { access_token: string; id_token: string; refresh_token?: s
 export async function tokensFor(app: App, issuer: string, c: Client, code: string): Promise<Tokens> {
   const res = await redeem(app, issuer, c, code);
   assert.equal(res.statusCode, 200, res.body);
-  return res.json() as Tokens;
+  return res.json<Tokens>();
 }
 
 export function userinfo(app: App, issuer: string, accessToken: string): Promise<Res> {
@@ -211,7 +211,7 @@ export function userinfo(app: App, issuer: string, accessToken: string): Promise
  * not expired.
  */
 export async function readIdToken(app: App, issuer: string, idToken: string): Promise<{ kid: string; claims: Record<string, unknown> }> {
-  const published = (await call(app, { method: "GET", url: "/oidc/jwks", headers: { host: new URL(issuer).host } })).json() as JSONWebKeySet;
+  const published = (await call(app, { method: "GET", url: "/oidc/jwks", headers: { host: new URL(issuer).host } })).json<JSONWebKeySet>();
   const { payload, protectedHeader } = await jwtVerify(idToken, createLocalJWKSet(published), { algorithms: ["RS256"], issuer });
   assert.ok(protectedHeader.kid, "signed with a named key");
   return { kid: protectedHeader.kid, claims: payload };

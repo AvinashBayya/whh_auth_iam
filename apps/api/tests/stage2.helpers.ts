@@ -13,7 +13,7 @@ import { totpAt } from "../../../packages/core/src/totp.ts";
 import { pool, withTenant } from "../src/db/tenant-db.ts";
 import {
   ALT_PW, addUser, build, cookieFrom, createOrg, json, login, loginSession, ORIGIN, whoAmI,
-  type App, type Org, type SentMail, type Signed,
+  type ApiError, type App, type Org, type RecoveryCodes, type SentMail, type Signed, type TotpStart,
 } from "./helpers.ts";
 
 export type Res = LightMyRequestResponse;
@@ -48,14 +48,15 @@ function noteRequest(payload: unknown): void {
 
 function noteResponse(res: Res): void {
   const sc = res.headers["set-cookie"];
-  for (const h of Array.isArray(sc) ? sc : sc ? [String(sc)] : []) {
+  for (const h of Array.isArray(sc) ? sc : sc ? [sc] : []) {
     const first = h.split(";")[0];
     const value = first.slice(first.indexOf("=") + 1);
     if (value.length > 0) seen.cookies.add(value);
   }
-  let body: Record<string, unknown>;
-  try { body = JSON.parse(res.body) as Record<string, unknown>; } catch { return; }
-  if (!body || typeof body !== "object") return;
+  let parsed: unknown;
+  try { parsed = JSON.parse(res.body); } catch { return; }
+  if (!parsed || typeof parsed !== "object") return;
+  const body = parsed as Record<string, unknown>;
   if (typeof body.secret === "string") seen.totpSecrets.add(body.secret);
   if (typeof body.csrf_token === "string") seen.tokens.add(body.csrf_token);
   if (Array.isArray(body.recovery_codes)) for (const c of body.recovery_codes) seen.recoveryCodes.add(String(c));
@@ -99,11 +100,11 @@ export async function makeApp(shared: Shared, env: Record<string, string | undef
     requests++;
     const res = await orig(o);
     noteResponse(res);
-    answered.push({ method: String(o.method ?? "GET").toUpperCase(), url: String(o.url), status: res.statusCode });
+    answered.push({ method: ((o.method as string | undefined) ?? "GET").toUpperCase(), url: String(o.url), status: res.statusCode });
     // Stage 1 audit, L-5: every response says it must not be stored, whatever it is. Checked on
     // every request of every test that uses makeApp().
     assert.equal(res.headers["cache-control"], "no-store",
-      `${String(o.method)} ${String(o.url)} was answered ${res.statusCode} without Cache-Control: no-store`);
+      `${String(o.method)} ${String(o.url)} was answered ${String(res.statusCode)} without Cache-Control: no-store`);
     return res;
   };
   apps.push(app);
@@ -144,7 +145,7 @@ export function sess(s: { cookie: string; csrf: string }, body = true): Record<s
 
 export function expectError(res: Res, status: number, code: string): void {
   assert.equal(res.statusCode, status, res.body);
-  assert.equal(res.json().error.code, code, res.body);
+  assert.equal(res.json<ApiError>().error.code, code, res.body);
 }
 
 export type Enrolled = { secret: string; recoveryCodes: string[]; session: Signed };
@@ -153,12 +154,12 @@ export type Enrolled = { secret: string; recoveryCodes: string[]; session: Signe
 export async function enroll(app: App, s: Signed): Promise<Enrolled> {
   const start = await app.inject({ method: "POST", url: "/me/mfa/totp/start", headers: sess(s, false) });
   assert.equal(start.statusCode, 200, start.body);
-  const secret = start.json().secret as string;
+  const secret = start.json<TotpStart>().secret;
   const confirm = await app.inject({ method: "POST", url: "/me/mfa/totp/confirm", headers: sess(s), payload: { code: freshCode(secret) } });
   assert.equal(confirm.statusCode, 200, confirm.body);
   const cookie = cookieFrom(confirm.headers["set-cookie"], "sid");
   assert.ok(cookie, "confirm must set a new session cookie");
-  return { secret, recoveryCodes: confirm.json().recovery_codes as string[], session: await whoAmI(app, cookie) };
+  return { secret, recoveryCodes: confirm.json<RecoveryCodes>().recovery_codes, session: await whoAmI(app, cookie) };
 }
 
 /** The password step for an account that has a second factor: no session, a challenge cookie. */
@@ -234,11 +235,11 @@ export const auditOf = (tenantId: string): Promise<AuditRow[]> =>
 
 export function hasAudit(list: AuditRow[], action: string, outcome: "success" | "failure", meta: Record<string, unknown> = {}): boolean {
   return list.some((r) => r.action === action && r.outcome === outcome
-    && Object.entries(meta).every(([k, v]) => r.metadata?.[k] === v));
+    && Object.entries(meta).every(([k, v]) => r.metadata[k] === v));
 }
 
 export const countAudit = (list: AuditRow[], action: string, outcome: string, reason?: string): number =>
-  list.filter((r) => r.action === action && r.outcome === outcome && (reason === undefined || r.metadata?.reason === reason)).length;
+  list.filter((r) => r.action === action && r.outcome === outcome && (reason === undefined || r.metadata.reason === reason)).length;
 
 export async function userRow(tenantId: string, userId: string) {
   return (await rows<{
@@ -318,7 +319,7 @@ export function tapTransactions(
  * Stop the next transaction statement whose text matches `match` (and for which `when` is true)
  * just before it is sent, and keep the request that issued it waiting there until release().
  */
-export function holdStatement(match: RegExp, when: () => Promise<boolean> = async () => true) {
+export function holdStatement(match: RegExp, when: () => Promise<boolean> = () => Promise.resolve(true)) {
   let armed = true;
   let asking = false; // true while `when` runs its own queries, so they are not watched themselves
   let open!: () => void;
@@ -330,6 +331,7 @@ export function holdStatement(match: RegExp, when: () => Promise<boolean> = asyn
       asking = true;
       let stop: boolean;
       try { stop = await when(); } finally { asking = false; }
+      // eslint-disable-next-line @typescript-eslint/no-unnecessary-condition -- another statement can disarm it while `when` runs
       if (stop && armed) {
         armed = false;
         hit();
@@ -343,7 +345,7 @@ export function holdStatement(match: RegExp, when: () => Promise<boolean> = asyn
     reachedBy(request: Promise<Res>): Promise<void> {
       return Promise.race([
         reached,
-        request.then((res) => { throw new Error(`the request finished (${res.statusCode}) without reaching the held statement`); }),
+        request.then((res) => { throw new Error(`the request finished (${String(res.statusCode)}) without reaching the held statement`); }),
       ]);
     },
     release(): void {
@@ -382,6 +384,7 @@ export async function blockedOrDone(request: Promise<unknown>): Promise<"blocked
   const mark = () => { done = true; };
   void request.then(mark, mark);
   for (;;) {
+    // eslint-disable-next-line @typescript-eslint/no-unnecessary-condition -- set by the request's callback, which TypeScript does not follow
     if (done) return "done";
     const r = await pool.query(
       "SELECT 1 FROM pg_stat_activity WHERE datname = current_database() AND wait_event_type = 'Lock' LIMIT 1");

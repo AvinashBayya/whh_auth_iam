@@ -13,7 +13,7 @@ import { after, before, test } from "node:test";
 import assert from "node:assert/strict";
 import { pool } from "../src/db/tenant-db.ts";
 import { createDummyHash, loadBlocklist } from "../src/security/passwords.ts";
-import { cookieFrom, json, login, testConfig, type App, type SentMail, type Signed } from "./helpers.ts";
+import { cookieFrom, json, login, testConfig, type ApiError, type App, type SentMail, type Signed, type TotpStart } from "./helpers.ts";
 import {
   auditOf, blockedOrDone, closeApps, colleague, countAudit, expectError, factorSnapshot,
   failAsDeadlockVictim, freshCode, holdStatement, isAlive, makeApp, mfaLogin, orgWithEnrolledOwner, rows, sess,
@@ -59,7 +59,7 @@ async function resetTokenFor(app: App, sent: SentMail[], slug: string, email: st
 /** Neither request may be answered as a server error: no deadlock victim, no give-up. */
 function assertNeitherFailed(first: Res, second: Res): void {
   for (const [name, res] of [["the held request", first], ["the overlapping request", second]] as const) {
-    assert.ok(res.statusCode !== 500 && res.statusCode !== 503, `${name} was answered ${res.statusCode}: ${res.body}`);
+    assert.ok(res.statusCode !== 500 && res.statusCode !== 503, `${name} was answered ${String(res.statusCode)}: ${res.body}`);
   }
 }
 
@@ -109,7 +109,7 @@ test("overlap 2: confirming a replacement and an administrator's reset of the sa
 
   const start = await startTotp(A, member.session); // a replacement; the step-up from enrolling is still fresh
   assert.equal(start.statusCode, 200, start.body);
-  const secret2 = start.json().secret as string;
+  const secret2 = start.json<TotpStart>().secret;
 
   const hold = holdStatement(/INSERT INTO mfa_enrollments/);
   let confirm: Res;
@@ -147,7 +147,7 @@ test("overlap 3: confirming a replacement and removing the second factor from an
   assert.equal(up.statusCode, 200, up.body);
   const start = await startTotp(A, owner.session);
   assert.equal(start.statusCode, 200, start.body);
-  const secret2 = start.json().secret as string;
+  const secret2 = start.json<TotpStart>().secret;
 
   const hold = holdStatement(/INSERT INTO mfa_enrollments/);
   let confirm: Res;
@@ -224,7 +224,7 @@ test("overlap 5: a second deadlock in a row is answered 503 with Retry-After, ne
   }
   assert.equal(inject.injected(), 2, "the first run and the one retry both hit a deadlock; there is no third run");
   assert.equal(res.statusCode, 503, res.body);
-  assert.equal(res.json().error.code, "service_unavailable", res.body);
+  assert.equal(res.json<ApiError>().error.code, "service_unavailable", res.body);
   assert.match(String(res.headers["retry-after"]), /^[1-9]\d*$/, "Retry-After says when to try again");
   assert.equal(res.headers["cache-control"], "no-store");
   // Nothing was kept: the old password still works, the session is alive, the link is unused.

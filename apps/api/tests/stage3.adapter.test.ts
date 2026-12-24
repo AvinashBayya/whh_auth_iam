@@ -9,7 +9,7 @@ import type { AppConfig } from "../../../packages/core/src/config.ts";
 import { runAppCommand } from "../src/cli/applications.ts";
 import { pool } from "../src/db/tenant-db.ts";
 import { makeAdapter, sha256 } from "../src/oidc/adapter.ts";
-import { testConfig } from "./helpers.ts";
+import { must, testConfig } from "./helpers.ts";
 
 const appUrl = new URL(process.env.DATABASE_URL ?? "postgres://iam_app:iam_app_dev@127.0.0.1:5433/iam_test");
 const ownerUrl = new URL(process.env.IAM_TEST_OWNER_URL ?? `postgres://iam_owner:iam_owner_dev@127.0.0.1:${appUrl.port}/postgres`);
@@ -79,6 +79,7 @@ test("adapter: only the six kinds are stored; the others belong to features that
     assert.equal(await A(kind).find(newId()), undefined);
   }
   await assert.rejects(A("Client").upsert("crm", {}, 60), /not stored/);
+  // eslint-disable-next-line @typescript-eslint/no-confusing-void-expression -- the answer is checked: the device-flow lookup finds nothing
   assert.equal(await A("Session").findByUserCode(), undefined);
   await assert.rejects(A("Interaction").upsert(newId(), {}, 0), /lifetime/);
 });
@@ -118,7 +119,7 @@ test("adapter: a library session follows the service session it was linked to; f
   assert.equal((await A("Session").find(id))?.jti, id);
   const byUid = await A("Session").findByUid("uid-a");
   assert.equal(byUid?.accountId, userId);
-  assert.notEqual(byUid?.jti, id, "the cookie value is never returned by a uid lookup");
+  assert.notEqual(byUid.jti, id, "the cookie value is never returned by a uid lookup");
 
   // Saved again by a request made with another user's service session: the link stays.
   current = sessionOther;
@@ -216,7 +217,7 @@ test("adapter: an expired record is not found (time moved in the database, no sl
 test("adapter: a client is read from the applications; disabled or unknown is not found; the secret is opened in memory", async () => {
   const lines = await runAppCommand(["create", "--key", "adapter-web", "--name", "Web", "--type", "web",
     "--redirect-uri", "https://web.example.org/cb", "--post-logout-uri", "https://web.example.org/bye"], cfg);
-  const secret = /: ([A-Za-z0-9_-]{43})$/.exec(lines.find((l) => /secret/i.test(l))!)![1];
+  const secret = must(/: ([A-Za-z0-9_-]{43})$/.exec(must(lines.find((l) => /secret/i.test(l)))))[1];
   await runAppCommand(["create", "--key", "adapter-spa", "--name", "SPA", "--type", "public", "--redirect-uri", "http://localhost:3005/cb"], cfg);
 
   const web = await A("Client").find("adapter-web");
@@ -231,7 +232,7 @@ test("adapter: a client is read from the applications; disabled or unknown is no
   assert.equal("client_secret" in spa, false);
 
   // A rotated secret is what the next lookup sees.
-  const rotated = /: ([A-Za-z0-9_-]{43})$/.exec((await runAppCommand(["rotate-secret", "--app", "adapter-web"], cfg))[0])![1];
+  const rotated = must(/: ([A-Za-z0-9_-]{43})$/.exec((await runAppCommand(["rotate-secret", "--app", "adapter-web"], cfg))[0]))[1];
   assert.equal((await A("Client").find("adapter-web"))?.client_secret, rotated);
 
   await runAppCommand(["disable", "--app", "adapter-web"], cfg);
@@ -246,11 +247,11 @@ test("adapter: no identifier handed to it is stored anywhere in the table", asyn
   for (const id of ids) assert.ok(!all.includes(id), "a code, token, cookie value or interaction id is stored in a payload");
   assert.ok(grantIds.length >= 5);
   for (const g of grantIds) {
-    const own = await row("Grant", g);
+    const own = (await row("Grant", g)) as { payload: Record<string, unknown> } | undefined; // a grant ended earlier has no row
     if (own) assert.ok(!JSON.stringify(own.payload).includes(g), "a grant's own id is stored in its payload");
   }
   const hashes = new Set((await q<{ h: string }>("SELECT encode(id_hash, 'hex') AS h FROM oidc_records")).map((r) => r.h));
-  assert.ok(hashes.size >= 5, `only ${hashes.size} records were left to scan`);
+  assert.ok(hashes.size >= 5, `only ${String(hashes.size)} records were left to scan`);
   for (const h of hashes) assert.ok(!ids.some((id) => Buffer.from(id).toString("hex") === h), "an id stored raw");
   assert.equal(createHash("sha256").update("x").digest("hex"), sha256("x").toString("hex"));
 });

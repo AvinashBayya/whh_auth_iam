@@ -16,8 +16,8 @@ import { pool } from "../src/db/tenant-db.ts";
 import { openTotpSecret, PURPOSE_CONFIRMED, PURPOSE_PENDING } from "../src/security/mfa.ts";
 import { createDummyHash, loadBlocklist } from "../src/security/passwords.ts";
 import {
-  addUser, ALT_PW, cookieFrom, createOrg, json, login, loginSession, makeTestEnv, ORIGIN, rawSetCookie,
-  setMfaRequired, STRONG_PW, testConfig, THIRD_PW, whoAmI, type App, type SentMail, type Signed,
+  addUser, must, cookieFrom, createOrg, json, login, loginSession, makeTestEnv, ORIGIN, rawSetCookie,
+  setMfaRequired, testConfig, THIRD_PW, whoAmI, type ApiError, type App, type MeBody, type MfaStatus, type RecoveryCodes, type SentMail, type SessionAnswer, type Signed, type TotpStart,
 } from "./helpers.ts";
 import {
   advance, allSent, auditOf, capturedLogs, clock, closeApps, codeFor, colleague, countAudit, enroll, expectError,
@@ -92,7 +92,7 @@ test("1. start then confirm enrolls, returns 10 recovery codes once, and rotates
   const start = await startTotp(A, first);
   assert.equal(start.statusCode, 200, start.body);
   assert.equal(start.headers["cache-control"], "no-store");
-  const started = start.json();
+  const started = start.json<TotpStart>();
   assert.match(started.secret, /^[A-Z2-7]{32}$/);
   assert.equal(base32Decode(started.secret).length, 20, "20 random bytes of secret");
   assert.equal(new Date(started.expires_at).getTime(), nowMillis() + 900_000, "15 minutes to confirm");
@@ -105,14 +105,14 @@ test("1. start then confirm enrolls, returns 10 recovery codes once, and rotates
   });
 
   const pendingStatus = await getMfa(A, first);
-  assert.deepEqual(pendingStatus.json().totp, { enrolled: false, confirmed_at: null, pending: true });
+  assert.deepEqual(pendingStatus.json<MfaStatus>().totp, { enrolled: false, confirmed_at: null, pending: true });
   assert.equal(pendingStatus.body.includes(started.secret), false, "a GET never returns the secret");
 
   const confirm = await confirmTotp(A, first, freshCode(started.secret));
   const confirmedAt = nowIso();
   assert.equal(confirm.statusCode, 200, confirm.body);
   assert.equal(confirm.headers["cache-control"], "no-store");
-  const body = confirm.json();
+  const body = confirm.json<{ status: string; recovery_codes: string[]; session: { scope: string } }>();
   assert.equal(body.status, "enrolled");
   assert.equal(body.session.scope, "full");
   assert.equal(body.recovery_codes.length, 10);
@@ -127,8 +127,8 @@ test("1. start then confirm enrolls, returns 10 recovery codes once, and rotates
 
   const me = await A.inject({ method: "GET", url: "/me", headers: { cookie: `sid=${newCookie}` } });
   assert.equal(me.statusCode, 200);
-  assert.equal(me.json().session.scope, "full");
-  assert.equal(me.json().session.mfa_verified_at, confirmedAt);
+  assert.equal(me.json<MeBody>().session.scope, "full");
+  assert.equal(me.json<MeBody>().session.mfa_verified_at, confirmedAt);
   const now = await whoAmI(A, newCookie);
 
   const sessions = await rows<{
@@ -136,10 +136,10 @@ test("1. start then confirm enrolls, returns 10 recovery codes once, and rotates
     auth_time: Date; absolute_expires_at: Date;
   }>(org.tenantId, "SELECT id, scope, revoked_reason, auth_methods, parent_session_id, auth_time, absolute_expires_at FROM sessions WHERE tenant_id = $1", [org.tenantId]);
   const byId = new Map(sessions.map((s) => [s.id, s]));
-  const oldRow = byId.get(first.sessionId)!;
-  const newRow = byId.get(now.sessionId)!;
+  const oldRow = must(byId.get(first.sessionId));
+  const newRow = must(byId.get(now.sessionId));
   assert.equal(oldRow.revoked_reason, "rotated");
-  assert.equal(byId.get(otherDevice.sessionId)!.revoked_reason, "mfa_enrolled");
+  assert.equal(must(byId.get(otherDevice.sessionId)).revoked_reason, "mfa_enrolled");
   assert.deepEqual(newRow.auth_methods, ["pwd", "otp"]);
   assert.equal(newRow.parent_session_id, first.sessionId);
   assert.equal(newRow.auth_time.getTime(), oldRow.auth_time.getTime(), "rotation keeps the login time");
@@ -180,28 +180,28 @@ test("1. start then confirm enrolls, returns 10 recovery codes once, and rotates
 test("2. a wrong code does not confirm, and a pending secret cannot pass login verification", async () => {
   const org = await createOrg(A, sentA, { slug: "pending-org" });
   const first = await loginSession(A, org.slug, org.ownerEmail, org.ownerPassword);
-  const s1 = (await startTotp(A, first)).json().secret as string;
+  const s1 = (await startTotp(A, first)).json<TotpStart>().secret;
 
   const bad = await confirmTotp(A, first, wrongCode(s1));
   expectError(bad, 401, "mfa_verification_failed");
   assert.equal(bad.headers["set-cookie"], undefined);
-  assert.deepEqual((await getMfa(A, first)).json().totp, { enrolled: false, confirmed_at: null, pending: true });
+  assert.deepEqual((await getMfa(A, first)).json<MfaStatus>().totp, { enrolled: false, confirmed_at: null, pending: true });
   assert.equal((await whoAmI(A, first.cookie)).scope, "enroll_only", "still not enrolled");
 
   // A pending secret is not a second factor: the password login still gives an enroll_only
   // session and no challenge, and a code from the pending secret verifies nothing.
   const pwOnly = await login(A, org.slug, org.ownerEmail, org.ownerPassword);
-  assert.equal(pwOnly.json().session.scope, "enroll_only");
+  assert.equal(pwOnly.json<SessionAnswer>().session.scope, "enroll_only");
   assert.equal(cookieFrom(pwOnly.headers["set-cookie"], "mfa"), undefined);
   expectError(await verify(A, org.slug, null, { code: freshCode(s1) }), 401, "mfa_verification_failed");
 
   // Now with a confirmed secret (s1) and a pending replacement (s2).
   const confirmed = await confirmTotp(A, first, freshCode(s1));
   assert.equal(confirmed.statusCode, 200, confirmed.body);
-  const session = await whoAmI(A, cookieFrom(confirmed.headers["set-cookie"], "sid")!);
+  const session = await whoAmI(A, must(cookieFrom(confirmed.headers["set-cookie"], "sid")));
   const replacement = await startTotp(A, session);
   assert.equal(replacement.statusCode, 200, replacement.body);
-  const s2 = replacement.json().secret as string;
+  const s2 = replacement.json<TotpStart>().secret;
   assert.notEqual(s2, s1);
 
   const ch = await passwordStep(A, org.slug, org.ownerEmail, org.ownerPassword);
@@ -232,7 +232,7 @@ test("3. replacing an enrollment needs fresh step-up; the old secret works until
 
   const start = await startTotp(A, owner.session);
   assert.equal(start.statusCode, 200, start.body);
-  const s2 = start.json().secret as string;
+  const s2 = start.json<TotpStart>().secret;
 
   // Before the replacement is confirmed: the old secret logs in, the new one does not.
   const elsewhere = await mfaLogin(A, org.slug, owner.email, owner.password, s1);
@@ -241,11 +241,11 @@ test("3. replacing an enrollment needs fresh step-up; the old secret works until
 
   const confirm = await confirmTotp(A, owner.session, freshCode(s2));
   assert.equal(confirm.statusCode, 200, confirm.body);
-  const newCodes = confirm.json().recovery_codes as string[];
+  const newCodes = confirm.json<RecoveryCodes>().recovery_codes;
   assert.equal(newCodes.filter((c) => owner.recoveryCodes.includes(c)).length, 0, "a new batch of recovery codes");
   assert.equal(await isAlive(A, elsewhere.cookie), false, "other sessions end when the second factor changes");
   assert.equal(await isAlive(A, owner.session.cookie), false, "the confirming session is rotated");
-  assert.equal(await isAlive(A, cookieFrom(confirm.headers["set-cookie"], "sid")!), true);
+  assert.equal(await isAlive(A, must(cookieFrom(confirm.headers["set-cookie"], "sid"))), true);
 
   // After: the old secret and the old recovery codes are dead, the new secret works.
   const ch2 = await passwordStep(A, org.slug, owner.email, owner.password);
@@ -287,7 +287,7 @@ test("4. the stored secret is not plaintext, and it does not decrypt under anoth
   assert.throws(() => openTotpSecret(cfgA.keys, me, PURPOSE_PENDING, row), "another purpose");
 
   // A pending secret is sealed the same way, under its own purpose.
-  const pendingSecret = (await startTotp(A, owner.session)).json().secret as string;
+  const pendingSecret = (await startTotp(A, owner.session)).json<TotpStart>().secret;
   const pending = (await rows<Sealed>(org.tenantId,
     "SELECT secret_ciphertext, secret_nonce, key_version FROM mfa_pending_enrollments WHERE tenant_id = $1 AND user_id = $2", [org.tenantId, owner.userId]))[0];
   assert.equal(pending.secret_ciphertext.includes(Buffer.from(base32Decode(pendingSecret))), false);
@@ -342,7 +342,7 @@ test("5. a row written under an older key version still decrypts after the activ
 
   // Replacing the enrollment re-seals under the active version.
   const again = await mfaLogin(B, org.slug, owner.email, owner.password, owner.secret);
-  const s2 = (await startTotp(B, again)).json().secret as string;
+  const s2 = (await startTotp(B, again)).json<TotpStart>().secret;
   assert.equal((await confirmTotp(B, again, freshCode(s2))).statusCode, 200);
   assert.equal(await keyVersionOf(owner.userId), 2);
   await mfaLogin(B, org.slug, owner.email, owner.password, s2);
@@ -362,7 +362,7 @@ test("6. password plus a valid code gives a full session; the password alone giv
   assert.equal(pw.statusCode, 200, pw.body);
   assert.deepEqual(pw.json(), { status: "mfa_required" });
   assert.equal(cookieFrom(pw.headers["set-cookie"], "sid"), undefined, "no session cookie");
-  const rawMfa = rawSetCookie(pw.headers["set-cookie"], "mfa")!;
+  const rawMfa = must(rawSetCookie(pw.headers["set-cookie"], "mfa"));
   for (const attr of ["HttpOnly", "Secure", "SameSite=Lax", "Path=/", "Max-Age=300"]) {
     assert.ok(rawMfa.split("; ").includes(attr), `challenge cookie needs ${attr}: ${rawMfa.replace(/=[^;]+/, "=…")}`);
   }
@@ -370,7 +370,7 @@ test("6. password plus a valid code gives a full session; the password alone giv
   assert.equal(await sessionCount(), before, "no session row is created by the password alone");
   assert.deepEqual((await userRow(org.tenantId, owner.userId)).last_login_at, lastLogin, "not a login yet");
 
-  const ch = cookieFrom(pw.headers["set-cookie"], "mfa")!;
+  const ch = must(cookieFrom(pw.headers["set-cookie"], "mfa"));
   assert.match(ch, /^[A-Za-z0-9_-]{43}$/, "32 random bytes, base64url");
   assert.equal(await isAlive(A, ch), false, "the challenge token is not a session token");
   const stored = await rows<{ token_hash: Buffer }>(org.tenantId, "SELECT token_hash FROM mfa_challenges WHERE tenant_id = $1", [org.tenantId]);
@@ -386,19 +386,19 @@ test("6. password plus a valid code gives a full session; the password alone giv
   assert.equal(ok.statusCode, 200, ok.body);
   assert.equal(ok.headers["cache-control"], "no-store");
   assert.deepEqual(Object.keys(ok.json()).sort(), ["session", "status"]);
-  assert.equal(ok.json().status, "authenticated");
-  assert.equal(ok.json().session.scope, "full");
-  assert.match(rawSetCookie(ok.headers["set-cookie"], "mfa")!, /^mfa=; .*Max-Age=0/, "the challenge cookie is cleared");
-  const sid = cookieFrom(ok.headers["set-cookie"], "sid")!;
+  assert.equal(ok.json<SessionAnswer>().status, "authenticated");
+  assert.equal(ok.json<SessionAnswer>().session.scope, "full");
+  assert.match(must(rawSetCookie(ok.headers["set-cookie"], "mfa")), /^mfa=; .*Max-Age=0/, "the challenge cookie is cleared");
+  const sid = must(cookieFrom(ok.headers["set-cookie"], "sid"));
   for (const attr of ["HttpOnly", "Secure", "SameSite=Lax", "Path=/"]) {
-    assert.ok(rawSetCookie(ok.headers["set-cookie"], "sid")!.split("; ").includes(attr));
+    assert.ok(must(rawSetCookie(ok.headers["set-cookie"], "sid")).split("; ").includes(attr));
   }
 
   const me = await A.inject({ method: "GET", url: "/me", headers: { cookie: `sid=${sid}` } });
-  assert.equal(me.json().session.scope, "full");
-  assert.equal(me.json().session.mfa_verified_at, at);
+  assert.equal(me.json<MeBody>().session.scope, "full");
+  assert.equal(me.json<MeBody>().session.mfa_verified_at, at);
   assert.equal(await sessionCount(), before + 1);
-  const row = (await rows<{ auth_methods: string[] }>(org.tenantId, "SELECT auth_methods FROM sessions WHERE id = $1", [me.json().session.id]))[0];
+  const row = (await rows<{ auth_methods: string[] }>(org.tenantId, "SELECT auth_methods FROM sessions WHERE id = $1", [me.json<MeBody>().session.id]))[0];
   assert.deepEqual(row.auth_methods, ["pwd", "otp"]);
   assert.notDeepEqual((await userRow(org.tenantId, owner.userId)).last_login_at, lastLogin);
 
@@ -534,7 +534,7 @@ test("11. wrong code, replayed code, expired challenge and exhausted challenge r
   const shape = (r: Res) => ({ status: r.statusCode, body: r.body, headers: { ...r.headers, date: undefined } });
   const reference = shape(answers.wrongCode);
   assert.equal(reference.status, 401);
-  assert.equal(JSON.parse(reference.body).error.code, "mfa_verification_failed");
+  assert.equal((JSON.parse(reference.body) as ApiError).error.code, "mfa_verification_failed");
   assert.equal(reference.headers["set-cookie"], undefined, "the challenge cookie is not touched on failure");
   for (const [name, res] of Object.entries(answers)) assert.deepEqual(shape(res), reference, name);
 });
@@ -590,7 +590,7 @@ test("13. second-factor failures count toward the account lockout and hit the ra
   expectError(pw, 401, "invalid_credentials");
   assert.equal(pw.headers["set-cookie"], undefined);
   const refused = await verify(S, org.slug, early, { code: freshCode(owner.secret) });
-  assert.deepEqual([refused.statusCode, refused.body], [wrong!.statusCode, wrong!.body], "a locked account answers like a wrong code");
+  assert.deepEqual([refused.statusCode, refused.body], [must(wrong).statusCode, must(wrong).body], "a locked account answers like a wrong code");
   assert.ok(hasAudit(await auditOf(org.tenantId), "auth.mfa.verify", "failure", { reason: "locked" }));
   expectError(await stepUp(S, owner.session, freshCode(owner.secret)), 401, "mfa_verification_failed");
 
@@ -652,9 +652,9 @@ test("14. a recovery code logs in once; the second use fails, including under co
   const first = await verify(A, org.slug, await step(), { recovery_code: c0 });
   const at = nowIso();
   assert.equal(first.statusCode, 200, first.body);
-  assert.equal(first.json().recovery_codes_remaining, 9);
-  assert.equal(first.json().session.scope, "full");
-  const me = (await A.inject({ method: "GET", url: "/me", headers: { cookie: `sid=${cookieFrom(first.headers["set-cookie"], "sid")}` } })).json();
+  assert.equal(first.json<SessionAnswer>().recovery_codes_remaining, 9);
+  assert.equal(first.json<SessionAnswer>().session.scope, "full");
+  const me = (await A.inject({ method: "GET", url: "/me", headers: { cookie: `sid=${String(cookieFrom(first.headers["set-cookie"], "sid"))}` } })).json<MeBody>();
   assert.equal(me.session.mfa_verified_at, at, "a recovery-code login is a fresh second-factor check");
   assert.deepEqual((await rows<{ auth_methods: string[] }>(org.tenantId, "SELECT auth_methods FROM sessions WHERE id = $1", [me.session.id]))[0].auth_methods, ["pwd", "recovery"]);
 
@@ -663,14 +663,14 @@ test("14. a recovery code logs in once; the second use fails, including under co
   // Typed the way people type: lower case, no dashes, stray spaces.
   const typed = await verify(A, org.slug, await step(), { recovery_code: ` ${c1.toLowerCase().replaceAll("-", " ")} ` });
   assert.equal(typed.statusCode, 200, typed.body);
-  assert.equal(typed.json().recovery_codes_remaining, 8);
+  assert.equal(typed.json<SessionAnswer>().recovery_codes_remaining, 8);
 
   const challenges: string[] = [];
   for (let i = 0; i < 8; i++) challenges.push(await step());
   const results = await Promise.all(challenges.map((ch) => verify(A, org.slug, ch, { recovery_code: c2 })));
   assert.equal(results.filter((r) => r.statusCode === 200).length, 1, results.map((r) => r.statusCode).join(","));
   assert.equal(results.filter((r) => r.statusCode === 401).length, 7);
-  assert.equal(results.find((r) => r.statusCode === 200)!.json().recovery_codes_remaining, 7);
+  assert.equal(must(results.find((r) => r.statusCode === 200)).json<SessionAnswer>().recovery_codes_remaining, 7);
 
   const codes = (await factorSnapshot(org.tenantId, owner.userId)).codes;
   assert.equal(codes.filter((c) => c.used_at !== null).length, 3);
@@ -699,7 +699,7 @@ test("15. regenerating invalidates every old code, and needs fresh step-up", asy
   const regen = await regenerate(A, owner.session);
   assert.equal(regen.statusCode, 200, regen.body);
   assert.equal(regen.headers["cache-control"], "no-store");
-  const fresh = regen.json().recovery_codes as string[];
+  const fresh = regen.json<RecoveryCodes>().recovery_codes;
   assert.equal(fresh.length, 10);
   assert.equal(new Set(fresh).size, 10);
   for (const c of fresh) assert.match(c, RECOVERY_CODE_FORMAT);
@@ -708,7 +708,7 @@ test("15. regenerating invalidates every old code, and needs fresh step-up", asy
   const stored = (await factorSnapshot(org.tenantId, owner.userId)).codes;
   assert.equal(stored.length, 10, "used and unused old codes are all gone");
   assert.equal(stored.filter((c) => c.used_at !== null).length, 0);
-  assert.equal((await getMfa(A, owner.session)).json().recovery_codes_remaining, 10);
+  assert.equal((await getMfa(A, owner.session)).json<MfaStatus>().recovery_codes_remaining, 10);
 
   for (const old of owner.recoveryCodes.slice(0, 3)) {
     expectError(await verify(A, org.slug, await step(), { recovery_code: old }), 401, "mfa_verification_failed");
@@ -778,7 +778,7 @@ test("17. a sensitive action needs fresh step-up: refused without it, allowed af
   const up = await stepUp(A, s, code);
   assert.equal(up.statusCode, 200, up.body);
   assert.deepEqual(up.json(), { status: "verified", mfa_verified_at: nowIso() });
-  assert.equal((await A.inject({ method: "GET", url: "/me", headers: { cookie: `sid=${s.cookie}` } })).json().session.mfa_verified_at, nowIso());
+  assert.equal((await A.inject({ method: "GET", url: "/me", headers: { cookie: `sid=${s.cookie}` } })).json<MeBody>().session.mfa_verified_at, nowIso());
   expectError(await stepUp(A, s, code), 401, "mfa_verification_failed"); // the same code again
 
   assert.equal((await regenerate(A, s)).statusCode, 200);
@@ -794,7 +794,7 @@ test("17. a sensitive action needs fresh step-up: refused without it, allowed af
   assert.equal((await stepUp(A, s, freshCode(secret))).statusCode, 200);
   const changed = await changePassword(A, s, org.ownerPassword, NEW_PW);
   assert.equal(changed.statusCode, 200, changed.body);
-  s = await whoAmI(A, cookieFrom(changed.headers["set-cookie"], "sid")!);
+  s = await whoAmI(A, must(cookieFrom(changed.headers["set-cookie"], "sid")));
   assert.equal((await removeMfa(A, s)).statusCode, 204, "the rotated session keeps its second-factor time");
   assert.deepEqual((await getMfa(A, s)).json(), {
     mfa_required: false, totp: { enrolled: false, confirmed_at: null, pending: false }, recovery_codes_remaining: 0,
@@ -837,7 +837,7 @@ test("18. forgot-password gives the same answer for existing and unknown emails"
 
   const mails = sentA.slice(mailsBefore);
   assert.deepEqual(mails.map((m) => [m.kind, m.to]), [["password_reset", org.ownerEmail], ["password_reset", org.ownerEmail]], "only the real account gets mail");
-  assert.match(mails[0].token!, /^[A-Za-z0-9_-]{43}$/);
+  assert.match(must(mails[0].token), /^[A-Za-z0-9_-]{43}$/);
 
   const audit = await auditOf(org.tenantId);
   assert.equal(countAudit(audit, "auth.password.forgot", "success"), 2);
@@ -849,7 +849,7 @@ test("18. forgot-password gives the same answer for existing and unknown emails"
   const { app: L, sent: sentL } = await makeApp(shared, { RL_RESET_PER_EMAIL_PER_HOUR: "3" });
   const quiet = await createOrg(L, sentL, { slug: "forgot-limit" });
   const sentBefore = sentL.length;
-  for (let i = 0; i < 5; i++) assert.deepEqual(shape(await forgot(L, quiet.slug, quiet.ownerEmail)), reference, `request ${i + 1}`);
+  for (let i = 0; i < 5; i++) assert.deepEqual(shape(await forgot(L, quiet.slug, quiet.ownerEmail)), reference, `request ${String(i + 1)}`);
   assert.equal(sentL.length - sentBefore, 3);
   assert.equal(countAudit(await auditOf(quiet.tenantId), "auth.password.forgot", "failure", "rate_limited"), 2);
   // The same number of requests for an address with no account is counted the same way.
@@ -948,11 +948,11 @@ test("20. after a password reset, login still requires the second factor", async
   const pw = await login(A, org.slug, owner.email, NEW_PW);
   assert.deepEqual(pw.json(), { status: "mfa_required" });
   assert.equal(cookieFrom(pw.headers["set-cookie"], "sid"), undefined);
-  const ch = cookieFrom(pw.headers["set-cookie"], "mfa")!;
+  const ch = must(cookieFrom(pw.headers["set-cookie"], "mfa"));
   expectError(await verify(A, org.slug, ch, { code: wrongCode(owner.secret) }), 401, "mfa_verification_failed");
   const ok = await verify(A, org.slug, ch, { code: freshCode(owner.secret) });
   assert.equal(ok.statusCode, 200, ok.body);
-  assert.equal(ok.json().session.scope, "full");
+  assert.equal(ok.json<SessionAnswer>().session.scope, "full");
 });
 
 test("21. changing the password revokes the user's other sessions and rotates the current one", async () => {
@@ -969,9 +969,9 @@ test("21. changing the password revokes the user's other sessions and rotates th
 
   const res = await changePassword(A, here, org.ownerPassword, NEW_PW);
   assert.equal(res.statusCode, 200, res.body);
-  assert.equal(res.json().status, "password_changed");
-  assert.equal(res.json().session.scope, "full");
-  const rotated = cookieFrom(res.headers["set-cookie"], "sid")!;
+  assert.equal(res.json<SessionAnswer>().status, "password_changed");
+  assert.equal(res.json<SessionAnswer>().session.scope, "full");
+  const rotated = must(cookieFrom(res.headers["set-cookie"], "sid"));
   assert.notEqual(rotated, here.cookie);
   assert.equal(await isAlive(A, here.cookie), false, "the old token of the current session stops working");
   assert.equal(await isAlive(A, there.cookie), false, "other sessions are revoked");
@@ -979,10 +979,10 @@ test("21. changing the password revokes the user's other sessions and rotates th
   const all = await rows<{ id: string; revoked_reason: string | null; parent_session_id: string | null; auth_time: Date; absolute_expires_at: Date }>(
     org.tenantId, "SELECT id, revoked_reason, parent_session_id, auth_time, absolute_expires_at FROM sessions WHERE tenant_id = $1", [org.tenantId]);
   const byId = new Map(all.map((r) => [r.id, r]));
-  assert.equal(byId.get(here.sessionId)!.revoked_reason, "rotated");
-  assert.equal(byId.get(there.sessionId)!.revoked_reason, "password_changed");
-  assert.equal(byId.get(now.sessionId)!.parent_session_id, here.sessionId);
-  assert.equal(byId.get(now.sessionId)!.absolute_expires_at.getTime(), byId.get(here.sessionId)!.absolute_expires_at.getTime());
+  assert.equal(must(byId.get(here.sessionId)).revoked_reason, "rotated");
+  assert.equal(must(byId.get(there.sessionId)).revoked_reason, "password_changed");
+  assert.equal(must(byId.get(now.sessionId)).parent_session_id, here.sessionId);
+  assert.equal(must(byId.get(now.sessionId)).absolute_expires_at.getTime(), must(byId.get(here.sessionId)).absolute_expires_at.getTime());
   assert.equal((await userRow(org.tenantId, here.userId)).failed_login_count, 0);
 
   expectError(await login(A, org.slug, org.ownerEmail, org.ownerPassword), 401, "invalid_credentials");
@@ -995,7 +995,7 @@ test("21. changing the password revokes the user's other sessions and rotates th
   // With a second factor: fresh step-up first, and the rotated session keeps its second-factor state.
   const { org: org2, owner } = await orgWithEnrolledOwner(A, sentA, "change-mfa-org");
   const other = await mfaLogin(A, org2.slug, owner.email, owner.password, owner.secret);
-  const verifiedAt = (await A.inject({ method: "GET", url: "/me", headers: { cookie: `sid=${other.cookie}` } })).json().session.mfa_verified_at;
+  const verifiedAt = (await A.inject({ method: "GET", url: "/me", headers: { cookie: `sid=${other.cookie}` } })).json<MeBody>().session.mfa_verified_at;
   advance(301);
   expectError(await changePassword(A, other, owner.password, NEW_PW), 403, "step_up_required");
   await mfaLogin(A, org2.slug, owner.email, owner.password, owner.secret); // the password still works: nothing changed
@@ -1004,7 +1004,7 @@ test("21. changing the password revokes the user's other sessions and rotates th
   assert.notEqual(steppedAt, verifiedAt);
   const res2 = await changePassword(A, other, owner.password, NEW_PW);
   assert.equal(res2.statusCode, 200, res2.body);
-  const me = (await A.inject({ method: "GET", url: "/me", headers: { cookie: `sid=${cookieFrom(res2.headers["set-cookie"], "sid")}` } })).json();
+  const me = (await A.inject({ method: "GET", url: "/me", headers: { cookie: `sid=${String(cookieFrom(res2.headers["set-cookie"], "sid"))}` } })).json<MeBody>();
   assert.equal(me.session.scope, "full");
   assert.equal(me.session.mfa_verified_at, steppedAt);
   assert.deepEqual((await rows<{ auth_methods: string[] }>(org2.tenantId, "SELECT auth_methods FROM sessions WHERE id = $1", [me.session.id]))[0].auth_methods, ["pwd", "otp"]);
@@ -1046,7 +1046,7 @@ test("22. role rules: an admin cannot reset an admin or an owner; nobody can res
     ["admin → self", admin1.session, admin1.userId],
     ["owner → self", owner.session, owner.userId],
   ];
-  for (const [name, actor, target] of refusals) expectError(await resetMfaOf(A, actor, target), 403, "forbidden");
+  for (const [, actor, target] of refusals) expectError(await resetMfaOf(A, actor, target), 403, "forbidden");
   assert.deepEqual(await snapshot(), before, "a refused reset changes nothing");
 
   const audit = await auditOf(org.tenantId);
@@ -1102,7 +1102,7 @@ test("23. after a reset the target's sessions are dead and their next login is e
   assert.deepEqual(await factorSnapshot(org.tenantId, owner.userId), ownerFresh, "the administrator's own factor and sessions are untouched");
   assert.equal(ownerBefore.enr.length, 1);
   assert.equal(mailsOf(sentA, "mfa_reset", target.email).length, 1, "the target is told");
-  const event = (await auditOf(org.tenantId)).find((r) => r.action === "mfa.reset" && r.outcome === "success")!;
+  const event = must((await auditOf(org.tenantId)).find((r) => r.action === "mfa.reset" && r.outcome === "success"));
   assert.equal(event.actor_user_id, owner.userId);
   assert.deepEqual([event.resource_type, event.resource_id], ["user", target.userId]);
   assert.deepEqual(event.metadata, { target_role: "member", sessions_revoked: 2 });
@@ -1114,9 +1114,9 @@ test("23. after a reset the target's sessions are dead and their next login is e
   // Next login: password only, a session that can do nothing but enroll.
   const next = await login(A, org.slug, target.email, target.password);
   assert.equal(next.statusCode, 200, next.body);
-  assert.equal(next.json().status, "authenticated");
-  assert.equal(next.json().session.scope, "enroll_only");
-  const limited = await whoAmI(A, cookieFrom(next.headers["set-cookie"], "sid")!);
+  assert.equal(next.json<SessionAnswer>().status, "authenticated");
+  assert.equal(next.json<SessionAnswer>().session.scope, "enroll_only");
+  const limited = await whoAmI(A, must(cookieFrom(next.headers["set-cookie"], "sid")));
   assert.equal(limited.scope, "enroll_only");
   expectError(await A.inject({ method: "GET", url: "/me/sessions", headers: { cookie: `sid=${limited.cookie}` } }), 403, "mfa_enrollment_required");
   const again = await enroll(A, limited);
@@ -1158,7 +1158,7 @@ test("24. iam recover-owner works in local mode and refuses to run in hosted mod
   assert.deepEqual(after.user, [{ ...before.user[0], password_hash: null }], "the old password is cleared; nothing else on the row changes");
   assert.notEqual(before.user[0].password_hash, null);
   expectError(await verify(A, org.slug, openChallenge, { code: freshCode(owner.secret) }), 401, "mfa_verification_failed");
-  const event = (await auditOf(org.tenantId)).find((r) => r.action === "owner.recover")!;
+  const event = must((await auditOf(org.tenantId)).find((r) => r.action === "owner.recover"));
   assert.deepEqual([event.outcome, event.actor_user_id, event.resource_id, event.metadata.via], ["success", null, owner.userId, "cli"]);
   assert.equal(JSON.stringify(event).includes(token), false);
 
@@ -1317,20 +1317,20 @@ test("25. a user of organisation A acting on an object of organisation B gets 40
   const noBody = { origin: ORIGIN, cookie: `sid=${alice.session.cookie}`, "x-csrf-token": alice.session.csrf, "x-tenant-id": orgB.tenantId, "x-user-id": bob.userId };
   const status = await A.inject({ method: "GET", url: `/me/mfa${q}`, headers: noBody });
   assert.equal(status.statusCode, 200);
-  assert.equal(status.json().recovery_codes_remaining, 10);
+  assert.equal(status.json<MfaStatus>().recovery_codes_remaining, 10);
   const regen = await A.inject({ method: "POST", url: `/me/mfa/recovery-codes/regenerate${q}`, headers: noBody });
   assert.equal(regen.statusCode, 200, regen.body);
   const start = await A.inject({ method: "POST", url: `/me/mfa/totp/start${q}`, headers: noBody });
   assert.equal(start.statusCode, 200, start.body);
-  const confirm = await A.inject({ method: "POST", url: `/me/mfa/totp/confirm${q}`, headers: crossHeaders, payload: { code: freshCode(start.json().secret) } });
+  const confirm = await A.inject({ method: "POST", url: `/me/mfa/totp/confirm${q}`, headers: crossHeaders, payload: { code: freshCode(start.json<TotpStart>().secret) } });
   assert.equal(confirm.statusCode, 200, confirm.body);
-  let aliceNow = await whoAmI(A, cookieFrom(confirm.headers["set-cookie"], "sid")!);
+  let aliceNow = await whoAmI(A, must(cookieFrom(confirm.headers["set-cookie"], "sid")));
   const changed = await A.inject({ method: "POST", url: `/me/password${q}`, headers: { ...sess(aliceNow), "x-tenant-id": orgB.tenantId }, payload: { current_password: alice.password, new_password: NEW_PW } });
   assert.equal(changed.statusCode, 200, changed.body);
-  aliceNow = await whoAmI(A, cookieFrom(changed.headers["set-cookie"], "sid")!);
+  aliceNow = await whoAmI(A, must(cookieFrom(changed.headers["set-cookie"], "sid")));
   // Alice's own regenerated codes are hers only: B cannot log in with one, and A's reset token is no use at B's address.
   const bobChallenge = await passwordStep(A, orgB.slug, bob.email, bob.password);
-  expectError(await verify(A, orgB.slug, bobChallenge, { recovery_code: regen.json().recovery_codes[0] }), 401, "mfa_verification_failed");
+  expectError(await verify(A, orgB.slug, bobChallenge, { recovery_code: regen.json<RecoveryCodes>().recovery_codes[0] }), 401, "mfa_verification_failed");
   expectError(await resetPassword(A, orgA.slug, bobResetToken, NEW_PW_2), 400, "invalid_token");
   await forgot(A, orgA.slug, alice.email);
   expectError(await resetPassword(A, orgB.slug, lastResetToken(sentA, alice.email), NEW_PW_2), 400, "invalid_token");
@@ -1375,11 +1375,11 @@ test("26. every endpoint writes its audit events, failures included, and audit_v
   const step = (password = org.ownerPassword) => passwordStep(L, org.slug, org.ownerEmail, password);
 
   // Enrollment.
-  const secret = (await startTotp(L, plain)).json().secret as string;
+  const secret = (await startTotp(L, plain)).json<TotpStart>().secret;
   expectError(await confirmTotp(L, plain, wrongCode(secret)), 401, "mfa_verification_failed");
   const confirmed = await confirmTotp(L, plain, freshCode(secret));
   assert.equal(confirmed.statusCode, 200, confirmed.body);
-  let s = await whoAmI(L, cookieFrom(confirmed.headers["set-cookie"], "sid")!);
+  let s = await whoAmI(L, must(cookieFrom(confirmed.headers["set-cookie"], "sid")));
   expectError(await confirmTotp(L, s, freshCode(secret)), 409, "enrollment_not_pending");
 
   // Step-up and recovery codes.
@@ -1391,7 +1391,7 @@ test("26. every endpoint writes its audit events, failures included, and audit_v
   expectError(await stepUp(L, s, stepCode), 401, "mfa_verification_failed");
   const regen = await regenerate(L, s);
   assert.equal(regen.statusCode, 200, regen.body);
-  const codes = regen.json().recovery_codes as string[];
+  const codes = regen.json<RecoveryCodes>().recovery_codes;
 
   // Login with a second factor.
   const ch1 = await step();
@@ -1428,7 +1428,7 @@ test("26. every endpoint writes its audit events, failures included, and audit_v
   expectError(await changePassword(L, s, "not-the-right-passphrase", NEW_PW), 401, "invalid_credentials");
   const changed = await changePassword(L, s, org.ownerPassword, NEW_PW);
   assert.equal(changed.statusCode, 200, changed.body);
-  s = await whoAmI(L, cookieFrom(changed.headers["set-cookie"], "sid")!);
+  s = await whoAmI(L, must(cookieFrom(changed.headers["set-cookie"], "sid")));
 
   // Replacement start, administrator reset, removal.
   assert.equal((await startTotp(L, s)).statusCode, 200);
@@ -1484,7 +1484,7 @@ test("26. every endpoint writes its audit events, failures included, and audit_v
     ["mfa.reset", "success"], ["mfa.reset", "failure", "self"], ["mfa.reset", "failure", "role"],
     ["owner.recover", "success"],
   ];
-  const got = audit.map((r) => `${r.action}/${r.outcome}/${r.metadata?.reason ?? ""}`);
+  const got = audit.map((r) => `${r.action}/${r.outcome}/${(r.metadata.reason as string | undefined) ?? ""}`);
   for (const [action, outcome, reason] of expected) {
     assert.ok(countAudit(audit, action, outcome, reason) > 0, `missing ${action} ${outcome} ${reason ?? ""}; got ${[...new Set(got)].join(", ")}`);
   }
@@ -1510,6 +1510,7 @@ test("27. a scan of all test-run logs and all audit metadata finds no code, secr
   // First, the one output path the in-memory mailer bypasses: the real console mailer. Outside
   // development it must print nothing at all, so a reset link never reaches a server's output.
   const printed: string[] = [];
+  // eslint-disable-next-line @typescript-eslint/unbound-method -- kept unbound, to be put back as it was; called with its own this below
   const original = { out: process.stdout.write, err: process.stderr.write };
   const tap = (target: "out" | "err") => function (this: unknown, chunk: unknown, ...rest: unknown[]) {
     printed.push(typeof chunk === "string" ? chunk : Buffer.from(chunk as Uint8Array).toString("latin1"));
@@ -1565,7 +1566,7 @@ test("27. a scan of all test-run logs and all audit metadata finds no code, secr
   //    bookkeeping numbers are removed first so that they cannot be mistaken for a 6-digit code.
   const logs = capturedLogs();
   const completed = logs.split("\n").filter((l) => l.includes('"msg":"request completed"')).length;
-  assert.ok(requestCount() > 500, `only ${requestCount()} requests were made`);
+  assert.ok(requestCount() > 500, `only ${String(requestCount())} requests were made`);
   assert.equal(completed, requestCount(), "the log capture holds one 'request completed' line for every request of the run");
   for (const marker of ['"msg":"incoming request"', '"msg":"request completed"', '"event":"auth.mfa.verify"', '"event":"auth.password.forgot"', '"msg":"unhandled request error"']) {
     assert.ok(logs.includes(marker), `the captured log should contain ${marker}`);
@@ -1582,7 +1583,7 @@ test("27. a scan of all test-run logs and all audit metadata finds no code, secr
       auditRows++;
     }
   }
-  assert.ok(tenants.length > 30 && auditRows > 500, `expected the audit log of a whole run, found ${auditRows} rows in ${tenants.length} organisations`);
+  assert.ok(tenants.length > 30 && auditRows > 500, `expected the audit log of a whole run, found ${String(auditRows)} rows in ${String(tenants.length)} organisations`);
 
   // 3. Every notification email. (The three emails that exist to deliver a link carry their token on purpose.)
   const notifications = allSent.flat().filter((m) => !["verify", "invite", "password_reset"].includes(m.kind));
@@ -1634,7 +1635,7 @@ test("28. db/tests/rls_isolation.sql and db/tests/audit_tamper.sql still pass, w
 
   // The two SQL test files themselves, run here against a database made for the purpose.
   const adminUrl = process.env.IAM_TEST_OWNER_URL ?? `postgres://iam_owner:iam_owner_dev@127.0.0.1:${process.env.IAM_DB_PORT ?? "5433"}/postgres`;
-  const dbName = `iam_test_sql_${process.pid}`;
+  const dbName = `iam_test_sql_${String(process.pid)}`;
   const target = new URL(adminUrl);
   target.pathname = `/${dbName}`;
   const { migrate } = await import(pathToFileURL(path.join(ROOT, "scripts", "migrate.mjs")).href) as { migrate: (url: string, log: (m: string) => void) => Promise<void> };

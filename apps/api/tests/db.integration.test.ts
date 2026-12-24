@@ -26,14 +26,14 @@ async function makeTenant(label: string): Promise<Tenant> {
 }
 
 const count = (db: PoolClient, sql: string, params: unknown[] = []) =>
-  db.query(sql, params).then((r) => Number(r.rows[0].n));
+  db.query<{ n: string }>(sql, params).then((r) => Number(r.rows[0].n));
 
 let A: Tenant, B: Tenant;
 before(async () => { A = await makeTenant("ta"); B = await makeTenant("tb"); });
 after(async () => { await pool.end(); });
 
 test("the runtime role is not a superuser and cannot bypass row level security", async () => {
-  const r = await pool.query("SELECT current_user AS u, rolsuper, rolbypassrls FROM pg_roles WHERE rolname = current_user");
+  const r = await pool.query<{ u: string; rolsuper: boolean; rolbypassrls: boolean }>("SELECT current_user AS u, rolsuper, rolbypassrls FROM pg_roles WHERE rolname = current_user");
   assert.equal(r.rows[0].u, "iam_app");
   assert.equal(r.rows[0].rolsuper, false);
   assert.equal(r.rows[0].rolbypassrls, false);
@@ -41,7 +41,7 @@ test("the runtime role is not a superuser and cannot bypass row level security",
 
 test("without a tenant context nothing is visible, including sessions", async () => {
   for (const t of ["users", "sessions", "mfa_challenges", "mfa_enrollments", "audit_events", "tenant_policies"]) {
-    const r = await pool.query(`SELECT count(*) AS n FROM ${t}`);
+    const r = await pool.query<{ n: string }>(`SELECT count(*) AS n FROM ${t}`);
     assert.equal(Number(r.rows[0].n), 0, `${t} leaked rows with no tenant context`);
   }
 });
@@ -59,7 +59,7 @@ test("a tenant transaction sees its own rows and none of another tenant's", asyn
 test("the tenant context does not leak to the next user of a pooled connection", async () => {
   await withTenant(A.id, async (db) => { await db.query("SELECT 1"); });
   for (let i = 0; i < 20; i++) {
-    const r = await pool.query("SELECT count(*) AS n FROM users");
+    const r = await pool.query<{ n: string }>("SELECT count(*) AS n FROM users");
     assert.equal(Number(r.rows[0].n), 0);
   }
 });
@@ -89,7 +89,7 @@ test("a failure audit event survives the rollback of the request that failed", a
     const q = "SELECT count(*) AS n FROM audit_events WHERE action = $1 AND metadata->>'marker' = $2";
     assert.equal(await count(db, q, ["session.revoked", marker]), 0);
     assert.equal(await count(db, q, ["auth.login.failure", marker]), 1);
-    assert.equal((await db.query("SELECT audit_verify_chain() AS broken")).rows[0].broken, null);
+    assert.equal((await db.query<{ broken: string | null }>("SELECT audit_verify_chain() AS broken")).rows[0].broken, null);
   });
 });
 
@@ -110,10 +110,10 @@ test("the audit chain stays one unbroken line under 16 concurrent writers across
       assert.equal(await count(db, `SELECT count(*) AS n FROM (SELECT prev_hash FROM audit_events
         WHERE prev_hash IS NOT NULL GROUP BY prev_hash HAVING count(*) > 1) forks`), 0, "two events share a predecessor");
       assert.equal(await count(db, "SELECT max(chain_seq) AS n FROM audit_events"), total, "chain_seq has gaps");
-      assert.equal((await db.query("SELECT audit_verify_chain() AS broken")).rows[0].broken, null);
+      assert.equal((await db.query<{ broken: string | null }>("SELECT audit_verify_chain() AS broken")).rows[0].broken, null);
       // and the same chain verifies when read from another time zone
       await db.query("SET LOCAL TimeZone = 'Asia/Kolkata'");
-      assert.equal((await db.query("SELECT audit_verify_chain() AS broken")).rows[0].broken, null);
+      assert.equal((await db.query<{ broken: string | null }>("SELECT audit_verify_chain() AS broken")).rows[0].broken, null);
     });
   }
 });
@@ -143,7 +143,7 @@ test("withAuth accepts a live session and gives the handler a tenant-scoped conn
 });
 
 test("withAuth rejects missing, unknown, revoked and expired sessions", async () => {
-  const never = async () => { throw new Error("handler must not run"); };
+  const never = () => Promise.reject(new Error("handler must not run"));
   assert.equal(await withAuth(undefined, never), UNAUTHENTICATED);
   assert.equal(await withAuth("not-a-real-token", never), UNAUTHENTICATED);
 
@@ -157,7 +157,7 @@ test("withAuth rejects missing, unknown, revoked and expired sessions", async ()
 });
 
 test("withAuth rejects a disabled user and a suspended organisation", async () => {
-  const never = async () => { throw new Error("handler must not run"); };
+  const never = () => Promise.reject(new Error("handler must not run"));
   const d = await makeTenant("te");
   await withTenant(d.id, (db) => db.query("UPDATE users SET status = 'disabled' WHERE id = $1", [d.userId]));
   assert.equal(await withAuth(d.token, never), UNAUTHENTICATED);

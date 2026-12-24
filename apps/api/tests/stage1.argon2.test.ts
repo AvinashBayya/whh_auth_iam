@@ -11,6 +11,7 @@
 import { after, before, test } from "node:test";
 import assert from "node:assert/strict";
 import { createRequire } from "node:module";
+import type { ApiError } from "./helpers.ts";
 
 const argon2 = createRequire(import.meta.url)("@node-rs/argon2") as { verify: (...args: unknown[]) => Promise<boolean> };
 const nativeVerify = argon2.verify;
@@ -89,7 +90,7 @@ test("M-4: every kind of failed login runs exactly one Argon2id verification and
     const res: Res = await L.inject({
       method: "POST", url: `/t/${slug}/auth/login`, remoteAddress: "203.0.113.50", headers: json, payload: { email, password },
     });
-    assert.equal(verifications - start, 1, `${what}: ${verifications - start} Argon2id verifications, expected exactly 1`);
+    assert.equal(verifications - start, 1, `${what}: ${String(verifications - start)} Argon2id verifications, expected exactly 1`);
     const headers: Record<string, unknown> = { ...res.headers };
     delete headers.date;
     answers.push({ what, status: res.statusCode, body: res.body, headers });
@@ -99,7 +100,7 @@ test("M-4: every kind of failed login runs exactly one Argon2id verification and
     assert.equal(a.body, answers[0].body, a.what);
     assert.deepEqual(a.headers, answers[0].headers, a.what);
   }
-  assert.equal(JSON.parse(answers[0].body).error.code, "invalid_credentials");
+  assert.equal((JSON.parse(answers[0].body) as ApiError).error.code, "invalid_credentials");
 
   // The third wrong password in a row is the one that locks the account. Still exactly one.
   for (const nth of ["second", "third"]) {

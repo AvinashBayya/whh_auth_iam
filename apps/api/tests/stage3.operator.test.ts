@@ -15,7 +15,7 @@ import { runKeysCommand } from "../src/cli/keys.ts";
 import { OperatorError } from "../src/cli/operator.ts";
 import { runPruneCommand } from "../src/cli/prune.ts";
 import { pool, withTenant } from "../src/db/tenant-db.ts";
-import { makeTestEnv, testConfig } from "./helpers.ts";
+import { makeTestEnv, must, testConfig } from "./helpers.ts";
 
 const ROOT = path.join(path.dirname(fileURLToPath(import.meta.url)), "..", "..", "..");
 
@@ -49,7 +49,6 @@ async function q<T extends pg.QueryResultRow = Record<string, unknown>>(sql: str
 
 type PEvent = { chain_seq: string; action: string; outcome: string; resource_id: string | null; metadata: Record<string, unknown> };
 const platformEvents = () => q<PEvent>("SELECT chain_seq, action, outcome, resource_id, metadata FROM platform_audit_events ORDER BY chain_seq");
-const lastPlatformEvent = async () => (await platformEvents()).at(-1)!;
 // Names the organisation: an owner role that bypasses row level security (a superuser) would
 // otherwise read every organisation's events.
 const orgEvents = (tenantId: string) =>
@@ -68,8 +67,8 @@ async function oneEvent<T>(fn: () => Promise<T>, tenantId?: string): Promise<{ r
   const after = await platformEvents();
   const orgAfter = tenantId ? await orgEvents(tenantId) : [];
   const added = after.length - before.length + orgAfter.length - orgBefore.length;
-  assert.equal(added, 1, `expected exactly one audit event, got ${added}`);
-  return { result, error, event: after.length > before.length ? after.at(-1)! : orgAfter.at(-1)! };
+  assert.equal(added, 1, `expected exactly one audit event, got ${String(added)}`);
+  return { result, error, event: after.length > before.length ? must(after.at(-1)) : must(orgAfter.at(-1)) };
 }
 
 async function refused(fn: () => Promise<unknown>, reason: string, tenantId?: string): Promise<PEvent> {
@@ -94,7 +93,7 @@ async function makeOrg(slug: string, users = 2): Promise<{ id: string; userIds: 
   await q("INSERT INTO tenants (id, slug, name, status) VALUES ($1, $2, $3, 'active')", [id, slug, slug]);
   const userIds = Array.from({ length: users }, () => randomUUID());
   for (const [i, u] of userIds.entries()) {
-    await q("INSERT INTO users (id, tenant_id, email, role, status) VALUES ($1, $2, $3, 'member', 'active')", [u, id, `u${i}@${slug}.test`], id);
+    await q("INSERT INTO users (id, tenant_id, email, role, status) VALUES ($1, $2, $3, 'member', 'active')", [u, id, `u${String(i)}@${slug}.test`], id);
   }
   return { id, userIds };
 }
@@ -135,8 +134,8 @@ test("app create: a web application gets a secret, printed once and stored seale
   const { result: lines, event } = await oneEvent(() => app("create", "--key", "crm", "--name", "CRM <b>", "--type", "web",
     "--redirect-uri", "https://crm.example.org/cb", "--redirect-uri", "http://localhost:3001/cb",
     "--post-logout-uri", "https://crm.example.org/bye", "--require-mfa"));
-  printed.push(...lines!);
-  const secret = secretFrom(lines!);
+  printed.push(...must(lines));
+  const secret = secretFrom(must(lines));
   assert.equal(event.action, "platform.application.create");
   assert.equal(event.outcome, "success");
   assert.deepEqual(event.metadata, { application: "crm", type: "web", require_mfa: true, redirect_uris: 2, post_logout_uris: 1 });
@@ -161,8 +160,8 @@ test("app create: a web application gets a secret, printed once and stored seale
 test("app create: a public application has no secret; loopback http is refused outside local mode, development and test", async () => {
   const { result: lines } = await oneEvent(() => app("create", "--key", "wiki", "--name", "Wiki", "--type", "public",
     "--redirect-uri", "https://wiki.example.org/cb"));
-  printed.push(...lines!);
-  assert.ok(!lines!.some((l) => /secret/i.test(l)), lines!.join("\n"));
+  printed.push(...must(lines));
+  assert.ok(!must(lines).some((l) => /secret/i.test(l)), must(lines).join("\n"));
   const [a] = await q<{ id: string }>("SELECT id FROM applications WHERE key = 'wiki'");
   assert.equal((await q("SELECT 1 FROM application_secrets WHERE application_id = $1", [a.id])).length, 0);
 
@@ -180,7 +179,7 @@ test("app create: refused addresses, bad arguments and an existing key are refus
   }
   await refused(() => app(...base, "--redirect-uri", "https://x.test/cb", "--post-logout-uri", "https://x.test/out#x"), "address_refused");
   await refused(() => app(...base, "--redirect-uri", "https://x.test/cb", "--redirect-uri", "https://x.test/cb"), "address_refused");
-  const many = Array.from({ length: 21 }, (_, i) => ["--redirect-uri", `https://x.test/cb${i}`]).flat();
+  const many = Array.from({ length: 21 }, (_, i) => ["--redirect-uri", `https://x.test/cb${String(i)}`]).flat();
   await refused(() => app(...base, ...many), "address_refused");
   await refused(() => app(...base), "bad_arguments");                                          // no address
   await refused(() => app("create", "--key", "Bad_Key", "--name", "B", "--type", "web", "--redirect-uri", "https://x.test/cb"), "bad_arguments");
@@ -198,15 +197,15 @@ test("app create: refused addresses, bad arguments and an existing key are refus
 
 test("app list and show: never a secret", async () => {
   const { result: list, event } = await oneEvent(() => app("list"));
-  printed.push(...list!);
+  printed.push(...must(list));
   assert.equal(event.action, "platform.application.list");
-  assert.deepEqual(list!.map((l) => l.split("\t")[0]), ["crm", "wiki"]);
+  assert.deepEqual(must(list).map((l) => l.split("\t")[0]), ["crm", "wiki"]);
   const { result: shown, event: e2 } = await oneEvent(() => app("show", "--app", "crm"));
-  printed.push(...shown!);
+  printed.push(...must(shown));
   assert.equal(e2.action, "platform.application.show");
-  assert.ok(shown!.includes("redirect_uri: https://crm.example.org/cb"));
-  assert.ok(shown!.includes("post_logout_redirect_uri: https://crm.example.org/bye"));
-  assert.ok(shown!.includes("secret: set (never shown again)"));
+  assert.ok(must(shown).includes("redirect_uri: https://crm.example.org/cb"));
+  assert.ok(must(shown).includes("post_logout_redirect_uri: https://crm.example.org/bye"));
+  assert.ok(must(shown).includes("secret: set (never shown again)"));
   await refused(() => app("show", "--app", "no-such-app"), "unknown_application");
   await unaudited(() => app("frobnicate"));
   await unaudited(() => app("role", "rename", "--app", "crm"));
@@ -231,8 +230,8 @@ test("app update: a list given replaces the stored list; only the changed fields
 test("app rotate-secret: a new secret, printed once; the stored one is replaced; refused for a public application", async () => {
   const [a] = await q<{ id: string }>("SELECT id FROM applications WHERE key = 'crm'");
   const { result: lines, event } = await oneEvent(() => app("rotate-secret", "--app", "crm"));
-  printed.push(...lines!);
-  const secret = secretFrom(lines!);
+  printed.push(...must(lines));
+  const secret = secretFrom(must(lines));
   assert.notEqual(secret, secrets[0]);
   assert.equal(event.action, "platform.application.secret_rotate");
   assert.deepEqual(event.metadata, { application: "crm" });
@@ -319,10 +318,10 @@ const keyRows = () => q<KeyRow>("SELECT * FROM signing_keys ORDER BY created_at"
 test("keys init: an active and a next key, RS256 2048, private part sealed to its own id; refused when keys exist", async () => {
   await refused(() => keys("rotate"), "no_active_key");
   const { result: lines, event } = await oneEvent(() => keys("init"));
-  printed.push(...lines!);
+  printed.push(...must(lines));
   const rows = await keyRows();
   assert.deepEqual(rows.map((r) => r.state).sort(), ["active", "next"]);
-  assert.deepEqual(event.metadata, { kids: [rows.find((r) => r.state === "active")!.kid, rows.find((r) => r.state === "next")!.kid] });
+  assert.deepEqual(event.metadata, { kids: [must(rows.find((r) => r.state === "active")).kid, must(rows.find((r) => r.state === "next")).kid] });
   for (const r of rows) {
     assert.deepEqual(Object.keys(r.public_jwk).sort(), ["alg", "e", "kid", "kty", "n", "use"], "public parts only");
     assert.equal(r.public_jwk.alg, "RS256");
@@ -344,26 +343,26 @@ test("keys init: an active and a next key, RS256 2048, private part sealed to it
 
 test("keys rotate: active retires (published 24 hours), next signs, a new next is made; the command says to restart", async () => {
   const before = await keyRows();
-  const oldActive = before.find((r) => r.state === "active")!;
-  const oldNext = before.find((r) => r.state === "next")!;
+  const oldActive = must(before.find((r) => r.state === "active"));
+  const oldNext = must(before.find((r) => r.state === "next"));
   const { result: lines, event } = await oneEvent(() => keys("rotate"));
-  printed.push(...lines!);
+  printed.push(...must(lines));
   const rows = await keyRows();
   const byKid = new Map(rows.map((r) => [r.kid, r]));
-  assert.equal(byKid.get(oldActive.kid)!.state, "retired");
-  assert.equal(byKid.get(oldNext.kid)!.state, "active");
-  const newNext = rows.find((r) => r.state === "next")!;
+  assert.equal(must(byKid.get(oldActive.kid)).state, "retired");
+  assert.equal(must(byKid.get(oldNext.kid)).state, "active");
+  const newNext = must(rows.find((r) => r.state === "next"));
   assert.ok(![oldActive.kid, oldNext.kid].includes(newNext.kid));
   assert.deepEqual(event.metadata, { old: oldActive.kid, new: oldNext.kid, next: newNext.kid });
   const [{ diff }] = await q<{ diff: number }>(
     "SELECT extract(epoch FROM (published_until - retired_at))::int AS diff FROM signing_keys WHERE kid = $1", [oldActive.kid]) as [{ diff: number }];
   assert.equal(diff, 24 * 3600);
-  assert.match(lines!.join(" "), /Restart every running instance within 23 hours/);
+  assert.match(must(lines).join(" "), /Restart every running instance within 23 hours/);
 
   const { result: list, event: e2 } = await oneEvent(() => keys("list"));
-  printed.push(...list!);
+  printed.push(...must(list));
   assert.equal(e2.action, "platform.key.list");
-  assert.deepEqual(list!.map((l) => l.split("\t").slice(0, 2).join(" ")), [`${oldNext.kid} active`, `${newNext.kid} next`, `${oldActive.kid} retired`]);
+  assert.deepEqual(must(list).map((l) => l.split("\t").slice(0, 2).join(" ")), [`${oldNext.kid} active`, `${newNext.kid} next`, `${oldActive.kid} retired`]);
   await refused(() => keys("init", "--force"), "bad_arguments");
   await unaudited(() => keys("delete"));
 });
@@ -411,7 +410,7 @@ test("iam prune: deletes what section 8.1 lists, one hour after it stopped being
   ];
   for (const [i, [exp, accepted]] of invites.entries()) {
     await q(`INSERT INTO invitations (tenant_id, email, role, token_hash, invited_by, expires_at, accepted_at)
-             VALUES ($1, $2, 'member', $3, $4, ${exp}, ${accepted})`, [org.id, `inv${i}-${tag}@op-prune.test`, randomBytes(32), user], org.id);
+             VALUES ($1, $2, 'member', $3, $4, ${exp}, ${accepted})`, [org.id, `inv${String(i)}-${tag}@op-prune.test`, randomBytes(32), user], org.id);
   }
   for (const [i, exp] of [later, ago("2 hours"), ago("30 minutes")].entries()) {   // one pending enrollment per user
     await q(`INSERT INTO mfa_pending_enrollments (tenant_id, user_id, secret_ciphertext, secret_nonce, key_version, expires_at)
@@ -440,7 +439,7 @@ test("iam prune: deletes what section 8.1 lists, one hour after it stopped being
   assert.ok(due.sessions >= 3 && due.mfa_challenges >= 2 && due.oidc_records >= 1 && due.rate_limits >= 1);
 
   const { result: lines, event } = await oneEvent(() => runPruneCommand([], cfg));
-  printed.push(...lines!);
+  printed.push(...must(lines));
   assert.equal(event.action, "platform.prune");
   const counts = event.metadata.counts as Record<string, number>;
   assert.deepEqual(Object.keys(event.metadata), ["counts"], "counts only");
@@ -511,7 +510,7 @@ test("operator: the operator chain and the organisations' chains verify; no secr
   for (const r of await keyRows()) {
     const der = openFor({ masterKeys: cfg.keys.byVersion, keyVersion: r.key_version, ciphertext: r.private_ciphertext, nonce: r.private_nonce, purpose: "signing-key", id: r.id });
     const jwk = createPrivateKey({ key: der, format: "der", type: "pkcs8" }).export({ format: "jwk" });
-    for (const part of [jwk.d!, jwk.p!, jwk.q!, der.toString("base64")]) {
+    for (const part of [must(jwk.d), must(jwk.p), must(jwk.q), der.toString("base64")]) {
       assert.ok(!allEvents.includes(part), "a private key is in an audit event");
       assert.ok(!printed.some((l) => l.includes(part)), "a private key was printed");
     }

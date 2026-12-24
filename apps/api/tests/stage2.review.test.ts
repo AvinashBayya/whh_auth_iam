@@ -13,7 +13,7 @@ import { pool, withTenant } from "../src/db/tenant-db.ts";
 import { consumeTotpStep } from "../src/security/mfa.ts";
 import { createDummyHash, loadBlocklist } from "../src/security/passwords.ts";
 import {
-  cookieFrom, createOrg, json, login, loginSession, testConfig, whoAmI, type App, type SentMail, type Signed,
+  cookieFrom, createOrg, json, login, loginSession, testConfig, whoAmI, type App, type SentMail, type Signed, type TotpStart,
 } from "./helpers.ts";
 import {
   advance, auditOf, clock, closeApps, codeFor, countAudit, expectError, factorSnapshot, freshCode, makeApp,
@@ -62,7 +62,7 @@ const liveResetTokens = async (tenantId: string, userId: string): Promise<number
  * just before it is sent to the database, and keep the request that issued it waiting there
  * until release(). Only statements inside withTenant()/withAuth() transactions are watched.
  */
-function holdQuery(match: RegExp, when: () => Promise<boolean> = async () => true) {
+function holdQuery(match: RegExp, when: () => Promise<boolean> = () => Promise.resolve(true)) {
   const connect = pool.connect.bind(pool) as unknown as (cb?: unknown) => Promise<PoolClient>;
   const watched: PoolClient[] = [];
   let armed = true;
@@ -84,6 +84,7 @@ function holdQuery(match: RegExp, when: () => Promise<boolean> = async () => tru
           asking = true;
           let stop: boolean;
           try { stop = await when(); } finally { asking = false; }
+          // eslint-disable-next-line @typescript-eslint/no-unnecessary-condition -- another statement can disarm it while `when` runs
           if (stop && armed) {
             armed = false;
             hit();
@@ -101,7 +102,7 @@ function holdQuery(match: RegExp, when: () => Promise<boolean> = async () => tru
     reachedBy(request: Promise<Res>): Promise<void> {
       return Promise.race([
         reached,
-        request.then((res) => { throw new Error(`the request finished (${res.statusCode}) without reaching the held statement`); }),
+        request.then((res) => { throw new Error(`the request finished (${String(res.statusCode)}) without reaching the held statement`); }),
       ]);
     },
     release(): void {
@@ -217,7 +218,7 @@ test("review 1c: a session that is ended while its own request is in flight is n
   assert.equal(start.statusCode, 200, start.body);
   let hold = holdQuery(/FROM mfa_pending_enrollments/);
   try {
-    const confirming = confirmTotp(A, s, freshCode(start.json().secret as string));
+    const confirming = confirmTotp(A, s, freshCode(start.json<TotpStart>().secret));
     await hold.reachedBy(confirming);
     assert.equal((await logout(A, s)).statusCode, 204);
     hold.release();
@@ -282,7 +283,7 @@ test("review 5: a code from a replaced secret cannot finish a login that was in 
     await hold.reachedBy(verifying); // its attempt is counted; it is about to take the account's lock
     const start = await startTotp(A, signedIn);
     assert.equal(start.statusCode, 200, start.body);
-    newSecret = start.json().secret as string;
+    newSecret = start.json<TotpStart>().secret;
     assert.equal((await confirmTotp(A, signedIn, codeFor(newSecret))).statusCode, 200);
     hold.release();
     const res = await verifying;
@@ -324,7 +325,7 @@ test("review 6: a start that overlaps the first confirmation leaves no pending s
   const s = await loginSession(A, org.slug, org.ownerEmail, org.ownerPassword);
   const first = await startTotp(A, s);
   assert.equal(first.statusCode, 200, first.body);
-  const secret = first.json().secret as string;
+  const secret = first.json<TotpStart>().secret;
 
   // Held at its first statement, the account's row lock. (Before the lock order of contract 2.12
   // this test held the start at its INSERT of the pending secret. A start that has got that far

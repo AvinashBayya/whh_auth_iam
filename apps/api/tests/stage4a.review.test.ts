@@ -8,7 +8,7 @@ import { runKeysCommand } from "../src/cli/keys.ts";
 import { pool } from "../src/db/tenant-db.ts";
 import { createDummyHash, loadBlocklist } from "../src/security/passwords.ts";
 import { addressBucket, sha256Hex } from "../src/http/guards.ts";
-import { createOrg, login, loginSession, setMfaRequired, testConfig, whoAmI, ORIGIN, type Org, type SentMail } from "./helpers.ts";
+import { createOrg, login, loginSession, must, setMfaRequired, testConfig, whoAmI, ORIGIN, type OAuthError, type Org, type SentMail } from "./helpers.ts";
 import { auditOf, capturedLogs, closeApps, freshCode, makeApp, orgWithEnrolledOwner, rows, userIdByEmail } from "./stage2.helpers.ts";
 import {
   basic, Browser, codeOf, csrfOf, readIdToken, titleOf, tokenRequest, tokensFor, userinfo, VERIFIER, type Client, type Person, type Tokens,
@@ -78,13 +78,13 @@ const grantPub = (org: Org): Promise<void> => grantApp(org, PUB.key);
 const sessionRow = async (org: Org, id: string) =>
   (await rows<{ revoked_reason: string | null; auth_time: Date }>(org.tenantId,
     "SELECT revoked_reason, auth_time FROM sessions WHERE id = $1 AND tenant_id = $2", [id, org.tenantId]))[0];
-const xsrfOf = (body: string): string => /<input type="hidden" name="xsrf" value="([^"]+)"\/>/.exec(body)![1];
-const sessionOf = async (b: Browser) => (await whoAmI(P, b.jar.get(COOKIE)!)).sessionId;
+const xsrfOf = (body: string): string => must(/<input type="hidden" name="xsrf" value="([^"]+)"\/>/.exec(body))[1];
+const sessionOf = async (b: Browser) => (await whoAmI(P, must(b.jar.get(COOKIE)))).sessionId;
 /** The product's grant is gone: its refresh token and its access token no longer work. */
 async function grantEnded(t: Tokens, what: string): Promise<void> {
-  const r = await refresh(t.refresh_token!);
+  const r = await refresh(must(t.refresh_token));
   assert.equal(r.statusCode, 400, `${what}: ${r.body}`);
-  assert.equal(r.json().error, "invalid_grant", what);
+  assert.equal(r.json<OAuthError>().error, "invalid_grant", what);
   assert.equal((await userinfo(P, ISSUER, t.access_token)).statusCode, 401, what);
 }
 async function replacedOnRecord(org: Org, sessionId: string, what: string): Promise<void> {
@@ -252,7 +252,7 @@ test("F2: requests with a product's public id and no valid secret, from many add
   const noCode = { grant_type: "authorization_code", code: "no-such-code", code_verifier: VERIFIER };
   const answers: number[] = [];
   for (let i = 1; i <= 12; i++) {
-    const ip = `198.18.${i}.7`;
+    const ip = `198.18.${String(i)}.7`;
     for (const c of [shop, spa]) answers.push((await L.inject({ method: "GET", url: urls.authUrl(c, OFFLINE), headers: HOST, remoteAddress: ip })).statusCode);
     const as = from(L, ip);
     const form = { ...noCode, redirect_uri: shop.redirect };
@@ -264,7 +264,7 @@ test("F2: requests with a product's public id and no valid secret, from many add
 
   // The person signs in to both products, and each product refreshes.
   const shopTokens = await tokensFor(L, ISSUER, shop, await new Browser(L, ISSUER).signIn(shop, who(org), OFFLINE));
-  const shopRefresh = await tokenRequest(L, ISSUER, shop, { grant_type: "refresh_token", refresh_token: shopTokens.refresh_token! });
+  const shopRefresh = await tokenRequest(L, ISSUER, shop, { grant_type: "refresh_token", refresh_token: must(shopTokens.refresh_token) });
   assert.equal(shopRefresh.statusCode, 200, shopRefresh.body);
   const spaTokens = await tokensFor(L, ISSUER, spa, await new Browser(L, ISSUER).signIn(spa, who(org), OFFLINE));
   assert.ok(spaTokens.refresh_token, "the public product has a refresh token");
@@ -286,7 +286,7 @@ test("F2: a product's limit counts only requests that authenticated as it, and h
   for (const secret of ["%zz", ""]) {
     const res = await send("192.0.2.150", malformed(lim.key, secret));
     assert.equal(res.statusCode, 400, res.body);
-    assert.equal(res.json().error, "invalid_request");
+    assert.equal(res.json<OAuthError>().error, "invalid_request");
   }
   // ...and both are failed authentications: that address is refused for the window, with the
   // right secret too.
@@ -294,18 +294,18 @@ test("F2: a product's limit counts only requests that authenticated as it, and h
   assert.equal(refused.statusCode, 429, refused.body);
   assert.equal(refused.headers["retry-after"], "900");
   // Wrong secrets from five other addresses, one each.
-  for (let i = 151; i <= 155; i++) assert.equal((await send(`192.0.2.${i}`, basic(lim.key, "not-the-secret"))).statusCode, 401);
+  for (let i = 151; i <= 155; i++) assert.equal((await send(`192.0.2.${String(i)}`, basic(lim.key, "not-the-secret"))).statusCode, 401);
   // All seven are in the product's own failure count; none is in its limit.
   assert.equal(await hitsOf(`oidc:client_auth_fail:client:${sha256Hex(lim.key)}`), 7);
   assert.equal(await hitsOf(`oidc:token:client:${sha256Hex(lim.key)}`), 0);
 
   // That count refuses nothing. The limit counts the requests that authenticated as the product,
   // and refuses the fourth, from any address.
-  for (let i = 156; i <= 158; i++) assert.equal((await send(`192.0.2.${i}`)).json().error, "invalid_grant");
+  for (let i = 156; i <= 158; i++) assert.equal((await send(`192.0.2.${String(i)}`)).json<OAuthError>().error, "invalid_grant");
   const fourth = await send("192.0.2.159");
   assert.equal(fourth.statusCode, 429, fourth.body);
   assert.equal(fourth.headers["retry-after"], "60");
-  assert.equal(fourth.json().error, "rate_limited");
+  assert.equal(fourth.json<OAuthError>().error, "rate_limited");
   assert.equal(await hitsOf(`oidc:token:client:${sha256Hex(lim.key)}`), 3);
 });
 
@@ -350,16 +350,16 @@ test("F3: once a second factor is required, refresh and userinfo give a user wit
   await grantWeb(org);
   const b = new Browser(P, ISSUER);
   const first = await tokensFor(P, ISSUER, web(), await b.signIn(web(), who(org), OFFLINE));
-  const allowed = await refresh(first.refresh_token!);
+  const allowed = await refresh(must(first.refresh_token));
   assert.equal(allowed.statusCode, 200, allowed.body);
-  const t = allowed.json() as Tokens;
+  const t = allowed.json<Tokens>();
   assert.equal((await userinfo(P, ISSUER, t.access_token)).statusCode, 200, "before the policy changes");
 
   await setMfaRequired(org.tenantId, true);
-  assert.equal((await whoAmI(P, b.jar.get(COOKIE)!)).scope, "enroll_only", "the routes treat the session as enroll_only");
-  const refused = await refresh(t.refresh_token!);
+  assert.equal((await whoAmI(P, must(b.jar.get(COOKIE)))).scope, "enroll_only", "the routes treat the session as enroll_only");
+  const refused = await refresh(must(t.refresh_token));
   assert.equal(refused.statusCode, 400, refused.body);
-  assert.equal(refused.json().error, "invalid_grant");
+  assert.equal(refused.json<OAuthError>().error, "invalid_grant");
   assert.equal((await userinfo(P, ISSUER, t.access_token)).statusCode, 401, "userinfo");
 
   // For one account that must set up a second factor (after an owner recovery), the same.
@@ -368,15 +368,15 @@ test("F3: once a second factor is required, refresh and userinfo give a user wit
   const t2 = await tokensFor(P, ISSUER, web(), await new Browser(P, ISSUER).signIn(web(), who(org2), OFFLINE));
   await rows(org2.tenantId, "UPDATE users SET mfa_enrollment_required_at = now() WHERE tenant_id = $1 AND email = $2",
     [org2.tenantId, org2.ownerEmail]);
-  assert.equal((await refresh(t2.refresh_token!)).statusCode, 400, "refresh, account must enroll");
+  assert.equal((await refresh(must(t2.refresh_token))).statusCode, 400, "refresh, account must enroll");
   assert.equal((await userinfo(P, ISSUER, t2.access_token)).statusCode, 401, "userinfo, account must enroll");
 
   // A user who has a second factor and signed in with it keeps both under the same policy.
   const { org: org3, owner } = await orgWithEnrolledOwner(P, sentP, "fx-held", { mfaRequired: true });
   await grantWeb(org3);
-  const kept = await refresh((await signInWithFactor(new Browser(P, ISSUER), org3, owner)).refresh_token!);
+  const kept = await refresh(must((await signInWithFactor(new Browser(P, ISSUER), org3, owner)).refresh_token));
   assert.equal(kept.statusCode, 200, kept.body);
-  assert.equal((await userinfo(P, ISSUER, (kept.json() as Tokens).access_token)).statusCode, 200);
+  assert.equal((await userinfo(P, ISSUER, kept.json<Tokens>().access_token)).statusCode, 200);
 });
 
 // ---------- F4: a refreshed ID token never claims a factor the user no longer has ----------
@@ -387,19 +387,19 @@ test("F4: when the second factor used at sign-in is removed, the next refresh fa
   const b = new Browser(P, ISSUER);
   const t = await signInWithFactor(b, org, owner);
   assert.equal((await claimsOf(t)).acr, "urn:whh:acr:mfa");
-  const held = await refresh(t.refresh_token!);
+  const held = await refresh(must(t.refresh_token));
   assert.equal(held.statusCode, 200, held.body);
-  const heldTokens = held.json() as Tokens;
+  const heldTokens = held.json<Tokens>();
   assert.deepEqual((await claimsOf(heldTokens)).amr, ["pwd", "otp", "mfa"], "while the factor is held");
 
   // The person removes their only second factor, from this same session (just signed in with it).
-  const s = await whoAmI(P, b.jar.get(COOKIE)!);
+  const s = await whoAmI(P, must(b.jar.get(COOKIE)));
   const del = await P.inject({ method: "DELETE", url: "/me/mfa", headers: { cookie: `${COOKIE}=${s.cookie}`, origin: ORIGIN, "x-csrf-token": s.csrf } });
   assert.equal(del.statusCode, 204, del.body);
 
-  const refused = await refresh(heldTokens.refresh_token!);
+  const refused = await refresh(must(heldTokens.refresh_token));
   assert.equal(refused.statusCode, 400, refused.body);
-  assert.equal(refused.json().error, "invalid_grant");
+  assert.equal(refused.json<OAuthError>().error, "invalid_grant");
 
   // The browser is still signed in to the service. Its next product sign-in needs no page and
   // says what the session has now: the password only.

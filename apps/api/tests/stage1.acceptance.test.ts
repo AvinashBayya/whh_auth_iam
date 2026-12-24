@@ -10,6 +10,7 @@ import { runBootstrap } from "../src/cli/bootstrap.ts";
 import { pool, withTenant } from "../src/db/tenant-db.ts";
 import type { Mailer } from "../src/email/mailer.ts";
 import { createDummyHash, loadBlocklist } from "../src/security/passwords.ts";
+import { must, type ApiError, type MeBody } from "./helpers.ts";
 
 type SentMail =
   | { kind: "verify"; to: string; slug: string; token: string }
@@ -48,11 +49,13 @@ function makeTestEnv(overrides: Record<string, string | undefined> = {}): Record
 function makeMemoryMailer(): { mailer: Mailer; sent: SentMail[] } {
   const sent: SentMail[] = [];
   const mailer: Mailer = {
-    async sendVerification(to, slug, token) {
+    sendVerification(to, slug, token) {
       sent.push({ kind: "verify", to, slug, token });
+      return Promise.resolve();
     },
-    async sendInvitation(to, slug, orgName, role, token) {
+    sendInvitation(to, slug, orgName, role, token) {
       sent.push({ kind: "invite", to, slug, orgName, role, token });
+      return Promise.resolve();
     },
   };
   return { mailer, sent };
@@ -138,8 +141,8 @@ async function signupVerifyAndLogin(
     headers: { cookie: `sid=${cookie}` },
   });
   assert.equal(meRes.statusCode, 200);
-  const me = meRes.json();
-  return { tenantId: tenantRow.id, slug: opts.slug, email, cookie, csrf: me.csrf_token as string, userId: me.user.id as string, sessionId: me.session.id as string };
+  const me = meRes.json<MeBody>();
+  return { tenantId: tenantRow.id, slug: opts.slug, email, cookie, csrf: me.csrf_token, userId: me.user.id, sessionId: me.session.id };
 }
 
 before(async () => {
@@ -188,7 +191,7 @@ test("5. local mode: POST /signup is 404, iam bootstrap works once and refuses a
       payload: { token, password: STRONG_PW },
     });
     assert.equal(setupVerify.statusCode, 200);
-    assert.equal(setupVerify.json().status, "verified");
+    assert.equal(setupVerify.json<{ status: string }>().status, "verified");
 
     const loginRes = await app.inject({
       method: "POST",
@@ -222,9 +225,9 @@ test("1. signup, verify, then login succeeds end to end (and health endpoints wo
     const ctx = await signupVerifyAndLogin(app, sent, { slug: "acme-1", orgName: "Acme One", mfaRequired: false });
     const me = await app.inject({ method: "GET", url: "/me", headers: { cookie: `sid=${ctx.cookie}` } });
     assert.equal(me.statusCode, 200);
-    assert.equal(me.json().tenant.slug, "acme-1");
-    assert.equal(me.json().user.email, "owner@acme-1.test");
-    assert.equal(me.json().session.scope, "full");
+    assert.equal(me.json<MeBody>().tenant.slug, "acme-1");
+    assert.equal(me.json<MeBody>().user.email, "owner@acme-1.test");
+    assert.equal(me.json<MeBody>().session.scope, "full");
   } finally {
     await app.close();
   }
@@ -240,7 +243,7 @@ test("2. verification and invitation tokens work once; second use is invalid_tok
       headers: { origin: ORIGIN, "content-type": "application/json" },
       payload: { org_name: "Once Org", slug, email: "owner@once.test" },
     });
-    const vToken = sent.findLast((m) => m.kind === "verify" && m.slug === slug)!.token;
+    const vToken = must(sent.findLast((m) => m.kind === "verify" && m.slug === slug)).token;
     const tId = (await pool.query<{ id: string }>("SELECT id FROM tenants WHERE slug = $1", [slug])).rows[0].id;
     createdTenants.push({ id: tId, slug, name: "Once Org" });
 
@@ -259,7 +262,7 @@ test("2. verification and invitation tokens work once; second use is invalid_tok
       payload: { token: vToken, password: STRONG_PW },
     });
     assert.equal(v2.statusCode, 400);
-    assert.equal(v2.json().error.code, "invalid_token");
+    assert.equal(v2.json<ApiError>().error.code, "invalid_token");
 
     await withTenant(tId, (db) => db.query("UPDATE tenant_policies SET mfa_required = false WHERE tenant_id = $1", [tId]));
     const lRes = await app.inject({
@@ -269,7 +272,7 @@ test("2. verification and invitation tokens work once; second use is invalid_tok
       payload: { email: "owner@once.test", password: STRONG_PW },
     });
     const cookie = extractSessionCookie(lRes.headers["set-cookie"]);
-    const csrf = (await app.inject({ method: "GET", url: "/me", headers: { cookie: `sid=${cookie}` } })).json().csrf_token;
+    const csrf = (await app.inject({ method: "GET", url: "/me", headers: { cookie: `sid=${cookie}` } })).json<MeBody>().csrf_token;
 
     const invRes = await app.inject({
       method: "POST",
@@ -278,7 +281,7 @@ test("2. verification and invitation tokens work once; second use is invalid_tok
       payload: { email: "colleague@once.test", role: "member" },
     });
     assert.equal(invRes.statusCode, 201);
-    const invToken = sent.findLast((m) => m.kind === "invite" && m.slug === slug)!.token;
+    const invToken = must(sent.findLast((m) => m.kind === "invite" && m.slug === slug)).token;
 
     const a1 = await app.inject({
       method: "POST",
@@ -295,7 +298,7 @@ test("2. verification and invitation tokens work once; second use is invalid_tok
       payload: { token: invToken, password: ALT_PW },
     });
     assert.equal(a2.statusCode, 400);
-    assert.equal(a2.json().error.code, "invalid_token");
+    assert.equal(a2.json<ApiError>().error.code, "invalid_token");
   } finally {
     await app.close();
   }
@@ -311,7 +314,7 @@ test("3. an expired token is invalid_token", async () => {
       headers: { origin: ORIGIN, "content-type": "application/json" },
       payload: { org_name: "Exp Org", slug, email: "owner@exp.test" },
     });
-    const vToken = sent.findLast((m) => m.kind === "verify" && m.slug === slug)!.token;
+    const vToken = must(sent.findLast((m) => m.kind === "verify" && m.slug === slug)).token;
     const tId = (await pool.query<{ id: string }>("SELECT id FROM tenants WHERE slug = $1", [slug])).rows[0].id;
     createdTenants.push({ id: tId, slug, name: "Exp Org" });
 
@@ -325,7 +328,7 @@ test("3. an expired token is invalid_token", async () => {
       payload: { token: vToken, password: STRONG_PW },
     });
     assert.equal(res.statusCode, 400);
-    assert.equal(res.json().error.code, "invalid_token");
+    assert.equal(res.json<ApiError>().error.code, "invalid_token");
   } finally {
     await app.close();
   }
@@ -351,7 +354,7 @@ test("4. taken slug is 409 slug_taken; reserved slug is 400 invalid_request", as
       payload: { org_name: "Taken Org 2", slug: "taken-org", email: "o2@taken.test" },
     });
     assert.equal(r2.statusCode, 409);
-    assert.equal(r2.json().error.code, "slug_taken");
+    assert.equal(r2.json<ApiError>().error.code, "slug_taken");
 
     for (const reserved of ["www", "api", "admin", "signup"]) {
       const r3 = await app.inject({
@@ -361,7 +364,7 @@ test("4. taken slug is 409 slug_taken; reserved slug is 400 invalid_request", as
         payload: { org_name: "Reserved", slug: reserved, email: "o@res.test" },
       });
       assert.equal(r3.statusCode, 400);
-      assert.equal(r3.json().error.code, "invalid_request");
+      assert.equal(r3.json<ApiError>().error.code, "invalid_request");
     }
   } finally {
     await app.close();
@@ -380,7 +383,7 @@ test("6. inviting existing member is 409; re-inviting replaces token and invalid
       payload: { email: owner.email, role: "member" },
     });
     assert.equal(dup.statusCode, 409);
-    assert.equal(dup.json().error.code, "already_member");
+    assert.equal(dup.json<ApiError>().error.code, "already_member");
 
     const inv1 = await app.inject({
       method: "POST",
@@ -389,7 +392,7 @@ test("6. inviting existing member is 409; re-inviting replaces token and invalid
       payload: { email: "col@reinv.test", role: "member" },
     });
     assert.equal(inv1.statusCode, 201);
-    const tok1 = sent.findLast((m) => m.kind === "invite" && m.to === "col@reinv.test")!.token;
+    const tok1 = must(sent.findLast((m) => m.kind === "invite" && m.to === "col@reinv.test")).token;
 
     const inv2 = await app.inject({
       method: "POST",
@@ -398,7 +401,7 @@ test("6. inviting existing member is 409; re-inviting replaces token and invalid
       payload: { email: "col@reinv.test", role: "admin" },
     });
     assert.equal(inv2.statusCode, 201);
-    const tok2 = sent.findLast((m) => m.kind === "invite" && m.to === "col@reinv.test")!.token;
+    const tok2 = must(sent.findLast((m) => m.kind === "invite" && m.to === "col@reinv.test")).token;
     assert.notEqual(tok1, tok2);
 
     const oldAccept = await app.inject({
@@ -408,7 +411,7 @@ test("6. inviting existing member is 409; re-inviting replaces token and invalid
       payload: { token: tok1, password: ALT_PW },
     });
     assert.equal(oldAccept.statusCode, 400);
-    assert.equal(oldAccept.json().error.code, "invalid_token");
+    assert.equal(oldAccept.json<ApiError>().error.code, "invalid_token");
 
     const newAccept = await app.inject({
       method: "POST",
@@ -442,7 +445,7 @@ test("7. user quota is enforced across active users plus pending invitations", a
       payload: { email: "u3@quota.test", role: "member" },
     });
     assert.equal(inv2.statusCode, 403);
-    assert.equal(inv2.json().error.code, "quota_exceeded");
+    assert.equal(inv2.json<ApiError>().error.code, "quota_exceeded");
   } finally {
     await app.close();
   }
@@ -460,7 +463,7 @@ test("8. member cannot invite (403 forbidden); enroll_only cannot invite (403 mf
       payload: { email: "x@scope.test", role: "member" },
     });
     assert.equal(resEnroll.statusCode, 403);
-    assert.equal(resEnroll.json().error.code, "mfa_enrollment_required");
+    assert.equal(resEnroll.json<ApiError>().error.code, "mfa_enrollment_required");
 
     // enable full scope by setting mfa_required = false, invite a member, log in as member
     await withTenant(enrollOwner.tenantId, (db) =>
@@ -473,7 +476,7 @@ test("8. member cannot invite (403 forbidden); enroll_only cannot invite (403 mf
       payload: { email: enrollOwner.email, password: STRONG_PW },
     });
     const fullCookie = extractSessionCookie(fullLogin.headers["set-cookie"]);
-    const fullCsrf = (await app.inject({ method: "GET", url: "/me", headers: { cookie: `sid=${fullCookie}` } })).json().csrf_token;
+    const fullCsrf = (await app.inject({ method: "GET", url: "/me", headers: { cookie: `sid=${fullCookie}` } })).json<MeBody>().csrf_token;
 
     await app.inject({
       method: "POST",
@@ -481,7 +484,7 @@ test("8. member cannot invite (403 forbidden); enroll_only cannot invite (403 mf
       headers: { origin: ORIGIN, cookie: `sid=${fullCookie}`, "x-csrf-token": fullCsrf, "content-type": "application/json" },
       payload: { email: "member@scope.test", role: "member" },
     });
-    const tok = sent.findLast((m) => m.kind === "invite" && m.to === "member@scope.test")!.token;
+    const tok = must(sent.findLast((m) => m.kind === "invite" && m.to === "member@scope.test")).token;
     await app.inject({
       method: "POST",
       url: `/t/${enrollOwner.slug}/invitations/accept`,
@@ -495,7 +498,7 @@ test("8. member cannot invite (403 forbidden); enroll_only cannot invite (403 mf
       payload: { email: "member@scope.test", password: ALT_PW },
     });
     const mCookie = extractSessionCookie(mLogin.headers["set-cookie"]);
-    const mCsrf = (await app.inject({ method: "GET", url: "/me", headers: { cookie: `sid=${mCookie}` } })).json().csrf_token;
+    const mCsrf = (await app.inject({ method: "GET", url: "/me", headers: { cookie: `sid=${mCookie}` } })).json<MeBody>().csrf_token;
 
     const mInv = await app.inject({
       method: "POST",
@@ -504,7 +507,7 @@ test("8. member cannot invite (403 forbidden); enroll_only cannot invite (403 mf
       payload: { email: "y@scope.test", role: "member" },
     });
     assert.equal(mInv.statusCode, 403);
-    assert.equal(mInv.json().error.code, "forbidden");
+    assert.equal(mInv.json<ApiError>().error.code, "forbidden");
   } finally {
     await app.close();
   }
@@ -523,7 +526,7 @@ test("9. unknown org, unknown email, wrong password, locked account, disabled ac
         headers: { origin: ORIGIN, cookie: `sid=${owner.cookie}`, "x-csrf-token": owner.csrf, "content-type": "application/json" },
         payload: { email, role: "member" },
       });
-      const tok = sent.findLast((m) => m.kind === "invite" && m.to === email)!.token;
+      const tok = must(sent.findLast((m) => m.kind === "invite" && m.to === email)).token;
       await app.inject({
         method: "POST",
         url: `/t/${owner.slug}/invitations/accept`,
@@ -567,7 +570,7 @@ test("9. unknown org, unknown email, wrong password, locked account, disabled ac
       assert.equal(r.body, results[0].body);
       assert.deepEqual(r.headers, results[0].headers);
       // Argon2id verification takes multiple ms (never sub-millisecond short-circuit).
-      assert.ok(r.elapsedMs >= 3, `expected Argon2id timing, got ${r.elapsedMs}ms`);
+      assert.ok(r.elapsedMs >= 3, `expected Argon2id timing, got ${String(r.elapsedMs)}ms`);
     }
   } finally {
     await app.close();
@@ -636,7 +639,7 @@ test("11. per-IP limit answers 429 with Retry-After", async () => {
       payload: { email: "a@b.test", password: STRONG_PW },
     });
     assert.equal(blocked.statusCode, 429);
-    assert.equal(blocked.json().error.code, "rate_limited");
+    assert.equal(blocked.json<ApiError>().error.code, "rate_limited");
     assert.ok(Number(blocked.headers["retry-after"]) >= 1);
   } finally {
     await app.close();
@@ -666,11 +669,11 @@ test("13. mfa_required = true gives enroll_only; false gives full", async () => 
   try {
     const enroll = await signupVerifyAndLogin(app, sent, { slug: "pol-true", mfaRequired: true });
     const me1 = await app.inject({ method: "GET", url: "/me", headers: { cookie: `sid=${enroll.cookie}` } });
-    assert.equal(me1.json().session.scope, "enroll_only");
+    assert.equal(me1.json<MeBody>().session.scope, "enroll_only");
 
     const full = await signupVerifyAndLogin(app, sent, { slug: "pol-false", mfaRequired: false });
     const me2 = await app.inject({ method: "GET", url: "/me", headers: { cookie: `sid=${full.cookie}` } });
-    assert.equal(me2.json().session.scope, "full");
+    assert.equal(me2.json<MeBody>().session.scope, "full");
   } finally {
     await app.close();
   }
@@ -694,7 +697,7 @@ test("14. logout revokes server-side: old cookie gets 401 unauthenticated", asyn
       headers: { cookie: `sid=${owner.cookie}` },
     });
     assert.equal(afterOut.statusCode, 401);
-    assert.equal(afterOut.json().error.code, "unauthenticated");
+    assert.equal(afterOut.json<ApiError>().error.code, "unauthenticated");
   } finally {
     await app.close();
   }
@@ -725,8 +728,8 @@ test("15. idle and absolute expiry end the session; activity extends idle but ne
 
     const me = await app.inject({ method: "GET", url: "/me", headers: { cookie: `sid=${owner.cookie}` } });
     assert.equal(me.statusCode, 200);
-    const afterIdle = new Date(me.json().session.idle_expires_at).getTime();
-    const afterAbs = new Date(me.json().session.absolute_expires_at).getTime();
+    const afterIdle = new Date(me.json<MeBody>().session.idle_expires_at).getTime();
+    const afterAbs = new Date(me.json<MeBody>().session.absolute_expires_at).getTime();
     assert.ok(afterIdle > beforeRefresh.idle_expires_at.getTime(), "idle expiry should slide forward");
     assert.equal(afterAbs, beforeRefresh.absolute_expires_at.getTime(), "absolute expiry must never move");
     assert.ok(afterIdle <= afterAbs, "idle expiry must cap at absolute expiry");
@@ -765,8 +768,8 @@ test("16. user can revoke own session and gets 404 for anyone else's", async () 
     const secondCookie = extractSessionCookie(l2.headers["set-cookie"]);
     const list = await app.inject({ method: "GET", url: "/me/sessions", headers: { cookie: `sid=${owner.cookie}` } });
     assert.equal(list.statusCode, 200);
-    assert.equal(list.json().sessions.length, 2);
-    const otherSession = list.json().sessions.find((s: { current: boolean }) => !s.current);
+    assert.equal(list.json<{ sessions: Array<{ id: string; current: boolean }> }>().sessions.length, 2);
+    const otherSession = must(list.json<{ sessions: Array<{ id: string; current: boolean }> }>().sessions.find((s) => !s.current));
 
     const revOwn = await app.inject({
       method: "DELETE",
@@ -785,7 +788,7 @@ test("16. user can revoke own session and gets 404 for anyone else's", async () 
       headers: { origin: ORIGIN, cookie: `sid=${owner.cookie}`, "x-csrf-token": owner.csrf, "content-type": "application/json" },
       payload: { email: "u2@sessrev.test", role: "member" },
     });
-    const tok = sent.findLast((m) => m.kind === "invite" && m.to === "u2@sessrev.test")!.token;
+    const tok = must(sent.findLast((m) => m.kind === "invite" && m.to === "u2@sessrev.test")).token;
     await app.inject({
       method: "POST",
       url: `/t/${owner.slug}/invitations/accept`,
@@ -799,7 +802,7 @@ test("16. user can revoke own session and gets 404 for anyone else's", async () 
       payload: { email: "u2@sessrev.test", password: ALT_PW },
     });
     const u2Cookie = extractSessionCookie(u2Login.headers["set-cookie"]);
-    const u2SessionId = (await app.inject({ method: "GET", url: "/me", headers: { cookie: `sid=${u2Cookie}` } })).json().session.id;
+    const u2SessionId = (await app.inject({ method: "GET", url: "/me", headers: { cookie: `sid=${u2Cookie}` } })).json<MeBody>().session.id;
 
     const revOther = await app.inject({
       method: "DELETE",
@@ -845,7 +848,7 @@ test("18. state-changing request without valid Origin or X-CSRF-Token is 403 csr
       payload: { email: "x@csrf.test", role: "member" },
     });
     assert.equal(badOrigin.statusCode, 403);
-    assert.equal(badOrigin.json().error.code, "csrf_failed");
+    assert.equal(badOrigin.json<ApiError>().error.code, "csrf_failed");
 
     const noCsrf = await app.inject({
       method: "POST",
@@ -854,7 +857,7 @@ test("18. state-changing request without valid Origin or X-CSRF-Token is 403 csr
       payload: { email: "x@csrf.test", role: "member" },
     });
     assert.equal(noCsrf.statusCode, 403);
-    assert.equal(noCsrf.json().error.code, "csrf_failed");
+    assert.equal(noCsrf.json<ApiError>().error.code, "csrf_failed");
 
     const badCsrfLogout = await app.inject({
       method: "POST",
@@ -862,7 +865,7 @@ test("18. state-changing request without valid Origin or X-CSRF-Token is 403 csr
       headers: { origin: ORIGIN, cookie: `sid=${owner.cookie}`, "x-csrf-token": "wrong" },
     });
     assert.equal(badCsrfLogout.statusCode, 403);
-    assert.equal(badCsrfLogout.json().error.code, "csrf_failed");
+    assert.equal(badCsrfLogout.json<ApiError>().error.code, "csrf_failed");
   } finally {
     await app.close();
   }
@@ -881,7 +884,7 @@ test("19. cross-tenant access returns 404 across authenticated endpoints and lea
       payload: { email: "col@isob.test", role: "member" },
     });
     assert.equal(bInvRes.statusCode, 201);
-    const bInvId = bInvRes.json().invitation.id as string;
+    const bInvId = bInvRes.json<{ invitation: { id: string } }>().invitation.id;
 
     const delSession = await app.inject({
       method: "DELETE",
@@ -905,7 +908,7 @@ test("19. cross-tenant access returns 404 across authenticated endpoints and lea
     assert.equal(usersCursor.statusCode, 404);
 
     const bInvsAfter = await app.inject({ method: "GET", url: "/invitations", headers: { cookie: `sid=${b.cookie}` } });
-    assert.equal(bInvsAfter.json().invitations.length, 1);
+    assert.equal(bInvsAfter.json<{ invitations: unknown[] }>().invitations.length, 1);
     const bMeAfter = await app.inject({ method: "GET", url: "/me", headers: { cookie: `sid=${b.cookie}` } });
     assert.equal(bMeAfter.statusCode, 200);
   } finally {
@@ -933,7 +936,7 @@ test("20. tenant_id or slug in body, query string, or header does not change tar
       payload: { email: "x@forged.test", role: "member", tenant_id: b.tenantId },
     });
     assert.equal(bodyForged.statusCode, 400);
-    assert.equal(bodyForged.json().error.code, "invalid_request");
+    assert.equal(bodyForged.json<ApiError>().error.code, "invalid_request");
 
     // Query string + header forged tenant_id on GET /users and GET /me stay scoped to A
     const usersRes = await app.inject({
@@ -943,7 +946,7 @@ test("20. tenant_id or slug in body, query string, or header does not change tar
     });
     assert.equal(usersRes.statusCode, 200);
     assert.deepEqual(
-      usersRes.json().users.map((u: { email: string }) => u.email),
+      usersRes.json<{ users: Array<{ email: string }> }>().users.map((u) => u.email),
       [a.email],
     );
   } finally {
@@ -957,7 +960,7 @@ test("21 & 22. every endpoint writes expected audit events, failures survive rol
     const owner = await signupVerifyAndLogin(app, sent, { slug: "audit-org", mfaRequired: false });
 
     // Trigger signup.verify failure with already-used token
-    const vToken = sent.findLast((m) => m.kind === "verify" && m.slug === owner.slug)!.token;
+    const vToken = must(sent.findLast((m) => m.kind === "verify" && m.slug === owner.slug)).token;
     const reuseRes = await app.inject({
       method: "POST",
       url: `/t/${owner.slug}/signup/verify`,
@@ -973,7 +976,7 @@ test("21 & 22. every endpoint writes expected audit events, failures survive rol
       headers: { origin: ORIGIN, cookie: `sid=${owner.cookie}`, "x-csrf-token": owner.csrf, "content-type": "application/json" },
       payload: { email: "cancel@audit.test", role: "auditor" },
     });
-    const invId = inv.json().invitation.id as string;
+    const invId = inv.json<{ invitation: { id: string } }>().invitation.id;
     await app.inject({
       method: "DELETE",
       url: `/invitations/${invId}`,
@@ -1050,7 +1053,7 @@ test("23. log scan finds no password, token, or cookie value", async () => {
       password: sentinelPw,
       mfaRequired: false,
     });
-    const vToken = sent.findLast((m) => m.kind === "verify" && m.slug === "logscan-org")!.token;
+    const vToken = must(sent.findLast((m) => m.kind === "verify" && m.slug === "logscan-org")).token;
 
     await app.inject({
       method: "POST",
@@ -1058,7 +1061,7 @@ test("23. log scan finds no password, token, or cookie value", async () => {
       headers: { origin: ORIGIN, cookie: `sid=${ctx.cookie}`, "x-csrf-token": ctx.csrf, "content-type": "application/json" },
       payload: { email: "scan@logscan.test", role: "member" },
     });
-    const invToken = sent.findLast((m) => m.kind === "invite" && m.to === "scan@logscan.test")!.token;
+    const invToken = must(sent.findLast((m) => m.kind === "invite" && m.to === "scan@logscan.test")).token;
 
     await app.inject({
       method: "POST",
@@ -1103,7 +1106,7 @@ test("transport & password policy edge cases: 413, 415, weak_password rules, pag
       headers: { origin: ORIGIN, "content-type": "application/json" },
       payload: { org_name: "Acme Policy", slug: "polcheck", email: "alice@polcheck.test" },
     });
-    const tok = sent.findLast((m) => m.kind === "verify" && m.slug === "polcheck")!.token;
+    const tok = must(sent.findLast((m) => m.kind === "verify" && m.slug === "polcheck")).token;
     const tId = (await pool.query<{ id: string }>("SELECT id FROM tenants WHERE slug = 'polcheck'")).rows[0].id;
     createdTenants.push({ id: tId, slug: "polcheck", name: "Acme Policy" });
 
@@ -1121,7 +1124,7 @@ test("transport & password policy edge cases: 413, 415, weak_password rules, pag
         payload: { token: tok, password: badPw },
       });
       assert.equal(r.statusCode, 400, `expected 400 for ${badPw}`);
-      assert.equal(r.json().error.code, "weak_password");
+      assert.equal(r.json<ApiError>().error.code, "weak_password");
     }
 
     // Token was not consumed by weak_password attempts
@@ -1141,7 +1144,7 @@ test("transport & password policy edge cases: 413, 415, weak_password rules, pag
       payload: { org_name: "Extra", slug: "extra-org", email: "a@extra.test", extra: true },
     });
     assert.equal(unknownField.statusCode, 400);
-    assert.equal(unknownField.json().error.code, "invalid_request");
+    assert.equal(unknownField.json<ApiError>().error.code, "invalid_request");
 
     await withTenant(tId, (db) => db.query("UPDATE tenant_policies SET mfa_required = false WHERE tenant_id = $1", [tId]));
     const l = await app.inject({
@@ -1151,14 +1154,14 @@ test("transport & password policy edge cases: 413, 415, weak_password rules, pag
       payload: { email: "alice@polcheck.test", password: STRONG_PW },
     });
     const cookie = extractSessionCookie(l.headers["set-cookie"]);
-    const csrf = (await app.inject({ method: "GET", url: "/me", headers: { cookie: `sid=${cookie}` } })).json().csrf_token;
+    const csrf = (await app.inject({ method: "GET", url: "/me", headers: { cookie: `sid=${cookie}` } })).json<MeBody>().csrf_token;
     await app.inject({
       method: "POST",
       url: "/invitations",
       headers: { origin: ORIGIN, cookie: `sid=${cookie}`, "x-csrf-token": csrf, "content-type": "application/json" },
       payload: { email: "bob@polcheck.test", role: "auditor" },
     });
-    const invTok = sent.findLast((m) => m.kind === "invite" && m.to === "bob@polcheck.test")!.token;
+    const invTok = must(sent.findLast((m) => m.kind === "invite" && m.to === "bob@polcheck.test")).token;
     await app.inject({
       method: "POST",
       url: "/t/polcheck/invitations/accept",
@@ -1168,17 +1171,18 @@ test("transport & password policy edge cases: 413, 415, weak_password rules, pag
 
     const p1 = await app.inject({ method: "GET", url: "/users?limit=1", headers: { cookie: `sid=${cookie}` } });
     assert.equal(p1.statusCode, 200);
-    assert.equal(p1.json().users.length, 1);
-    assert.ok(p1.json().next_after);
+    type UsersPage = { users: Array<{ id: string }>; next_after: string | null };
+    assert.equal(p1.json<UsersPage>().users.length, 1);
+    assert.ok(p1.json<UsersPage>().next_after);
     const p2 = await app.inject({
       method: "GET",
-      url: `/users?limit=1&after=${p1.json().next_after}`,
+      url: `/users?limit=1&after=${String(p1.json<UsersPage>().next_after)}`,
       headers: { cookie: `sid=${cookie}` },
     });
     assert.equal(p2.statusCode, 200);
-    assert.equal(p2.json().users.length, 1);
-    assert.equal(p2.json().next_after, null);
-    assert.notEqual(p1.json().users[0].id, p2.json().users[0].id);
+    assert.equal(p2.json<UsersPage>().users.length, 1);
+    assert.equal(p2.json<UsersPage>().next_after, null);
+    assert.notEqual(must(p1.json<UsersPage>().users[0]).id, must(p2.json<UsersPage>().users[0]).id);
   } finally {
     await app.close();
   }

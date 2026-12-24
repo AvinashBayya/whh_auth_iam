@@ -29,11 +29,11 @@ import { pool } from "../src/db/tenant-db.ts";
 import { createDummyHash, loadBlocklist } from "../src/security/passwords.ts";
 import { STAGE3_ROUTES } from "./stage3-routes.ts";
 import {
-  addUser, ALT_PW, cookieFrom, createOrg, json, login, loginSession, ORIGIN, testConfig, THIRD_PW, whoAmI,
-  type App, type SentMail, type Signed,
+  addUser, must, ALT_PW, cookieFrom, createOrg, json, login, loginSession, ORIGIN, testConfig, THIRD_PW, whoAmI,
+  type ApiError, type App, type SentMail, type Signed, type TotpStart,
 } from "./helpers.ts";
 import {
-  advance, allSent, answered, auditOf, capturedLogs, clock, closeApps, colleague, countAudit, enroll, expectError,
+  advance, allSent, answered, auditOf, capturedLogs, clock, closeApps, countAudit, enroll, expectError,
   freshCode, hasAudit, isAlive, makeApp, mfaLogin, nowMillis, requestCount, rows, seen, sess, stepUp, tapTransactions,
   userIdByEmail, userRow, type Res, type Shared,
 } from "./stage2.helpers.ts";
@@ -69,7 +69,7 @@ function routeTable(app: App): string[] {
     if (!m) continue;
     path.length = m[1].length / 4 - 1;
     path.push(m[2]);
-    for (const method of (m[3] ?? "").split(", ")) if (method && method !== "HEAD") out.push(`${method} ${path.join("")}`);
+    for (const method of ((m[3] as string | undefined) ?? "").split(", ")) if (method && method !== "HEAD") out.push(`${method} ${path.join("")}`);
   }
   return out.sort();
 }
@@ -179,7 +179,7 @@ test("M-2: every route refuses an enroll_only session unless it has opted in", a
   for (const [route, how] of Object.entries(FULL_ONLY)) {
     const res = await as(A, s, route, how.payload);
     assert.equal(res.statusCode, 403, `${route}: ${res.body}`);
-    assert.equal(res.json().error.code, "mfa_enrollment_required", route);
+    assert.equal(res.json<ApiError>().error.code, "mfa_enrollment_required", route);
   }
   // And none of those refused requests did anything.
   assert.deepEqual(await rows(org.tenantId, "SELECT 1 FROM invitations WHERE tenant_id = $1", [org.tenantId]), []);
@@ -200,7 +200,7 @@ test("L-5: every response carries Cache-Control: no-store, on every route and fo
   const statuses = new Set<number>();
   const noStore = (res: Res, what: string): void => {
     statuses.add(res.statusCode);
-    assert.equal(res.headers["cache-control"], "no-store", `${what} was answered ${res.statusCode} without Cache-Control: no-store`);
+    assert.equal(res.headers["cache-control"], "no-store", `${what} was answered ${String(res.statusCode)} without Cache-Control: no-store`);
   };
   const table = routeTable(A);
 
@@ -251,7 +251,7 @@ test("L-5: every response carries Cache-Control: no-store, on every route and fo
   }
 
   for (const expected of [200, 202, 204, 400, 401, 403, 404, 413, 415, 429, 500]) {
-    assert.ok(statuses.has(expected), `no response with status ${expected} was looked at (saw ${[...statuses].sort().join(", ")})`);
+    assert.ok(statuses.has(expected), `no response with status ${String(expected)} was looked at (saw ${[...statuses].sort().join(", ")})`);
   }
 });
 
@@ -395,7 +395,7 @@ test("L-4: a session cookie chosen by an attacker gains nothing when the victim 
   const issued1 = cookieFrom(res1.headers["set-cookie"], "sid");
   assert.ok(issued1 && issued1 !== planted, "the session token is new, not the one presented");
   assert.equal(await isAlive(A, planted), false, "the planted value is not a session");
-  assert.deepEqual(await pool.query("SELECT 1 FROM auth_session_lookup($1)", [hashToken(planted)]).then((r) => r.rows), []);
+  assert.deepEqual(await pool.query<Record<string, unknown>>("SELECT 1 FROM auth_session_lookup($1)", [hashToken(planted)]).then((r) => r.rows), []);
 
   // 2. The attacker's own, valid session cookie, planted the same way.
   const attacker = await loginSession(A, org.slug, "attacker@l4-org.test", ALT_PW);
@@ -422,7 +422,7 @@ test("L-9: the connection pool is used directly only by the helpers that README 
     const text = await readFile(path.join(src, f), "utf8");
     // Every statement sent on the pool itself, and every connection taken from it.
     for (const m of text.matchAll(/\bpool\s*\.\s*(query|connect)\s*(?:<[^>]*>)?\(\s*(?:"([^"]*)")?/g)) {
-      direct.push(`${f}: ${m[1]}${m[2] === undefined ? "" : ` ${m[2]}`}`);
+      direct.push(`${f}: ${m[1]}${(m[2] as string | undefined) === undefined ? "" : ` ${m[2]}`}`);
     }
     // Only one file may hold the database driver itself; the others import its types.
     if (/^import\s+(?!type\b)[^;]*from\s+"pg"/m.test(text) || /require\(\s*"pg"\s*\)/.test(text)) driver.push(f);
@@ -482,7 +482,7 @@ test("M-3: with the logger on, every endpoint succeeds at least once, and no sec
   assert.equal((await invite(A, owner, "dropped@tour-org.test", "member")).statusCode, 201);
   const listed = await A.inject({ method: "GET", url: "/invitations", headers: sess(owner, false) });
   assert.equal(listed.statusCode, 200);
-  const dropped = (listed.json().invitations as Array<{ id: string; email: string }>).find((i) => i.email === "dropped@tour-org.test")!;
+  const dropped = must(listed.json<{ invitations: Array<{ id: string; email: string }> }>().invitations.find((i) => i.email === "dropped@tour-org.test"));
   assert.equal((await A.inject({ method: "DELETE", url: `/invitations/${dropped.id}`, headers: sess(owner, false) })).statusCode, 204);
   advance(601);
   expectError(await invite(A, owner, "admin@tour-org.test", "admin"), 403, "password_required");
@@ -496,10 +496,10 @@ test("M-3: with the logger on, every endpoint succeeds at least once, and no sec
   expectError(await A.inject({ method: "POST", url: "/me/mfa/totp/start", headers: sess(owner, false) }), 403, "password_required");
   const start = await A.inject({ method: "POST", url: "/me/mfa/totp/start", headers: sess(owner), payload: { current_password: org.ownerPassword } });
   assert.equal(start.statusCode, 200, start.body);
-  const secret = start.json().secret as string;
+  const secret = start.json<TotpStart>().secret;
   const confirm = await A.inject({ method: "POST", url: "/me/mfa/totp/confirm", headers: sess(owner), payload: { code: freshCode(secret) } });
   assert.equal(confirm.statusCode, 200, confirm.body);
-  owner = await whoAmI(A, cookieFrom(confirm.headers["set-cookie"], "sid")!);
+  owner = await whoAmI(A, must(cookieFrom(confirm.headers["set-cookie"], "sid")));
   assert.equal((await A.inject({ method: "GET", url: "/me/mfa", headers: sess(owner, false) })).statusCode, 200);
   assert.equal((await stepUp(A, owner, freshCode(secret))).statusCode, 200); // POST /auth/step-up
   assert.equal((await A.inject({ method: "POST", url: "/me/mfa/recovery-codes/regenerate", headers: sess(owner, false) })).statusCode, 200);
@@ -515,14 +515,14 @@ test("M-3: with the logger on, every endpoint succeeds at least once, and no sec
   await rows(org.tenantId, "UPDATE users SET password_reset_required_at = $3, second_factor_failures = 10, second_factor_blocks = 3 WHERE tenant_id = $1 AND id = $2",
     [org.tenantId, adminFactor.session.userId, clock()]);
   assert.equal((await A.inject({ method: "POST", url: `/users/${adminFactor.session.userId}/unlock`, headers: sess(owner, false) })).statusCode, 204);
-  const unlockToken = sentA.findLast((m) => m.kind === "password_reset" && m.to === "admin@tour-org.test")!.token!;
+  const unlockToken = must(must(sentA.findLast((m) => m.kind === "password_reset" && m.to === "admin@tour-org.test")).token);
   assert.equal((await A.inject({ method: "POST", url: `/t/${org.slug}/auth/password/reset`, headers: json, payload: { token: unlockToken, password: UNLOCK_PW } })).statusCode, 200);
 
   // Password: change it, forget it, reset it. Then the two-step login.
   const changed = await A.inject({ method: "POST", url: "/me/password", headers: sess(owner), payload: { current_password: org.ownerPassword, new_password: NEW_PW } });
   assert.equal(changed.statusCode, 200, changed.body);
   assert.equal((await A.inject({ method: "POST", url: `/t/${org.slug}/auth/password/forgot`, headers: json, payload: { email: org.ownerEmail } })).statusCode, 202);
-  const resetToken = sentA.findLast((m) => m.kind === "password_reset" && m.to === org.ownerEmail)!.token!;
+  const resetToken = must(must(sentA.findLast((m) => m.kind === "password_reset" && m.to === org.ownerEmail)).token);
   assert.equal((await A.inject({ method: "POST", url: `/t/${org.slug}/auth/password/reset`, headers: json, payload: { token: resetToken, password: THIRD_PW } })).statusCode, 200);
   owner = await mfaLogin(A, org.slug, org.ownerEmail, THIRD_PW, secret); // POST /t/:slug/auth/mfa/verify
 
@@ -556,7 +556,7 @@ test("M-3: with the logger on, every endpoint succeeds at least once, and no sec
   const logs = capturedLogs();
   assert.equal(logs.split("\n").filter((l) => l.includes('"msg":"request completed"')).length, requestCount(),
     "the log capture holds one 'request completed' line for every request of the run");
-  assert.ok(requestCount() > 150, `only ${requestCount()} requests were made`);
+  assert.ok(requestCount() > 150, `only ${String(requestCount())} requests were made`);
   for (const marker of ['"msg":"incoming request"', '"event":"audit.write_failed"', '"msg":"unhandled request error"', '"event":"config.warning"']) {
     assert.ok(logs.includes(marker), `the captured log should contain ${marker}`);
   }
@@ -579,7 +579,7 @@ test("M-3: with the logger on, every endpoint succeeds at least once, and no sec
     for (const form of [k.toString("base64"), k.toString("base64url"), k.toString("hex")]) secrets.set(form, "key");
   }
   secrets.delete("");
-  for (const [kind, set] of Object.entries(seen)) assert.ok(set.size >= 3, `the record of ${kind} is too small to mean anything (${set.size})`);
+  for (const [kind, set] of Object.entries(seen)) assert.ok(set.size >= 3, `the record of ${kind} is too small to mean anything (${String(set.size)})`);
   for (const pw of [WRONG_PW, ALT_PW, NEW_PW, THIRD_PW, org.ownerPassword]) assert.ok(seen.passwords.has(pw));
 
   const STANDALONE_SIX_DIGITS = /(?<![0-9A-Za-z.])\d{6}(?![0-9A-Za-z])/g;
@@ -602,7 +602,7 @@ test("M-3: with the logger on, every endpoint succeeds at least once, and no sec
       auditRows++;
     }
   }
-  assert.ok(tenants.length >= 10 && auditRows >= 80, `expected the audit log of a whole run, found ${auditRows} rows in ${tenants.length} organisations`);
+  assert.ok(tenants.length >= 10 && auditRows >= 80, `expected the audit log of a whole run, found ${String(auditRows)} rows in ${String(tenants.length)} organisations`);
   for (const action of ["tenant.created", "user.invited", "user.invitation.cancelled", "user.activated", "auth.login.success", "auth.login.failure",
     "auth.logout", "session.revoked", "auth.password.confirm", "auth.password.required", "owner.recover"]) {
     assert.ok(auditText.includes(`"action":"${action}"`), `no ${action} event was written in this run`);

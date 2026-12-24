@@ -8,7 +8,7 @@ import net from "node:net";
 import { pool } from "../src/db/tenant-db.ts";
 import { messages } from "../src/email/mailer.ts";
 import { createDummyHash, loadBlocklist } from "../src/security/passwords.ts";
-import { addUser, json, login, ORIGIN, testConfig, type App, type SentMail, type Signed } from "./helpers.ts";
+import { addUser, json, login, must, ORIGIN, testConfig, type App, type MeBody, type SentMail, type Signed } from "./helpers.ts";
 import {
   advance, auditOf, clock, closeApps, colleague, countAudit, expectError, makeApp, mfaLogin, orgWithEnrolledOwner, passwordStep, rows,
   sess, verify, wrongCode, type Person, type Shared,
@@ -55,8 +55,8 @@ test("r4-1: a client that closes the connection before the answer still causes t
   await new Promise<void>((resolve, reject) => {
     const sock = net.connect(port, "127.0.0.1", () => {
       sock.write(
-        `POST /t/${org.slug}/auth/mfa/verify HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\nOrigin: ${ORIGIN}\r\n` +
-        `Content-Type: application/json\r\nCookie: mfa=${ch}\r\nContent-Length: ${Buffer.byteLength(body)}\r\n\r\n${body}`,
+        `POST /t/${org.slug}/auth/mfa/verify HTTP/1.1\r\nHost: 127.0.0.1:${String(port)}\r\nOrigin: ${ORIGIN}\r\n` +
+        `Content-Type: application/json\r\nCookie: mfa=${ch}\r\nContent-Length: ${String(Buffer.byteLength(body))}\r\n\r\n${body}`,
         () => { sock.destroy(); },
       );
     });
@@ -151,7 +151,7 @@ test("m-5: the client address, scheme and host come from forwarded headers only 
   const run = async (slug: string, env: Record<string, string>) => {
     const { app, sent } = await makeApp(shared, env);
     const seenBy: { ip: string; protocol: string; host: string }[] = [];
-    app.addHook("onRequest", async (req) => { seenBy.push({ ip: req.ip, protocol: req.protocol, host: req.host }); });
+    app.addHook("onRequest", (req) => { seenBy.push({ ip: req.ip, protocol: req.protocol, host: req.host }); return Promise.resolve(); });
     const { org, owner } = await orgWithEnrolledOwner(app, sent, slug);
     /** One failed sign-in from `peer`; what the app took the request to be, and the address it wrote to the audit log. */
     const from = async (peer: string, headers: Record<string, string>) => {
@@ -163,7 +163,7 @@ test("m-5: the client address, scheme and host come from forwarded headers only 
       assert.equal(res.statusCode, 401, res.body);
       const audited = (await rows<{ ip: string }>(org.tenantId,
         "SELECT host(ip) AS ip FROM audit_events WHERE tenant_id = $1 AND action = 'auth.login.failure' ORDER BY chain_seq DESC LIMIT 1", [org.tenantId]))[0].ip;
-      return { ...seenBy.at(-1)!, audited };
+      return { ...must(seenBy.at(-1)), audited };
     };
     return from;
   };
@@ -230,8 +230,8 @@ test("r4-2: a block is emailed only to active people who may unlock that account
   await twoBlocksBehind(org.tenantId, owner.userId);
   await wrongCodes(A, org.slug, owner, 10);
   assert.deepEqual(told(owner), emails(owner2));
-  assert.deepEqual(sent.filter((m) => m.kind === "account_blocked" && m.to === owner2.email).at(-1)!.args, [owner.email, true]);
-  assert.deepEqual(mailsTo(sent, "password_reset_required", owner.email).at(-1)!.args, [true], "the owner is told to ask someone who can");
+  assert.deepEqual(must(sent.filter((m) => m.kind === "account_blocked" && m.to === owner2.email).at(-1)).args, [owner.email, true]);
+  assert.deepEqual(must(mailsTo(sent, "password_reset_required", owner.email).at(-1)).args, [true], "the owner is told to ask someone who can");
   assert.equal(sent.filter((m) => m.kind === "operator_unlock_required").length, 0, "somebody in the organisation can unlock each of these");
   for (const p of everyone) assert.equal(told(p).includes(p.email), false, "nobody is told about their own account this way");
 
@@ -283,10 +283,10 @@ test("audit: a user with no password is refused cleanly everywhere a password is
   assert.equal(freshFirst.statusCode, 200, freshFirst.body);
   await rows(org.tenantId, "UPDATE users SET password_hash = NULL WHERE tenant_id = $1 AND email IN ($2, $3)",
     [org.tenantId, member.email, "fresh@no-password.test"]);
-  const freshCookie = String(freshFirst.headers["set-cookie"]).match(/sid=([^;]+)/)![1];
+  const freshCookie = must(String(freshFirst.headers["set-cookie"]).match(/sid=([^;]+)/))[1];
   const me = await A.inject({ method: "GET", url: "/me", headers: { cookie: `sid=${freshCookie}` } });
   assert.equal(me.statusCode, 200, me.body);
-  const freshS = { cookie: freshCookie, csrf: me.json().csrf_token as string };
+  const freshS = { cookie: freshCookie, csrf: me.json<MeBody>().csrf_token };
 
   // Sign-in: the one generic answer, whatever is typed.
   for (const pw of [member.password, "anything at all 1!", "x"]) {

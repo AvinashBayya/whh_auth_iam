@@ -19,7 +19,7 @@ import { runKeysCommand } from "../src/cli/keys.ts";
 import { buildApp } from "../src/app.ts";
 import { pool } from "../src/db/tenant-db.ts";
 import { createDummyHash, loadBlocklist } from "../src/security/passwords.ts";
-import { createOrg, loginSession, makeTestEnv, testConfig, whoAmI, type Org } from "./helpers.ts";
+import { createOrg, loginSession, makeTestEnv, must, testConfig, whoAmI, type Org } from "./helpers.ts";
 import { closeApps, makeApp, sess, type Shared } from "./stage2.helpers.ts";
 import { Browser, Jar, readIdToken, tokensFor, type Client } from "./stage3.browser.ts";
 
@@ -108,7 +108,7 @@ let cfg: AppConfig;
 let env: Record<string, string>;
 let shared: Shared;
 let service: Awaited<ReturnType<typeof makeApp>> | undefined;
-let demo: Awaited<ReturnType<typeof startDemo>>;
+let demo: Awaited<ReturnType<typeof startDemo>> | undefined;
 let demoUrl: string;
 let secret: string;
 let org: Org;
@@ -125,7 +125,7 @@ async function startService(): Promise<void> {
 before(async () => {
   await owner.connect();
   S = await freePort();
-  ISSUER = `http://127.0.0.1:${S}`;
+  ISSUER = `http://127.0.0.1:${String(S)}`;
   env = { APP_ORIGIN: ISSUER, PORT: String(S), MIGRATION_DATABASE_URL: ownerUrl.toString() };
   cfg = testConfig(env);
   shared = { blocklist: loadBlocklist(), dummyHash: await createDummyHash(cfg.argon2) };
@@ -134,7 +134,7 @@ before(async () => {
 
   // The operator registers the product with its two addresses, then starts it with its secret.
   const D = await freePort();
-  demoUrl = `http://127.0.0.1:${D}`;
+  demoUrl = `http://127.0.0.1:${String(D)}`;
   const lines = await runAppCommand(["create", "--key", DEMO, "--name", "Demo product", "--type", "web",
     "--redirect-uri", `${demoUrl}/callback`, "--post-logout-uri", `${demoUrl}/signed-out`], cfg);
   secret = /: ([A-Za-z0-9_-]{43})$/.exec(lines.find((l) => /secret/i.test(l)) ?? "")?.[1] ?? "";
@@ -144,7 +144,7 @@ before(async () => {
 
   // An organisation that has the product, whose owner holds the role "viewer" in it, given
   // through the tenant API as an organisation's administrator gives it.
-  org = await createOrg(service!.app, service!.sent, { slug: "demo-org", password: PASSWORD, mfaRequired: false });
+  org = await createOrg(must(service).app, must(service).sent, { slug: "demo-org", password: PASSWORD, mfaRequired: false });
   await runAppCommand(["enable", "--slug", org.slug, "--app", DEMO], cfg);
   await setRoles(["viewer"]);
 });
@@ -157,9 +157,9 @@ after(async () => {
 });
 
 async function setRoles(roles: string[]): Promise<void> {
-  const s = await loginSession(service!.app, org.slug, org.ownerEmail, PASSWORD);
+  const s = await loginSession(must(service).app, org.slug, org.ownerEmail, PASSWORD);
   const appId = (await owner.query<{ id: string }>("SELECT id FROM applications WHERE key = $1", [DEMO])).rows[0].id;
-  const res = await service!.app.inject({
+  const res = await must(service).app.inject({
     method: "PUT", url: `/users/${s.userId}/applications/${appId}/roles`, headers: sess(s), payload: { roles, current_password: PASSWORD },
   });
   assert.equal(res.statusCode, 200, res.body);
@@ -196,7 +196,7 @@ test("2. the demo product completes the code flow; signature, issuer, audience, 
   assert.equal(page.url, `${demoUrl}/`);
   assert.equal(title(page), "Signed in", page.body);
   const c = claimsOf(page);
-  const me = await whoAmI(service!.app, b.jar.get(cfg.session.cookieName)!);
+  const me = await whoAmI(must(service).app, must(b.jar.get(cfg.session.cookieName)));
   assert.equal(c.iss, ISSUER);
   assert.equal(c.aud, DEMO);
   assert.equal(c.nonce, authorize.searchParams.get("nonce"));
@@ -236,14 +236,14 @@ test("2. the demo product completes the code flow; signature, issuer, audience, 
   for (const v of variants) {
     const port = await freePort();
     // The same registered product, at another address: register it for this check.
-    await runAppCommand(["update", "--app", DEMO, "--redirect-uri", `${demoUrl}/callback`, "--redirect-uri", `http://127.0.0.1:${port}/callback`,
+    await runAppCommand(["update", "--app", DEMO, "--redirect-uri", `${demoUrl}/callback`, "--redirect-uri", `http://127.0.0.1:${String(port)}/callback`,
       "--post-logout-uri", `${demoUrl}/signed-out`], cfg);
-    const other = await startDemo({ issuer: ISSUER, clientId: DEMO, clientSecret: secret, baseUrl: `http://127.0.0.1:${port}`, port, ...v.opts });
+    const other = await startDemo({ issuer: ISSUER, clientId: DEMO, clientSecret: secret, baseUrl: `http://127.0.0.1:${String(port)}`, port, ...v.opts });
     try {
       const ob = new HttpBrowser();
-      const start = await ob.send("GET", `http://127.0.0.1:${port}/login`);
+      const start = await ob.send("GET", `http://127.0.0.1:${String(port)}/login`);
       const login = await ob.go("GET", String(start.headers.location));
-      const uid = /\/interaction\/([A-Za-z0-9_-]+)$/.exec(new URL(login.url).pathname)![1];
+      const uid = must(/\/interaction\/([A-Za-z0-9_-]+)$/.exec(new URL(login.url).pathname))[1];
       const refused = await ob.go("POST", `${ISSUER}/interaction/${uid}/login`, { csrf: field(login, "csrf"), org: org.slug, email: org.ownerEmail, password: PASSWORD });
       assert.equal(refused.status, 400, v.name);
       assert.equal(title(refused), "Sign-in failed", v.name);
@@ -296,12 +296,12 @@ test("the demo product refreshes (new roles show) and signs out (the service's s
   assert.equal(new URL(ask.url).origin, ISSUER);
   assert.equal(title(ask), "Sign out");
   assert.match(ask.body, /Sign out of Demo product\?/);
-  const sid = b.jar.get(cfg.session.cookieName)!;
+  const sid = must(b.jar.get(cfg.session.cookieName));
   const done = await b.go("POST", `${ISSUER}/oidc/session/end/confirm`, { xsrf: field(ask, "xsrf"), logout: "yes" });
   assert.equal(done.url.split("?")[0], `${demoUrl}/signed-out`);
   assert.equal(title(done), "Signed out");
   assert.match(done.body, /You are signed out\./, "the state came back");
-  assert.equal((await service!.app.inject({ method: "GET", url: "/me", headers: { cookie: `${cfg.session.cookieName}=${sid}` } })).statusCode, 401);
+  assert.equal((await must(service).app.inject({ method: "GET", url: "/me", headers: { cookie: `${cfg.session.cookieName}=${sid}` } })).statusCode, 401);
   assert.equal(title(await b.go("GET", `${demoUrl}/`)), "Demo product", "signed out of the product");
   // Signing in again needs the password again.
   const next = await b.send("GET", `${demoUrl}/login`);
@@ -318,8 +318,8 @@ test("24. after iam keys rotate, new tokens use the new key, old tokens still ve
 
   // Before: an ID token from the active key, and a product signed in with a refresh token.
   const [active, next] = await keys();
-  const old = await tokensFor(service!.app, ISSUER, client, await new Browser(service!.app, ISSUER).signIn(client, who));
-  assert.equal((await readIdToken(service!.app, ISSUER, old.id_token)).kid, active.kid);
+  const old = await tokensFor(must(service).app, ISSUER, client, await new Browser(must(service).app, ISSUER).signIn(client, who));
+  assert.equal((await readIdToken(must(service).app, ISSUER, old.id_token)).kid, active.kid);
   const b = new HttpBrowser();
   const { page } = await signIn(b, "/login?offline=1");
   assert.equal(shown(page, "refresh_token"), "yes");
@@ -333,9 +333,9 @@ test("24. after iam keys rotate, new tokens use the new key, old tokens still ve
   await startService();
 
   // New tokens use the new key; the old ID token still verifies against the published keys.
-  const fresh = await tokensFor(service!.app, ISSUER, client, await new Browser(service!.app, ISSUER).signIn(client, who));
-  assert.equal((await readIdToken(service!.app, ISSUER, fresh.id_token)).kid, next.kid);
-  assert.equal((await readIdToken(service!.app, ISSUER, old.id_token)).kid, active.kid, "the old token still verifies");
+  const fresh = await tokensFor(must(service).app, ISSUER, client, await new Browser(must(service).app, ISSUER).signIn(client, who));
+  assert.equal((await readIdToken(must(service).app, ISSUER, fresh.id_token)).kid, next.kid);
+  assert.equal((await readIdToken(must(service).app, ISSUER, old.id_token)).kid, active.kid, "the old token still verifies");
   // The product's refresh token from before the rotation still works, and the product validates
   // the new ID token, signed with the new key.
   const refreshed = await b.go("POST", `${demoUrl}/refresh`, { csrf: field(page, "csrf") });
@@ -349,7 +349,7 @@ test("24. after iam keys rotate, new tokens use the new key, old tokens still ve
   // publishes it.
   await owner.query("UPDATE signing_keys SET published_until = now() - interval '1 second' WHERE state = 'retired'");
   await startService();
-  const jwks = (await service!.app.inject({ method: "GET", url: "/oidc/jwks", headers: { host: new URL(ISSUER).host } })).json() as { keys: Array<{ kid: string }> };
+  const jwks = (await must(service).app.inject({ method: "GET", url: "/oidc/jwks", headers: { host: new URL(ISSUER).host } })).json<{ keys: Array<{ kid: string }> }>();
   assert.ok(!jwks.keys.some((k) => k.kid === active.kid));
 
   // No active key: the protocol answers 503, and the server refuses to start. (Put back afterwards.)

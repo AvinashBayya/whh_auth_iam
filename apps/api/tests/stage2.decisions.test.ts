@@ -12,8 +12,8 @@ import { runRecoverOwner } from "../src/cli/recover-owner.ts";
 import { pool } from "../src/db/tenant-db.ts";
 import { createDummyHash, loadBlocklist } from "../src/security/passwords.ts";
 import {
-  addUser, ALT_PW, cookieFrom, createOrg, json, login, loginSession, setMfaRequired, testConfig, whoAmI, type App,
-  type SentMail, type Signed,
+  addUser, must, ALT_PW, cookieFrom, createOrg, json, login, loginSession, setMfaRequired, testConfig, whoAmI, type App,
+  type SentMail, type SessionAnswer, type Signed, type TotpStart,
 } from "./helpers.ts";
 import {
   advance, auditOf, clock, closeApps, colleague, countAudit, enroll, expectError, factorSnapshot, freshCode, hasAudit,
@@ -173,7 +173,7 @@ test("finding 2b: after the tenth wrong code even the right code is refused, on 
   await resetByEmail(A, sentA, org.slug, member.email, NEW_PW);
   const back = await login(A, org.slug, member.email, NEW_PW);
   assert.equal(back.statusCode, 200, back.body);
-  assert.equal(back.json().session.scope, "enroll_only");
+  assert.equal(back.json<SessionAnswer>().session.scope, "enroll_only");
 });
 
 test("finding 2c: a correct password does not clear the count while the second factor is pending; a completed login does", { timeout: 120_000 }, async () => {
@@ -263,7 +263,7 @@ test("finding 4a: a first enrollment on a session whose password check is more t
   const ok = await startTotp(A, s, org.ownerPassword);
   assert.equal(ok.statusCode, 200, ok.body);
   assert.equal((await userRow(org.tenantId, s.userId)).failed_login_count, 0);
-  const confirmed = await confirmTotp(A, s, freshCode(ok.json().secret as string));
+  const confirmed = await confirmTotp(A, s, freshCode(ok.json<TotpStart>().secret));
   assert.equal(confirmed.statusCode, 200, confirmed.body);
   assert.equal((await factorSnapshot(org.tenantId, s.userId)).enr.length, 1);
 });
@@ -298,10 +298,10 @@ test("finding 4c: changing the password is a fresh check and survives the rotati
   // The password change verifies the current password, then rotates the session.
   const changed = await changePassword(A, s, org.ownerPassword, NEW_PW);
   assert.equal(changed.statusCode, 200, changed.body);
-  const rotated = await whoAmI(A, cookieFrom(changed.headers["set-cookie"], "sid")!);
+  const rotated = await whoAmI(A, must(cookieFrom(changed.headers["set-cookie"], "sid")));
   const start = await startTotp(A, rotated);
   assert.equal(start.statusCode, 200, start.body);
-  const secret = start.json().secret as string;
+  const secret = start.json<TotpStart>().secret;
   const confirmed = await confirmTotp(A, rotated, freshCode(secret));
   assert.equal(confirmed.statusCode, 200, confirmed.body);
 
@@ -319,7 +319,7 @@ test("finding 4d: the password asked for at enrollment is a sign-in factor: it l
   const org = await createOrg(L, sent, { slug: "enroll-lock-org", mfaRequired: false });
   const s = await loginSession(L, org.slug, org.ownerEmail, org.ownerPassword);
   advance(601);
-  for (let i = 0; i < 3; i++) expectError(await startTotp(L, s, `wrong-password-number-${i}-xyz`), 401, "invalid_credentials");
+  for (let i = 0; i < 3; i++) expectError(await startTotp(L, s, `wrong-password-number-${String(i)}-xyz`), 401, "invalid_credentials");
   const audit = await auditOf(org.tenantId);
   assert.equal(countAudit(audit, "auth.password.confirm", "failure", "bad_password"), 3);
   assert.equal(countAudit(audit, "auth.lockout", "failure"), 1, "the third wrong password locked the account");
@@ -413,7 +413,7 @@ test("finding 3b: an inviter with no second factor needs a password check on tha
   // The right password: invited, and the session is fresh for ten minutes.
   const ok = await invite(A, s, "late@invite-nomfa.test", "admin", org.ownerPassword);
   assert.equal(ok.statusCode, 201, ok.body);
-  assert.equal("current_password" in ok.json().invitation, false);
+  assert.equal("current_password" in ok.json<{ invitation: object }>().invitation, false);
   assert.ok(hasAudit(await auditOf(org.tenantId), "auth.password.confirm", "success", { action: "user.invited" }));
   advance(600);
   assert.equal((await invite(A, s, "again@invite-nomfa.test", "admin")).statusCode, 201);
@@ -459,7 +459,7 @@ test("finding 8a: after iam recover-owner the old password opens nothing; only t
   expectError(old, 401, "invalid_credentials");
   assert.equal(old.headers["set-cookie"], undefined, "no session and no challenge");
   assert.equal((await userRow(org.tenantId, owner.userId)).password_hash, null);
-  const event = (await auditOf(org.tenantId)).find((r) => r.action === "owner.recover")!;
+  const event = must((await auditOf(org.tenantId)).find((r) => r.action === "owner.recover"));
   assert.equal(event.metadata.password_cleared, true);
   assert.equal(JSON.stringify(event).includes(tokenOf(first.resetLink)), false);
 

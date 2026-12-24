@@ -10,7 +10,7 @@ import { runAppCommand } from "../src/cli/applications.ts";
 import { runKeysCommand } from "../src/cli/keys.ts";
 import { pool } from "../src/db/tenant-db.ts";
 import { createDummyHash, loadBlocklist } from "../src/security/passwords.ts";
-import { cookieFrom, createOrg, login as loginJson, loginSession, ORIGIN, testConfig, type App, type Org, type SentMail } from "./helpers.ts";
+import { cookieFrom, createOrg, login as loginJson, loginSession, must, ORIGIN, testConfig, type App, type MeBody, type Org, type SentMail } from "./helpers.ts";
 import {
   auditOf, closeApps, countAudit, freshCode, hasAudit, makeApp, orgWithEnrolledOwner, rows, userIdByEmail, wrongCode,
   type Person, type Res, type Shared,
@@ -78,7 +78,7 @@ class Jar {
   private readonly cookies = new Map<string, { name: string; value: string; path: string }>();
   take(res: Res): void {
     const sc = res.headers["set-cookie"];
-    for (const line of Array.isArray(sc) ? sc : sc ? [String(sc)] : []) {
+    for (const line of Array.isArray(sc) ? sc : sc ? [sc] : []) {
       const [pair, ...attrs] = line.split(";").map((s) => s.trim());
       const name = pair.slice(0, pair.indexOf("="));
       const value = pair.slice(pair.indexOf("=") + 1);
@@ -488,10 +488,10 @@ test("pages: no usable session, a lock, or a service logout: the sign-in page, a
   codeFrom(await get(A, jar, authUrl(WEB, { prompt: "none" })), WEB);
 
   // Signing out of the service ends single sign-on.
-  const sid = jar.get("sid")!;
+  const sid = must(jar.get("sid"));
   const me = await A.inject({ method: "GET", url: "/me", headers: { cookie: `sid=${sid}` } });
   const out = await A.inject({ method: "POST", url: "/auth/logout",
-    headers: { origin: ORIGIN, cookie: `sid=${sid}`, "x-csrf-token": me.json().csrf_token } });
+    headers: { origin: ORIGIN, cookie: `sid=${sid}`, "x-csrf-token": me.json<MeBody>().csrf_token } });
   assert.equal(out.statusCode, 204, out.body);
   errorTo(await get(A, jar, authUrl(WEB, { prompt: "none" })), WEB, "login_required");
   const after = await startInteraction(A, jar, WEB);

@@ -25,7 +25,7 @@ const fails = (env: Record<string, string | undefined>, needle: string): ConfigE
   try {
     loadConfig(env);
   } catch (e) {
-    assert.ok(e instanceof ConfigError, "expected ConfigError, got " + e);
+    assert.ok(e instanceof ConfigError, "expected ConfigError, got " + String(e));
     assert.ok(e.problems.some((p) => p.includes(needle)), `expected a problem containing "${needle}", got:\n${e.message}`);
     return e;
   }

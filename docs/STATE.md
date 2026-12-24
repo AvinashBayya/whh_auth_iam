@@ -15,9 +15,9 @@ Last updated: 2026-12-23, Claude Opus 5.5 in Claude Code (VS Code extension).
 | Brief | `docs/stage-4a-prompt.md` (the owner's file; untracked, never committed, like `docs/prompts/`) |
 | Phase | 0 (baseline, Stage 3 fixes, CI checks). Report to the owner before Phase 1 |
 | Branch | `stage-4a`, from `main` at `f0ff5c3` |
-| Last commit | The commit that adds this version: "lint(tests): node:test's test() and hooks may float; ESLint's own fixes". Before it: `7eb66f6` (F2) |
-| Pushed? | `7eb66f6` pushed. This commit: not yet |
-| Tests on last commit | Run on this commit's tree: `npm test` exit 0; `npm run test:db:coverage` 239/239 pass, lines 96.96%, branches 88.43% (gate 96.23 / 86.64); the superuser run 239/239; SQL tests all pass; `tsc` and ESLint (service code) clean. Before the lint work, the same suites on `7eb66f6`: the same counts |
+| Last commit | The commit that adds this version: "lint(tests): part B, the rest by hand". Before it: `3d126b9` (lint part A) |
+| Pushed? | `3d126b9` pushed. This commit: not yet |
+| Tests on last commit | Run on this commit's tree: `npm test` exit 0; `npm run test:db:coverage` 239/239 pass, lines 96.96%, branches 88.43% (gate 96.23 / 86.64); the superuser run 239/239 (a first superuser run failed H-1 in `stage1.audit.test.ts` because Windows went into standby at 10:03:24 and woke at 10:09:49, so the test's 20-second timer fired on waking; run again in full, it passed); SQL tests all pass; `tsc` clean; `npx eslint .` clean over all code, tests included. Before part B, the same suites on `3d126b9`: the same counts |
 
 ## Phase 0 baseline (21-22 December 2026)
 
@@ -54,7 +54,7 @@ and 51318715321 (`56f926b`): success (conclusion only).
 | 3 | F5 (Low): hosted/production refuses a superuser, table-owning or BYPASSRLS runtime role | Done, `a555a7b` (decision 114) |
 | 4 | CI checks: gitleaks and OSV-Scanner | In CI (decision 116), green in CI 50998940197: no leaks; OSV nothing High or Critical. OSV's deprecated `--output` flag replaced by `--output-file` in `047d6b3` |
 | 4 | CI checks: c8 | In CI (decision 117): baseline lines 96.73%, branches 87.64%. Gate from this commit (owner, B-9; decision 119): fails below 96.23% / 86.64%. CI 51268146648 measured 97.2% / 87.87% |
-| 4 | CI checks: ESLint (strict type-checked), knip | Service code, `packages/core`, demo and scripts clean in `047d6b3` and checked in CI (step "Code rules"; decision 118). Test files (approval 7), in separate commits with both suites before and after, no assertion value or text changed: (A) this commit, the node:test exception (`test()`, `describe()` and their hooks only, test files only) and ESLint's own fixes, 1,214 findings to 559; (B) next, the rest by hand; then the six unused test-helper exports; then ESLint and knip as CI steps over all code (closes B-8) |
+| 4 | CI checks: ESLint (strict type-checked), knip | Service code, `packages/core`, demo and scripts clean in `047d6b3` and checked in CI (step "Code rules"; decision 118). Test files (approval 7), in separate commits with both suites before and after, no assertion value or text changed: (A) `3d126b9`, the node:test exception (`test()`, `describe()` and their hooks only, test files only) and ESLint's own fixes, 1,214 findings to 559; (B) this commit, the rest by hand, 559 to 0 (`npx eslint .` clean over all code): `x!` becomes `must(x)` (helpers.ts: fails with an assertion error where `!` failed with a TypeError), answers typed with `.json<T>()` and named answer types in helpers.ts, `String()` around numbers in messages, unused names removed, and five per-line exceptions, each with its reason (three `no-unnecessary-condition` where another callback changes a variable, one `unbound-method`, one `no-confusing-void-expression`); every scripted change checked by script, the rest read line by line; next, the six unused test-helper exports; then ESLint and knip as CI steps over all code (closes B-8) |
 | 4 | CI checks: Semgrep CE, Playwright (Chromium, Firefox) | Approved by the owner (approvals 8 and 9); not yet built |
 | 5 | `docs/STAGE-4A-AUDIT.md` | Done, `39fb4f1` |
 
@@ -68,8 +68,9 @@ the report before Phase 1. Do not start Phase 1 before the owner answers that re
 ## Uncommitted work
 
 None in the tree after this commit. `docs/prompts/` and `docs/stage-4a-prompt.md` are the owner's
-and are never committed. F3 is committed (decision 120); its recovered commands stay outside the
-repository until Phase 0 is reported. F1 is `8191466`, F2 `7eb66f6`.
+and are never committed. Nothing is kept only in a temporary folder (the owner's working rule):
+F3 is committed (`984a10e`, decision 120), and the scratchpad copy it was rebuilt from is no
+longer needed. F1 is `8191466`, F2 `7eb66f6`.
 
 ## Waiting for the owner
 

@@ -14,6 +14,38 @@ export const THIRD_PW = "a-third-rather-long-passphrase-7";
 
 export type App = Awaited<ReturnType<typeof buildApp>>;
 
+/** The service's error answer (stage 1 contract, errors), as the tests read it. */
+export type ApiError = { error: { code: string; fields?: Record<string, unknown> } };
+/** The sign-in library's error answer (RFC 6749 section 5.2), as the tests read it. */
+export type OAuthError = { error: string; error_description?: string };
+/** GET /me (stage 1 contract), as the tests read it. */
+export type MeBody = {
+  user: { id: string; email: string; role: string; status: string };
+  tenant: { id: string; slug: string; name: string };
+  session: {
+    id: string; scope: string; auth_time: string; idle_expires_at: string; absolute_expires_at: string;
+    mfa_verified_at: string | null;
+  };
+  csrf_token: string;
+};
+/** Stage 2 answers (stage 2 contract), as the tests read them. */
+export type TotpStart = { secret: string; otpauth_uri: string; expires_at: string };
+export type MfaStatus = { totp: { enrolled: boolean; confirmed_at: string | null; pending: boolean }; recovery_codes_remaining: number };
+export type RecoveryCodes = { recovery_codes: string[] };
+/** A sign-in, enrollment or password change that made a session. */
+export type SessionAnswer = {
+  status: string; session: { scope: string; idle_expires_at: string; absolute_expires_at: string }; recovery_codes_remaining?: number;
+};
+
+/**
+ * A value the test cannot go on without. Missing, it fails the test with an assertion error where
+ * a non-null assertion (`!`) would have failed it with a TypeError (Stage 4a, test-file lint).
+ */
+export function must<T>(value: T | null | undefined): T {
+  assert.ok(value !== undefined && value !== null, "a value the test needs is missing");
+  return value;
+}
+
 // One set of keys per test process, so an app rebuilt with different settings can still read rows
 // written by an earlier app in the same test.
 const key = () => randomBytes(32).toString("base64");
@@ -57,7 +89,7 @@ export function makeMemoryMailer(): { mailer: Mailer; sent: SentMail[] } {
   const mailer = new Proxy({}, {
     get(_t, prop: string | symbol) {
       if (typeof prop !== "string" || !prop.startsWith("send")) return undefined;
-      return async (...args: unknown[]) => { sent.push(recordMail(prop, args)); };
+      return (...args: unknown[]) => { sent.push(recordMail(prop, args)); return Promise.resolve(); };
     },
   }) as Mailer;
   return { mailer, sent };
@@ -95,7 +127,7 @@ export type Signed = { cookie: string; csrf: string; userId: string; sessionId: 
 export async function whoAmI(app: App, cookie: string): Promise<Signed> {
   const me = await app.inject({ method: "GET", url: "/me", headers: { cookie: `sid=${cookie}` } });
   assert.equal(me.statusCode, 200, me.body);
-  const b = me.json();
+  const b = me.json<MeBody>();
   return { cookie, csrf: b.csrf_token, userId: b.user.id, sessionId: b.session.id, scope: b.session.scope };
 }
 
@@ -134,7 +166,7 @@ export async function login(app: App, slug: string, email: string, password: str
 export async function loginSession(app: App, slug: string, email: string, password: string): Promise<Signed> {
   const res = await login(app, slug, email, password);
   assert.equal(res.statusCode, 200, res.body);
-  assert.equal(res.json().status, "authenticated", res.body);
+  assert.equal(res.json<{ status: string }>().status, "authenticated", res.body);
   const cookie = cookieFrom(res.headers["set-cookie"], "sid");
   assert.ok(cookie, "session cookie expected");
   return whoAmI(app, cookie);

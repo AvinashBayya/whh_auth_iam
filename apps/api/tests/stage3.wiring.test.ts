@@ -11,7 +11,7 @@ import { buildApp } from "../src/app.ts";
 import { runAppCommand } from "../src/cli/applications.ts";
 import { runKeysCommand } from "../src/cli/keys.ts";
 import { pool } from "../src/db/tenant-db.ts";
-import { makeTestEnv } from "./helpers.ts";
+import { makeTestEnv, type OAuthError } from "./helpers.ts";
 import { LIBRARY_ROUTES, STAGE3_ROUTES } from "./stage3-routes.ts";
 
 const ROOT = path.join(path.dirname(fileURLToPath(import.meta.url)), "..", "..", "..");
@@ -65,7 +65,7 @@ test("without an active signing key every library address answers 503, and the s
     const [method, pattern] = route.split(" ") as ["GET" | "POST" | "OPTIONS", string];
     const res = await app.inject({ method, url: pattern.replace(":uid", "abc"), headers: HOST });
     assert.equal(res.statusCode, 503, route);
-    assert.equal(res.json().error, "temporarily_unavailable", route);
+    assert.equal(res.json<OAuthError>().error, "temporarily_unavailable", route);
     serviceHeaders(res, route);
   }
 
@@ -93,7 +93,7 @@ test("set-up: keys and two applications", async () => {
 
 test("A-1: forwarded headers from an untrusted peer are ignored; from a listed proxy they are believed; the issuer never changes", async () => {
   const forged = { ...HOST, "x-forwarded-proto": "https", "x-forwarded-host": "evil.example", "x-forwarded-for": "203.0.113.9" };
-  const d = (await A.inject({ method: "GET", url: "/.well-known/openid-configuration", headers: forged })).json();
+  const d = (await A.inject({ method: "GET", url: "/.well-known/openid-configuration", headers: forged })).json<Record<string, string>>();
   assert.equal(d.issuer, ISSUER);
   assert.equal(d.token_endpoint, `${ISSUER}/oidc/token`, "the forged scheme and host were not used");
   assert.equal(d.authorization_endpoint, `${ISSUER}/oidc/auth`);
@@ -106,7 +106,7 @@ test("A-1: forwarded headers from an untrusted peer are ignored; from a listed p
   // scheme and host the library builds its addresses from. The issuer is still the setting.
   const behindProxy = await startApp(configWith({ TRUSTED_PROXIES: "127.0.0.1" }));
   const proxied = { "x-forwarded-proto": "https", "x-forwarded-host": "id.example.test", host: "10.0.0.5:3000" };
-  const p = (await behindProxy.inject({ method: "GET", url: "/.well-known/openid-configuration", headers: proxied })).json();
+  const p = (await behindProxy.inject({ method: "GET", url: "/.well-known/openid-configuration", headers: proxied })).json<Record<string, string>>();
   assert.equal(p.issuer, ISSUER);
   assert.equal(p.token_endpoint, "https://id.example.test/oidc/token");
   const secure = await behindProxy.inject({ method: "GET", url: authUrl(), headers: proxied });
@@ -212,7 +212,7 @@ test("2.10: token limits per address and per product, which counts only requests
   assert.equal((await token("192.0.2.7", basic(WEB.key, "wrong-secret"))).statusCode, 401);
   tooMany(await token("192.0.2.7", basic(WEB.key, "wrong-secret")), "900");
   // A 400 from the library is not a failed authentication: three of them pass the limit of 2.
-  for (let i = 0; i < 3; i++) assert.equal((await token("192.0.2.9", undefined, pubBody)).json().error, "invalid_grant");
+  for (let i = 0; i < 3; i++) assert.equal((await token("192.0.2.9", undefined, pubBody)).json<OAuthError>().error, "invalid_grant");
 
   // Per address (3): the fourth request from .9 is refused, whatever the client.
   tooMany(await token("192.0.2.9", undefined, pubBody), "60");
@@ -222,11 +222,11 @@ test("2.10: token limits per address and per product, which counts only requests
   // wrong secrets from .7 did not, and the requests refused before the library were not counted.
   // Five that authenticate, then 429 for it alone.
   for (const ip of ["192.0.2.2", "192.0.2.3", "192.0.2.4", "192.0.2.8", "192.0.2.10"]) {
-    assert.equal((await token(ip, basic(WEB.key, webSecret))).json().error, "invalid_grant");
+    assert.equal((await token(ip, basic(WEB.key, webSecret))).json<OAuthError>().error, "invalid_grant");
   }
   tooMany(await token("192.0.2.11", basic(WEB.key, webSecret)), "60");
   // A public application never authenticates: it has no product limit, only its senders' addresses.
-  assert.equal((await token("192.0.2.5", undefined, pubBody)).json().error, "invalid_grant");
+  assert.equal((await token("192.0.2.5", undefined, pubBody)).json<OAuthError>().error, "invalid_grant");
 });
 
 test("section 4, CORS: discovery and keys for any origin; token and userinfo only for a public application's own origin; never the service's CORS", async () => {

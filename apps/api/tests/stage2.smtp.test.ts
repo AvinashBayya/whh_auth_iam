@@ -24,7 +24,7 @@ import { buildApp } from "../src/app.ts";
 import { pool } from "../src/db/tenant-db.ts";
 import * as mail from "../src/email/mailer.ts";
 import { createDummyHash, loadBlocklist } from "../src/security/passwords.ts";
-import { makeTestEnv, testConfig } from "./helpers.ts";
+import { makeTestEnv, must, testConfig } from "./helpers.ts";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..", "..");
 const SMTP_USER = "mailer-user";
@@ -69,7 +69,7 @@ function selfSignedCertificate(): { key: string; cert: string } {
     publicKey.export({ type: "spki", format: "der" }),
   );
   const certificate = der(0x30, tbs, ecdsaWithSha256, der(0x03, Buffer.from([0x00]), sign("sha256", tbs, privateKey)));
-  const cert = `-----BEGIN CERTIFICATE-----\n${certificate.toString("base64").match(/.{1,64}/g)!.join("\n")}\n-----END CERTIFICATE-----\n`;
+  const cert = `-----BEGIN CERTIFICATE-----\n${must(certificate.toString("base64").match(/.{1,64}/g)).join("\n")}\n-----END CERTIFICATE-----\n`;
   // It is a well-formed certificate, correctly signed with its own key. So when a client turns
   // it down, the reason is that nobody vouches for it, not that it is broken.
   assert.equal(new X509Certificate(cert).verify(publicKey), true);
@@ -234,7 +234,7 @@ test("smtp 3: hosted mode has no way to allow plain SMTP: the service refuses to
   const childEnv: Record<string, string> = {};
   for (const [k, v] of Object.entries({ ...process.env, ...env })) if (v !== undefined) childEnv[k] = v;
   const run = spawnSync(process.execPath, [path.join(ROOT, "apps", "api", "src", "server.ts")], { cwd: ROOT, env: childEnv, encoding: "utf8", timeout: 30_000 });
-  assert.equal(run.status, 1, `the server must exit with an error, not run (status ${run.status}, signal ${run.signal})`);
+  assert.equal(run.status, 1, `the server must exit with an error, not run (status ${String(run.status)}, signal ${String(run.signal)})`);
   assert.match(run.stderr, /SMTP_ALLOW_PLAINTEXT/);
   assert.equal(run.stderr.includes(SMTP_PASS), false, "the refusal does not print the SMTP password");
   assert.equal(run.stdout.includes("listening"), false);
@@ -276,7 +276,7 @@ test("smtp 5: port 465 is TLS from the first byte; every other port must upgrade
   const options = (port: number, more: Record<string, string> = {}) => mail.smtpTransportOptions(loadConfig(smtpEnv(port, more)));
   for (const port of [25, 587, 2525]) {
     const o = options(port);
-    assert.deepEqual([o.secure, o.requireTLS, o.tls.rejectUnauthorized], [false, true, true], `port ${port}`);
+    assert.deepEqual([o.secure, o.requireTLS, o.tls.rejectUnauthorized], [false, true, true], `port ${String(port)}`);
   }
   assert.deepEqual([options(465).secure, options(465).tls.rejectUnauthorized], [true, true]);
   // Allowing plain SMTP never switches certificate checking off, and never downgrades port 465.

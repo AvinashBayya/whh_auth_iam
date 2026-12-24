@@ -13,11 +13,11 @@ import { runRecoverOwner } from "../src/cli/recover-owner.ts";
 import { pool } from "../src/db/tenant-db.ts";
 import { createDummyHash, loadBlocklist } from "../src/security/passwords.ts";
 import {
-  ALT_PW, cookieFrom, json, login, loginSession, makeTestEnv, testConfig, type App, type SentMail, type Signed,
+  must, json, login, loginSession, makeTestEnv, testConfig, type App, type SentMail,
 } from "./helpers.ts";
 import {
   advance, auditOf, capturedLogs, clock, closeApps, colleague, countAudit, enroll, expectError, factorSnapshot, freshCode,
-  hasAudit, isAlive, makeApp, mfaLogin, nowMillis, orgWithEnrolledOwner, passwordStep, rows, seen, sess, stepUp,
+  hasAudit, isAlive, makeApp, mfaLogin, nowMillis, orgWithEnrolledOwner, passwordStep, rows, seen, stepUp,
   tapTransactions, userRow, verify, wrongCode, type Person, type Shared,
 } from "./stage2.helpers.ts";
 
@@ -151,7 +151,7 @@ test("r2-1c: the hosted runbook makes the old password unusable, issues the only
   assert.equal((await resetPassword(A, org.slug, token, NEW_PW)).statusCode, 200);
   expectError(await resetPassword(A, org.slug, token, NEW_PW_2), 400, "invalid_token");
   assert.equal((await loginSession(A, org.slug, owner.email, NEW_PW)).scope, "enroll_only");
-  const event = (await auditOf(org.tenantId)).find((r) => r.action === "owner.recover")!;
+  const event = must((await auditOf(org.tenantId)).find((r) => r.action === "owner.recover"));
   assert.equal(JSON.stringify(event).includes(token), false);
 });
 
@@ -163,13 +163,13 @@ test("r2-2a: the first wrong code after a correct password emails the user, at m
 
   await wrongCodes(A, org.slug, owner, 1);
   assert.equal(mailsTo(sentA, "password_known", owner.email), 1, "one wrong code is enough: someone has the password");
-  const mail = sentA.findLast((m) => m.kind === "password_known" && m.to === owner.email)!;
+  const mail = must(sentA.findLast((m) => m.kind === "password_known" && m.to === owner.email));
   assert.equal(JSON.stringify(mail).includes(owner.password), false);
   assert.ok(hasAudit(await auditOf(org.tenantId), "auth.password.exposed", "failure", { reason: "wrong_code_after_password" }));
 
   // More wrong codes, on this and on new challenges, a completed login in between: no second email.
   await wrongCodes(A, org.slug, owner, 3);
-  const s = await mfaLogin(A, org.slug, owner.email, owner.password, owner.secret);
+  await mfaLogin(A, org.slug, owner.email, owner.password, owner.secret);
   await wrongCodes(A, org.slug, owner, 2);
   advance(86_399 - 600);
   await wrongCodes(A, org.slug, owner, 1);
@@ -184,7 +184,6 @@ test("r2-2a: the first wrong code after a correct password emails the user, at m
   await wrongCodes(A, org.slug, owner, 1);
   assert.equal(mailsTo(sentA, "password_known", owner.email), 2);
   assert.equal(countAudit(await auditOf(org.tenantId), "auth.password.exposed", "failure"), 2);
-  s;
 });
 
 test("r2-2b: a password reset lifts the block but leaves 3 attempts; only a completed second-factor sign-in clears the count", async () => {
@@ -297,7 +296,7 @@ test("r2-3b: five wrong step-up codes on a session revoke that session, and only
 // ---------- R2-4: the unexpected-error handler logs the kind of error only ----------
 
 test("r2-4: an unexpected error is logged with its class and kind, never its message", async () => {
-  const { org, owner } = await orgWithEnrolledOwner(A, sentA, "error-log-org");
+  const { owner } = await orgWithEnrolledOwner(A, sentA, "error-log-org");
   const marker = `row-data-${randomBytes(8).toString("hex")}@error-log.test`;
   const mark = capturedLogs().length;
   const tap = tapTransactions(async (text, run) => {
@@ -317,7 +316,6 @@ test("r2-4: an unexpected error is logged with its class and kind, never its mes
   assert.equal(line.level, 50);
   assert.deepEqual(line.err, { name: "Error", code: "23505" });
   assert.equal(capturedLogs().slice(mark).includes(marker), false, "the message of the error is not in the log");
-  org;
 });
 
 // ---------- iam unlock-user ----------
@@ -339,7 +337,7 @@ test("unlock 1: iam unlock-user prints a one-time link that lifts the block, lea
   const factorAfter = await factorSnapshot(org.tenantId, member.userId);
   assert.deepEqual([factorAfter.enr, factorAfter.codes], [factorBefore.enr, factorBefore.codes], "the second factor is not touched");
   assert.equal((await lockoutState(org.tenantId, member.userId)).required, true);
-  const event = (await auditOf(org.tenantId)).find((r) => r.action === "user.unlock")!;
+  const event = must((await auditOf(org.tenantId)).find((r) => r.action === "user.unlock"));
   assert.deepEqual([event.outcome, event.actor_user_id, event.resource_id, event.metadata.via], ["success", null, member.userId, "cli"]);
   assert.equal(JSON.stringify(event).includes(token), false);
 
@@ -383,5 +381,4 @@ test("unlock 2: iam unlock-user refuses hosted mode, unknown users and an accoun
   const operatorToken = tokenOf((await runRecoverOwner({ slug: org.slug }, local, clock)).resetLink);
   await assert.rejects(runUnlockUser({ slug: org.slug, email: owner.email }, local, clock), /recover-owner/);
   assert.equal((await resetPassword(A, org.slug, operatorToken, NEW_PW)).statusCode, 200);
-  ALT_PW; cookieFrom;
 });

@@ -58,7 +58,7 @@ export function routeTable(app: { printRoutes(opts: { commonPrefix: boolean }): 
     if (!m) continue;
     path.length = m[1].length / 4 - 1;
     path.push(m[2]);
-    for (const method of (m[3] ?? "").split(", ")) if (method && method !== "HEAD") out.push(`${method} ${path.join("")}`);
+    for (const method of ((m[3] as string | undefined) ?? "").split(", ")) if (method && method !== "HEAD") out.push(`${method} ${path.join("")}`);
   }
   return out.sort();
 }

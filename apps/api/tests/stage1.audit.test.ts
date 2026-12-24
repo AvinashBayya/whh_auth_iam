@@ -25,7 +25,7 @@ test("H-1: more concurrent POST /invitations than pool connections all complete"
     const owner = await loginSession(app, org.slug, org.ownerEmail, org.ownerPassword);
     const n = pool.options.max * 3;
     const all = Promise.all(Array.from({ length: n }, (_, i) =>
-      app.inject({ method: "POST", url: "/invitations", headers: authed(owner), payload: { email: `u${i}@pool.test`, role: "member" } })));
+      app.inject({ method: "POST", url: "/invitations", headers: authed(owner), payload: { email: `u${String(i)}@pool.test`, role: "member" } })));
     let timer: NodeJS.Timeout | undefined;
     const timedOut = new Promise<"timeout">((resolve) => { timer = setTimeout(() => { resolve("timeout"); }, 20_000); });
     const res = await Promise.race([all, timedOut]);
@@ -52,9 +52,9 @@ test("H-2: a burst of concurrent wrong passwords is verified at most RL_LOGIN_FA
     const org = await createOrg(app, sent, { slug: "burst-org", mfaRequired: false });
     const max = config.rateLimits.loginFailsPerAccount;
     const res = await Promise.all(Array.from({ length: 40 }, (_, i) =>
-      login(app, org.slug, org.ownerEmail, `wrong-password-${i}-000000`)));
+      login(app, org.slug, org.ownerEmail, `wrong-password-${String(i)}-000000`)));
     // every answer is the same generic failure
-    assert.deepEqual([...new Set(res.map((r) => `${r.statusCode} ${r.body}`))].length, 1);
+    assert.deepEqual([...new Set(res.map((r) => `${String(r.statusCode)} ${r.body}`))].length, 1);
     assert.equal(res[0].statusCode, 401);
 
     const reasons = await withTenant(org.tenantId, async (db) => (await db.query<{ reason: string; n: number }>(
@@ -87,7 +87,7 @@ test("M-1: a successful login resets the failure count", async () => {
       for (let i = 0; i < max - 1; i++) {
         assert.equal((await login(app, org.slug, org.ownerEmail, "wrong-password-000000")).statusCode, 401);
       }
-      assert.equal((await login(app, org.slug, org.ownerEmail, org.ownerPassword)).statusCode, 200, `round ${round}`);
+      assert.equal((await login(app, org.slug, org.ownerEmail, org.ownerPassword)).statusCode, 200, `round ${String(round)}`);
     }
   } finally {
     await app.close();

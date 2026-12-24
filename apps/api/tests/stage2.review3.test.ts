@@ -9,10 +9,9 @@ import { readFile } from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { pool } from "../src/db/tenant-db.ts";
-import type { Mailer } from "../src/email/mailer.ts";
 import { createDummyHash, loadBlocklist } from "../src/security/passwords.ts";
 import {
-  json, login, loginSession, makeMemoryMailer, testConfig, type App, type Org, type SentMail, type Signed,
+  json, login, makeMemoryMailer, must, testConfig, type App, type Org, type SentMail, type Signed,
 } from "./helpers.ts";
 import {
   advance, auditOf, capturedLogs, clock, closeApps, colleague, countAudit, expectError, freshCode, hasAudit, makeApp,
@@ -53,7 +52,7 @@ const lastResetToken = (sent: SentMail[], email: string): string => {
 
 // A new password for every reset, so that no test depends on which one is current.
 let pwSeq = 0;
-const nextPassword = (): string => `lantern-velvet-harbour-meadow-${++pwSeq}-${randomBytes(3).toString("hex")}`;
+const nextPassword = (): string => `lantern-velvet-harbour-meadow-${String(++pwSeq)}-${randomBytes(3).toString("hex")}`;
 
 async function resetByEmail(app: App, sent: SentMail[], slug: string, email: string): Promise<string> {
   const password = nextPassword();
@@ -233,7 +232,7 @@ test("r3-2b: after the third block an owner or admin lifts it, with a fresh step
   assert.equal(mailsTo(sentA, "password_reset", member.email).length, mails + 1);
   const token = lastResetToken(sentA, member.email);
   assert.deepEqual(await lockoutState(org.tenantId, member.userId), { failures: 10, blocked: true, blocks: 3 });
-  const event = (await auditOf(org.tenantId)).find((r) => r.action === "user.unlock" && r.outcome === "success")!;
+  const event = must((await auditOf(org.tenantId)).find((r) => r.action === "user.unlock" && r.outcome === "success"));
   assert.deepEqual([event.actor_user_id, event.resource_id, event.metadata.via], [admin.userId, member.userId, "admin"]);
   assert.equal(JSON.stringify(event).includes(token), false);
 
@@ -284,7 +283,7 @@ test("r3-2d: the organisation's owners and admins are emailed at every block", a
   assert.deepEqual([notices(owner.email).length, notices(admin.email).length], [1, 1]);
   assert.deepEqual([notices(member.email).length, notices(auditor.email).length], [0, 0], "only owners and admins");
   assert.deepEqual(notices(owner.email)[0].args, [member.email, false], "who was blocked; email can still lift it");
-  assert.deepEqual(mailsTo(sentA, "password_reset_required", member.email).at(-1)!.args, [false]);
+  assert.deepEqual(must(mailsTo(sentA, "password_reset_required", member.email).at(-1)).args, [false]);
 
   // Second and third block.
   let password = await resetByEmail(A, sentA, org.slug, member.email);
@@ -293,8 +292,8 @@ test("r3-2d: the organisation's owners and admins are emailed at every block", a
   password = await resetByEmail(A, sentA, org.slug, member.email);
   await wrongCodes(A, org.slug, member, 1, password);
   assert.deepEqual([notices(owner.email).length, notices(admin.email).length], [3, 3]);
-  assert.deepEqual(notices(admin.email).at(-1)!.args, [member.email, true], "the third block needs one of them");
-  assert.deepEqual(mailsTo(sentA, "password_reset_required", member.email).at(-1)!.args, [true], "the user is told to ask them");
+  assert.deepEqual(must(notices(admin.email).at(-1)).args, [member.email, true], "the third block needs one of them");
+  assert.deepEqual(must(mailsTo(sentA, "password_reset_required", member.email).at(-1)).args, [true], "the user is told to ask them");
   assert.ok(hasAudit(await auditOf(org.tenantId), "auth.password.reset_required", "failure", { block: 3, unlock_required: true }));
 
   // When the blocked account is the owner's, the owner gets their own email. The admin is not
@@ -385,14 +384,14 @@ test("r3-3: the warning email is sent after the answer, never delays it, and use
   });
   // The send timeout is a timer in the service. Here the test owns it: nothing sleeps.
   const expire: Array<() => void> = [];
-  const timeout = (_ms: number) => {
+  const timeout = () => {
     let fire!: () => void;
     const promise = new Promise<void>((resolve) => { fire = resolve; });
     expire.push(fire);
     return { promise, cancel: () => {} };
   };
   const { app: M } = await makeApp({ ...shared, mailer, timeout } as Shared);
-  M.addHook("onSend", async (req) => { if (req.url.endsWith("/auth/mfa/verify")) verifyAnswers++; });
+  M.addHook("onSend", (req) => { if (req.url.endsWith("/auth/mfa/verify")) verifyAnswers++; return Promise.resolve(); });
   const idle = () => M.backgroundIdle();
   const { org, owner } = await orgWithEnrolledOwner(M, sent, "notice-slot-org");
   const slot = async () => (await rows<{ at: Date | null; claimed: Date | null }>(org.tenantId,
@@ -478,5 +477,4 @@ test("r3-4: wrong step-up codes do not count toward the account lock at all", as
   assert.equal(countAudit(await auditOf(org.tenantId), "auth.step_up", "failure", "replayed_code"), 1);
   assert.deepEqual(await counts(), [0, 0, null], "a replayed step-up code is not counted on the account either");
   assert.equal((await mfaLogin(S, org.slug, owner.email, owner.password, owner.secret)).scope, "full", "the account holder can still sign in");
-  loginSession;
 });

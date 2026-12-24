@@ -18,7 +18,7 @@ const refused = (proxies: string, needle: string) => {
   try {
     loadConfig(dev(proxies));
   } catch (e) {
-    assert.ok(e instanceof ConfigError, "expected ConfigError, got " + e);
+    assert.ok(e instanceof ConfigError, "expected ConfigError, got " + String(e));
     assert.ok(e.problems.some((p) => p.startsWith("TRUSTED_PROXIES ") && p.includes(needle)),
       `"${proxies}": expected a TRUSTED_PROXIES problem containing "${needle}", got:\n${e.message}`);
     return;
@@ -54,7 +54,7 @@ for (const bad of ["10.0.0.256", "10.0.0.0/33", "10.0.0.0/", "10.0.0.0/8/8", "fd
   refused(bad, "is not an IP address or a CIDR range");
 }
 // A bounded list.
-refused(Array.from({ length: 33 }, (_, i) => `10.0.0.${i}`).join(","), "at most 32");
+refused(Array.from({ length: 33 }, (_, i) => `10.0.0.${String(i)}`).join(","), "at most 32");
 // A problem names the setting, never the value.
 try { loadConfig(dev("secret-host.internal")); assert.fail("refused expected"); } catch (e) {
   assert.ok(!(e as Error).message.includes("secret-host"));

@@ -21,7 +21,7 @@ for (const ok of [
 // Plain http: loopback with a port, only when allowed.
 for (const loopback of ["http://localhost:3001/callback", "http://127.0.0.1:8080/cb", "http://localhost:3001", "http://localhost:3001?x=1"]) {
   assert.equal(redirectUriProblem(loopback, loose), null, loopback);
-  assert.match(redirectUriProblem(loopback, strict)!, /https/, loopback);
+  assert.match(redirectUriProblem(loopback, strict) as string, /https/, loopback);
 }
 for (const notLoopback of [
   "http://localhost/cb",                  // no port
