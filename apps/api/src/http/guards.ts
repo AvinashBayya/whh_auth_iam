@@ -11,6 +11,7 @@ import {
   reserveAuthAttempt, SECOND_FACTOR_MAX_FAILURES, settlePasswordKnownNotice,
   type Factor, type FailureResult, type RefusalReason,
 } from "../security/lockout.ts";
+import type { DisabledPasskey } from "../security/passkeys.ts";
 import { verifyPassword } from "../security/passwords.ts";
 import { parseCookie, verifyCsrfToken } from "./cookies.ts";
 import {
@@ -263,21 +264,26 @@ export type CountedAttempt = { userId: string; factor: Factor; counted?: Failure
 /**
  * Thrown from inside (or around) a request transaction to say: answer with `httpError`, and once
  * the transaction has ended write `event` to the audit log. With `attempt`, the failure also
- * counts toward that user's account lockout. settleFailures() does the writing.
+ * counts toward that user's account lockout. With `disabled`, a passkey was disabled by the check
+ * that failed: that has its own event, and an email. settleFailures() does the writing.
  */
 export class AuditedFailure extends Error {
   readonly httpError: HttpError;
   readonly tenantId: string;
   readonly event: AuditEvent;
   readonly attempt: CountedAttempt | null;
+  readonly disabled: DisabledPasskey | null;
 
-  constructor(httpError: HttpError, tenantId: string, event: AuditEvent, attempt: CountedAttempt | null = null) {
+  constructor(
+    httpError: HttpError, tenantId: string, event: AuditEvent, attempt: CountedAttempt | null = null, disabled: DisabledPasskey | null = null,
+  ) {
     super(httpError.message);
     this.name = "AuditedFailure";
     this.httpError = httpError;
     this.tenantId = tenantId;
     this.event = event;
     this.attempt = attempt;
+    this.disabled = disabled;
   }
 }
 
@@ -308,8 +314,17 @@ declare module "fastify" {
 
 export type SettleDeps = {
   config: AppConfig; clock: Clock;
-  mailer: Pick<SecurityMailer, "sendPasswordResetRequired" | "sendPasswordKnown" | "sendAccountBlocked" | "sendOperatorUnlockRequired">;
+  mailer: Pick<SecurityMailer, "sendPasswordResetRequired" | "sendPasswordKnown" | "sendAccountBlocked" | "sendOperatorUnlockRequired" | "sendPasskeyDisabled">;
 };
+
+const mailFailed = (req: FastifyRequest, mail: string, err: unknown): void => {
+  req.log.error({ event: "mail.send_failed", mail, err: { name: (err as { name?: unknown } | null | undefined)?.name } }, "email could not be sent");
+};
+
+/** Where to write to an account holder. */
+const accountOf = (tenantId: string, userId: string): Promise<{ email: string; slug: string } | undefined> =>
+  withTenant(tenantId, async (db) => (await db.query<{ email: string; slug: string }>(
+    "SELECT u.email, t.slug FROM users u JOIN tenants t ON t.id = u.tenant_id WHERE u.id = $1 AND u.tenant_id = $2", [userId, tenantId])).rows.at(0));
 
 /**
  * An account has just had its tenth second-factor failure in a row (security/lockout.ts), so its
@@ -359,7 +374,7 @@ async function announcePasswordResetRequired(
       notify(req.log, "account_blocked", () => deps.mailer.sendAccountBlocked(o.email, who.slug, who.email, unlockRequired));
     }
   } catch (err) {
-    req.log.error({ event: "mail.send_failed", mail: "password_reset_required", err: { name: (err as { name?: unknown } | null | undefined)?.name } }, "email could not be sent");
+    mailFailed(req, "password_reset_required", err);
   }
 }
 
@@ -386,9 +401,7 @@ const NOTICE_SEND_TIMEOUT_MS = 10_000;
 async function announcePasswordKnown(
   req: FastifyRequest, deps: Pick<SettleDeps, "mailer" | "clock">, tenantId: string, userId: string,
 ): Promise<void> {
-  const failed = (err: unknown) => {
-    req.log.error({ event: "mail.send_failed", mail: "password_known", err: { name: (err as { name?: unknown } | null | undefined)?.name } }, "email could not be sent");
-  };
+  const failed = (err: unknown) => { mailFailed(req, "password_known", err); };
   const settle = async (claimedAt: Date, sent: boolean) => {
     try {
       await settlePasswordKnownNotice(tenantId, userId, claimedAt, sent);
@@ -408,10 +421,7 @@ async function announcePasswordKnown(
       actorUserId: userId, action: "auth.password.exposed", resourceType: "user", resourceId: userId,
       outcome: "failure", metadata: { reason: "wrong_code_after_password" },
     });
-    who = await withTenant(tenantId, async (db) => (await db.query<{ email: string; slug: string }>(
-      "SELECT u.email, t.slug FROM users u JOIN tenants t ON t.id = u.tenant_id WHERE u.id = $1 AND u.tenant_id = $2",
-      [userId, tenantId],
-    )).rows[0]);
+    who = await accountOf(tenantId, userId);
   } catch (err) {
     failed(err);
   }
@@ -440,6 +450,20 @@ async function announcePasswordKnown(
   });
 }
 
+/** A passkey's sign count went back, so it was disabled (security/passkeys.ts). Record that and tell its owner. */
+async function announcePasskeyDisabled(req: FastifyRequest, deps: Pick<SettleDeps, "mailer">, tenantId: string, p: DisabledPasskey): Promise<void> {
+  await recordFailure(req, tenantId, {
+    actorUserId: p.userId, action: "mfa.passkey.disable", resourceType: "passkey", resourceId: p.passkeyId, outcome: "failure",
+    metadata: { reason: "sign_count", stored_count: p.storedCount, received_count: p.receivedCount, via: p.via, sessions_ended: p.sessionsEnded },
+  });
+  try {
+    const who = await accountOf(tenantId, p.userId);
+    if (who) notify(req.log, "passkey_disabled", () => deps.mailer.sendPasskeyDisabled(who.email, who.slug));
+  } catch (err) {
+    mailFailed(req, "passkey_disabled", err);
+  }
+}
+
 /**
  * Run `fn`. If it throws an AuditedFailure, the request transaction is already over: count the
  * failure toward the lockout if asked (and not counted yet), write the failure event (and
@@ -460,6 +484,7 @@ export async function settleFailures<T>(
       ? attempt.counted ?? await recordAuthFailure(err.tenantId, attempt.userId, deps.config.rateLimits, deps.clock(), attempt.factor)
       : null;
     await write(err.event);
+    if (err.disabled) await announcePasskeyDisabled(req, deps, err.tenantId, err.disabled);
     if (attempt && counted && counted.lockedSeconds !== null) {
       await write({
         actorUserId: attempt.userId, action: "auth.lockout", resourceType: "user", resourceId: attempt.userId,

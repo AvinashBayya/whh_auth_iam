@@ -49,7 +49,7 @@ Every event has an `outcome`, `success` or `failure`. A failure names its cause 
 | `tenant.created` | organisation | success | tenant | An organisation was created, by signup or `iam bootstrap` | | `slug`; `bootstrap` (true from the command) |
 | `signup.verify` | organisation | failure | email_verification_token | A signup verification link of this organisation was expired or used | `used`, `expired` | |
 | `user.activated` | organisation | success, failure | user; for a refusal invitation | An account became active: signup verified, or an invitation accepted | `already_member` | |
-| `auth.login.success` | organisation | success | session | A session was created by a login | | `scope`; after a second factor `method` (`otp`, `recovery`) |
+| `auth.login.success` | organisation | success | session | A session was created by a login | | `scope`; after a second factor `method` (`otp`, `recovery`, `passkey`) |
 | `auth.login.failure` | organisation, log | failure | user; tenant when the organisation is not active | A login was refused | `unknown_user`, `bad_password`, `locked`, `not_active`, `password_reset_required`; in the log `unknown_tenant` | |
 | `auth.lockout` | organisation | failure | user | A lock was applied after failed sign-in attempts | | `lock_seconds` |
 | `auth.logout` | organisation | success | session | The session was ended by `POST /auth/logout` | | |
@@ -63,11 +63,11 @@ Every event has an `outcome`, `success` or `failure`. A failure names its cause 
 | `mfa.totp.confirm` | organisation | success, failure | user | An authenticator app enrollment was confirmed | `bad_code`, `not_pending` | `replacement`, `key_version` |
 | `mfa.totp.remove` | organisation | success, failure | user | The user removed their authenticator app | `policy` | |
 | `auth.mfa.challenge` | organisation | success | mfa_challenge | The password was right and a second-factor challenge was issued | | |
-| `auth.mfa.verify` | organisation, log | failure | mfa_challenge | A second factor at login was refused | `bad_code`, `replayed_code`, `bad_recovery_code`, `challenge_dead`, `locked`, `not_active`, `wrong_tenant`, `password_reset_required`; in the log `no_challenge` | |
+| `auth.mfa.verify` | organisation, log | failure | mfa_challenge | A second factor at login was refused | `bad_code`, `replayed_code`, `bad_recovery_code`, `challenge_dead`, `locked`, `not_active`, `wrong_tenant`, `password_reset_required`; for a passkey `bad_passkey`, `unknown_passkey`, `disabled_passkey`, `sign_count`, `overtaken`; in the log `no_challenge` | |
 | `mfa.recovery_code.used` | organisation | success | user | A recovery code was used at login | | `remaining` |
 | `auth.password.exposed` | organisation | failure | user | A wrong code followed a right password: the password is known to someone | `wrong_code_after_password` | |
 | `auth.password.reset_required` | organisation | failure | user | Too many wrong codes after the right password: the password is blocked | `second_factor_failures` | `failures`, `block`, `unlock_required` |
-| `auth.step_up` | organisation | success, failure | session | A step-up with the second factor | `bad_code`, `replayed_code`, `locked`, `password_reset_required` | |
+| `auth.step_up` | organisation | success, failure | session | A step-up with the second factor | `bad_code`, `replayed_code`, `locked`, `password_reset_required`; for a passkey `bad_passkey`, `unknown_passkey`, `disabled_passkey`, `sign_count`, `challenge_dead`, `overtaken` | on success with a passkey `method` (`passkey`) |
 | `mfa.recovery_codes.regenerate` | organisation | success | user | New recovery codes replaced the old ones | | |
 | `auth.password.forgot` | organisation, log | success, failure | user | A password reset link was asked for | `unknown_user`, `not_active`, `rate_limited`, `owner_recovery`, `unlock_required`; in the log `unknown_tenant` | |
 | `auth.password.reset` | organisation | success, failure | user; for a refused link password_reset_token | A password reset link was used | `used`, `expired`, `not_active`, `unlock_required` | `sessions_revoked` |
@@ -89,6 +89,7 @@ Every event has an `outcome`, `success` or `failure`. A failure names its cause 
 | `application.revoke` | organisation, operator | success, failure | application | The operator removed an organisation's entitlement and its assignments (`iam app revoke`); in the operator chain when the organisation is not known | operator command reasons | `via` (`operator`), `application`, `assignments_removed`, `was_enabled` |
 | `mfa.passkey.start` | organisation | success, failure | user | Adding a passkey was started | `limit` | `first` (no second factor yet) |
 | `mfa.passkey.register` | organisation | success, failure | passkey (success), user (failure) | A passkey was added | `not_pending`, `bad_passkey`, `attestation`, `duplicate`, `limit` | `first`, `via` (`account`) |
+| `mfa.passkey.disable` | organisation | failure | passkey | A passkey was disabled because its sign count did not go up: it may have been copied | `sign_count` | `stored_count`, `received_count`, `via` (`second_factor`, `step_up`), `sessions_ended` |
 | `audit.export` | organisation, operator | success, failure | tenant | The operator exported the organisation's chain (`iam audit export`); in the operator chain when the organisation is not known | operator command reasons | `via` (`operator`), `since_seq`; on success `last_seq` (null when nothing was exported), `count` |
 | `platform.application.create` | operator | success, failure | application | `iam app create` | operator command reasons | `application`, `type`, `require_mfa`, `redirect_uris`, `post_logout_uris` |
 | `platform.application.list` | operator | success, failure | application | `iam app list` | operator command reasons | `count` |

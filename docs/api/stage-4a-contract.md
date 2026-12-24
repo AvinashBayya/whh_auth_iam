@@ -611,9 +611,11 @@ Request, exactly one of `code` (stage 2) or `passkey`.
 For a passkey, stage 2 section 5 with the assertion in place of the code: in the committed
 transaction under the user's row lock, the session's live `step_up` challenge is used up, the
 library verifies the assertion against it and one of the user's passkeys that is not disabled,
-and the sign-count rule is applied. A refusal counts on the session only; the fifth ends the
-session. On success: `mfa_verified_at` now, `passkey` added to `auth_methods`, the passkey to
-`passkey_ids`, its count and last-used time updated; the per-window lock is cleared, as stage 2.
+and the sign-count rule is applied. A refusal, a dead challenge included, counts on the session
+only; the fifth ends the session. On success, in the request's own transaction, guarded as at
+sign-in (section 4.2, step 7): `mfa_verified_at` now, `passkey` added to `auth_methods`, the
+passkey to `passkey_ids`, its count and last-used time updated; the per-window lock is cleared, as
+stage 2.
 
 Response and errors as stage 2.
 
@@ -885,7 +887,8 @@ Existing names, new values:
 - `auth.mfa.verify` (failure): reasons `bad_passkey`, `unknown_passkey`, `disabled_passkey`,
   `sign_count`, `overtaken`.
 - `auth.step_up`: success `metadata.method` `passkey`; failure reasons `bad_passkey`,
-  `unknown_passkey`, `disabled_passkey`, `sign_count`, `challenge_dead`.
+  `unknown_passkey`, `disabled_passkey`, `sign_count`, `challenge_dead`, `overtaken` (the passkey
+  was removed, disabled or used again after its response was verified).
 - `auth.step_up.required`, `auth.password.required`, `auth.password.confirm`: `metadata.action`
   `mfa.passkey.start`, `mfa.passkey.remove`, `auth.password.remove`.
 - `user.activated` (success): `metadata.method` `passkey`.
@@ -1012,9 +1015,9 @@ Sign-in
     refused, for both kinds and at step-up.
 19. A count that does not increase (the same credential copied to a second virtual authenticator,
     one use behind) disables the credential, ends the sessions that used it with their product
-    grants, and emails the user; a count that stays zero works
-    (**verified at build**: an authenticator that does not count; if neither browser offers one,
-    I report it).
+    grants, and emails the user; a count that stays zero works (verified at build: Chromium's
+    virtual authenticator keeps the count of a passkey at zero when it is given one without a
+    count).
 20. Refused passkey assertions after a correct password count toward the stage 2 lockout and block
     exactly as wrong codes do: the window lock, the ten in a row, the emails. Password-less
     refusals count toward the window lock only, never toward the ten, and send no "someone has

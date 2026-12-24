@@ -85,14 +85,6 @@ export const totpCodeSchema = z.string().regex(/^\d{6}$/, "must be 6 digits");
 
 export const codeBodySchema = z.strictObject({ code: totpCodeSchema });
 
-// Exactly one of the two. There is deliberately no way to send both.
-export const mfaVerifyBodySchema = z
-  .strictObject({
-    code: totpCodeSchema.optional(),
-    recovery_code: z.string().min(1, "is required").max(64).optional(),
-  })
-  .refine((b) => (b.code === undefined) !== (b.recovery_code === undefined), "send exactly one of code or recovery_code");
-
 // POST /me/mfa/totp/start and POST /me/mfa/passkeys/options. No body at all is the usual case. The
 // password is sent only when the service has asked for it (403 password_required).
 // A request with no body reaches the validator as null, so null is accepted as "no body".
@@ -114,6 +106,32 @@ export const registrationResponseSchema = z.object({
   }),
   clientExtensionResults: z.object({}),
 });
+
+export const authenticationResponseSchema = z.object({
+  id: base64url,
+  rawId: base64url,
+  type: z.literal("public-key"),
+  response: z.object({
+    clientDataJSON: base64url,
+    authenticatorData: base64url,
+    signature: base64url,
+    userHandle: base64url.optional(),
+  }),
+  clientExtensionResults: z.object({}),
+});
+
+// Exactly one of them. There is deliberately no way to send more than one.
+const exactlyOne = (body: object): boolean => Object.values(body).filter((v) => v !== undefined).length === 1;
+export const mfaVerifyBodySchema = z
+  .strictObject({
+    code: totpCodeSchema.optional(),
+    recovery_code: z.string().min(1, "is required").max(64).optional(),
+    passkey: authenticationResponseSchema.optional(),
+  })
+  .refine(exactlyOne, "send exactly one of code, recovery_code or passkey");
+export const stepUpBodySchema = z
+  .strictObject({ code: totpCodeSchema.optional(), passkey: authenticationResponseSchema.optional() })
+  .refine(exactlyOne, "send exactly one of code or passkey");
 
 export const passkeyNameSchema = z.string().trim().min(1, "must be 1 to 64 characters").max(64, "must be 1 to 64 characters").default("Passkey");
 

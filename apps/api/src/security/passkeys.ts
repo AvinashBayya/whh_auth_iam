@@ -4,10 +4,13 @@
 import { randomBytes } from "node:crypto";
 import type { PoolClient } from "pg";
 import {
-  generateRegistrationOptions, verifyRegistrationResponse, type PublicKeyCredentialCreationOptionsJSON, type RegistrationResponseJSON,
+  generateAuthenticationOptions, generateRegistrationOptions, verifyAuthenticationResponse, verifyRegistrationResponse,
+  type AuthenticationResponseJSON, type PublicKeyCredentialCreationOptionsJSON, type PublicKeyCredentialRequestOptionsJSON,
+  type RegistrationResponseJSON,
 } from "@simplewebauthn/server";
 import { decodeAttestationObject, isoBase64URL } from "@simplewebauthn/server/helpers";
 import type { AppConfig } from "../../../../packages/core/src/config.ts";
+import { endSessionsThatUsed } from "../db/sessions.ts";
 
 export const MAX_PASSKEYS = 10;
 const CHALLENGE_TTL_SECONDS = 300;
@@ -20,10 +23,14 @@ type Owner = { tenantId: string; userId: string };
 /** Section 2.1: the issuer's host is the relying party, its origin the only one accepted. */
 const relyingParty = (cfg: AppConfig): { id: string; origin: string } => ({ id: new URL(cfg.origins.app).hostname, origin: cfg.origins.app });
 
+/** A stored passkey, as the options name it to the browser. */
+type Named = { credential_id: Buffer; transports: string[] | null };
+const named = (c: Named) => ({ id: c.credential_id.toString("base64url"), ...(c.transports ? { transports: c.transports } : {}) });
+
 // ---------- challenges (section 2.6) ----------
 
 /** The column that ties a challenge of each purpose to what the browser already proves. */
-const TIED_BY = { register: "session_id" } as const;
+const TIED_BY = { register: "session_id", step_up: "session_id", second_factor: "login_challenge_id" } as const;
 type Purpose = keyof typeof TIED_BY;
 
 /**
@@ -41,7 +48,7 @@ export async function useUpChallenge(db: PoolClient, tenantId: string, purpose: 
   return r.rows.at(0)?.challenge ?? null;
 }
 
-/** A new challenge. It replaces an earlier one of the same purpose for the same session. */
+/** A new challenge. It replaces an earlier one of the same purpose that is tied to the same thing. */
 async function newChallenge(db: PoolClient, owner: Owner, purpose: Purpose, tiedTo: string, now: Date): Promise<{ challenge: Buffer; expiresAt: Date }> {
   await useUpChallenge(db, owner.tenantId, purpose, tiedTo, now);
   const challenge = randomBytes(32);
@@ -69,7 +76,7 @@ export async function registrationOptions(
   const who = (await db.query<{ email: string; org: string }>(
     "SELECT u.email, t.name AS org FROM users u JOIN tenants t ON t.id = u.tenant_id WHERE u.tenant_id = $1 AND u.id = $2", p)).rows[0];
   // Every passkey the user has, a disabled one included: none is made twice on one authenticator.
-  const has = (await db.query<{ credential_id: Buffer; transports: string[] | null }>(
+  const has = (await db.query<Named>(
     "SELECT credential_id, transports FROM webauthn_credentials WHERE tenant_id = $1 AND user_id = $2 ORDER BY created_at, id", p)).rows;
   const { challenge, expiresAt } = await newChallenge(db, owner, "register", owner.sessionId, now);
   const options = await generateRegistrationOptions({
@@ -77,7 +84,7 @@ export async function registrationOptions(
     userID: new Uint8Array(Buffer.from(owner.userId.replaceAll("-", ""), "hex")), userName: who.email, userDisplayName: `${who.email} (${who.org})`,
     challenge: new Uint8Array(challenge), timeout: TIMEOUT_MS, attestationType: "none", supportedAlgorithmIDs: ALGORITHMS,
     authenticatorSelection: { residentKey: "required", userVerification: "required" },
-    excludeCredentials: has.map((c) => ({ id: c.credential_id.toString("base64url"), ...(c.transports ? { transports: c.transports } : {}) })),
+    excludeCredentials: has.map(named),
   });
   return { options, expiresAt };
 }
@@ -115,6 +122,93 @@ export async function verifyRegistration(
     return "bad_passkey";
   }
 }
+
+// ---------- signing in and step-up ----------
+
+/** The browser's request options for the user's passkeys, with a new challenge. Null when none can be used. */
+export async function assertionOptions(
+  db: PoolClient, cfg: AppConfig, owner: Owner, purpose: "second_factor" | "step_up", tiedTo: string, now: Date,
+): Promise<PublicKeyCredentialRequestOptionsJSON | null> {
+  const usable = (await db.query<Named>(
+    `SELECT credential_id, transports FROM webauthn_credentials
+      WHERE tenant_id = $1 AND user_id = $2 AND disabled_at IS NULL ORDER BY created_at, id`, [owner.tenantId, owner.userId])).rows;
+  if (usable.length === 0) return null;
+  const { challenge } = await newChallenge(db, owner, purpose, tiedTo, now);
+  return generateAuthenticationOptions({
+    rpID: relyingParty(cfg).id, challenge: new Uint8Array(challenge), timeout: TIMEOUT_MS, userVerification: "required",
+    allowCredentials: usable.map(named),
+  });
+}
+
+/** What a verified response says about the passkey, for recordPasskeyUse(). */
+export type PasskeyUse = { passkeyId: string; storedCount: number; newCount: number; backupState: boolean };
+/** A passkey that a check has just disabled: for the event and the email (http/guards.ts). */
+export type DisabledPasskey = {
+  passkeyId: string; userId: string; storedCount: number; receivedCount: number; via: "second_factor" | "step_up"; sessionsEnded: number;
+};
+export type CheckedAssertion =
+  | { outcome: "right"; use: PasskeyUse }
+  | { outcome: "wrong"; reason: "bad_passkey" | "unknown_passkey" | "disabled_passkey" }
+  | { outcome: "wrong"; reason: "sign_count"; disabled: DisabledPasskey };
+
+/**
+ * Is this the response of one of the user's passkeys to this challenge? Run it under the user's
+ * row lock. The library verifies the signature, the challenge, the origin, the relying party and
+ * user verification. It is given a stored count of 0, because it compares counts before it checks
+ * the signature, and anyone can write a count into an unsigned response. The count is judged here,
+ * once the signature is good (section 2.7): one that has not gone up means that the passkey may have
+ * been copied, so it is disabled and every session that used it ends, in this transaction.
+ */
+export async function checkAssertion(
+  db: PoolClient, cfg: AppConfig, owner: Owner, response: AuthenticationResponseJSON, challenge: Buffer, via: DisabledPasskey["via"], now: Date,
+): Promise<CheckedAssertion> {
+  const passkey = (await db.query<{ id: string; public_key: Buffer; sign_count: string; disabled: boolean }>(
+    `SELECT id, public_key, sign_count, disabled_at IS NOT NULL AS disabled FROM webauthn_credentials
+      WHERE tenant_id = $1 AND user_id = $2 AND credential_id = $3`,
+    [owner.tenantId, owner.userId, Buffer.from(response.rawId, "base64url")],
+  )).rows.at(0);
+  if (!passkey) return { outcome: "wrong", reason: "unknown_passkey" };
+  if (passkey.disabled) return { outcome: "wrong", reason: "disabled_passkey" };
+
+  const rp = relyingParty(cfg);
+  let result;
+  try {
+    result = await verifyAuthenticationResponse({
+      response, expectedChallenge: challenge.toString("base64url"), expectedOrigin: rp.origin, expectedRPID: rp.id, requireUserVerification: true,
+      credential: { id: response.id, publicKey: new Uint8Array(passkey.public_key), counter: 0 },
+    });
+  } catch {
+    return { outcome: "wrong", reason: "bad_passkey" };
+  }
+  if (!result.verified) return { outcome: "wrong", reason: "bad_passkey" };
+
+  const { newCounter: newCount, credentialBackedUp: backupState } = result.authenticationInfo;
+  const storedCount = Number(passkey.sign_count);
+  if (storedCount > 0 && newCount <= storedCount) {
+    await db.query("UPDATE webauthn_credentials SET disabled_at = $3 WHERE tenant_id = $1 AND id = $2", [owner.tenantId, passkey.id, now]);
+    const sessionsEnded = await endSessionsThatUsed(db, owner.tenantId, owner.userId, { passkeyId: passkey.id }, "passkey_disabled");
+    return {
+      outcome: "wrong", reason: "sign_count",
+      disabled: { passkeyId: passkey.id, userId: owner.userId, storedCount, receivedCount: newCount, via, sessionsEnded },
+    };
+  }
+  return { outcome: "right", use: { passkeyId: passkey.id, storedCount, newCount, backupState } };
+}
+
+/**
+ * Record a use that checkAssertion() found right, in the transaction that acts on it. FALSE when the
+ * passkey was removed, disabled or used again since then.
+ */
+export async function recordPasskeyUse(db: PoolClient, owner: Owner, use: PasskeyUse, now: Date): Promise<boolean> {
+  const r = await db.query(
+    `UPDATE webauthn_credentials SET sign_count = $5, backup_state = $6, last_used_at = $7
+      WHERE tenant_id = $1 AND user_id = $2 AND id = $3 AND disabled_at IS NULL AND sign_count = $4`,
+    [owner.tenantId, owner.userId, use.passkeyId, use.storedCount, use.newCount, use.backupState, now],
+  );
+  return r.rowCount === 1;
+}
+
+// ---------- the list ----------
 
 /** A passkey as its owner sees it: never the credential id, the key, the count, the transports or the AAGUID. */
 export type Passkey = {

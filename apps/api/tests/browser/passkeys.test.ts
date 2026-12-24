@@ -17,14 +17,14 @@ import { pool, withTenant } from "../../src/db/tenant-db.ts";
 import { storePasskey } from "../../src/security/passkeys.ts";
 import { createDummyHash, loadBlocklist } from "../../src/security/passwords.ts";
 import {
-  cookieFrom, createOrg, loginSession, must, testConfig, whoAmI, type App, type Org, type RecoveryCodes, type SentMail, type SessionAnswer, type Signed,
+  addUser, ALT_PW, cookieFrom, createOrg, json, login, loginSession, must, testConfig, whoAmI, type App, type OAuthError, type Org, type RecoveryCodes, type SentMail, type SessionAnswer, type Signed,
 } from "../helpers.ts";
 import { Device, exchanged, type Json } from "../passkey.browser.ts";
 import {
   advance, allSent, answered, auditOf, blockedOrDone, capturedLogs, clock, closeApps, countAudit, expectError, freshCode, hasAudit, holdStatement, isAlive,
-  makeApp, mfaLogin, orgWithEnrolledOwner, rows, seen, sess, stepUp, type Res, type Shared,
+  makeApp, mfaLogin, orgWithEnrolledOwner, passwordStep, rows, seen, sess, stepUp, userIdByEmail, userRow, verify, type Res, type Shared,
 } from "../stage2.helpers.ts";
-import { Browser, csrfOf, readIdToken, titleOf, tokensFor, type Client } from "../stage3.browser.ts";
+import { Browser, csrfOf, readIdToken, titleOf, tokenRequest, tokensFor, type Client, type Tokens } from "../stage3.browser.ts";
 import { routeTable } from "../stage3-routes.ts";
 import { STAGE4A_ROUTES } from "../stage4a-routes.ts";
 
@@ -423,23 +423,13 @@ test("registration: the request's form, its guards and its rate limit", async ()
   assert.equal((await register(s, made, "x".repeat(64), strict)).statusCode, 201);
   const now = (await rows<{ id: string }>(org.tenantId, "SELECT id FROM sessions WHERE user_id = $1 AND revoked_at IS NULL", [s.userId]));
   assert.equal(now.length, 1);
-  const again = await loginAgain(org, s.userId);
-  for (let i = 0; i < 2; i++) expectError(await register(again, made, "Again", strict), 401, "mfa_verification_failed");
+  const again = await passkeyLogin(org, d); // counted in the same bucket
+  expectError(await register(again, made, "Again", strict), 401, "mfa_verification_failed");
   const res = await register(again, made, "Again", strict);
   expectError(res, 429, "rate_limited");
   assert.ok(Number(res.headers["retry-after"]) > 0);
   await d.close();
 });
-
-/** A new session of a user whose second factor is a passkey, made in the database: sign-in with a passkey comes later in this file. */
-async function loginAgain(org: Org, userId: string): Promise<Signed> {
-  const token = randomBytes(32).toString("base64url");
-  await rows(org.tenantId,
-    `INSERT INTO sessions (tenant_id, user_id, token_hash, scope, auth_methods, mfa_verified_at, idle_expires_at, absolute_expires_at)
-     VALUES ($1, $2, sha256(convert_to($3, 'UTF8')), 'full', '{pwd,passkey}', $4, now() + interval '1 hour', now() + interval '1 hour')`,
-    [org.tenantId, userId, token, clock()]);
-  return whoAmI(A, token);
-}
 
 test("registration that meets another request: one response is stored once, and a session that has ended stores nothing", async () => {
   const org = await createOrg(A, sentA, { slug: "pk-overlap", mfaRequired: false });
@@ -447,25 +437,31 @@ test("registration that meets another request: one response is stored once, and 
   const lock = /SELECT 1 FROM users .* FOR NO KEY UPDATE/;
   const d = await device();
 
-  // The session signs out after the response was verified and before it is stored.
-  const leaving = await login();
-  const lost = await d.create(await optionsOf(leaving));
-  let held = holdStatement(lock);
-  const stopped = register(leaving, lost);
-  await held.reachedBy(stopped);
-  assert.equal((await A.inject({ method: "POST", url: "/auth/logout", headers: sess(leaving, false) })).statusCode, 204);
-  held.release();
-  expectError(await stopped, 401, "unauthenticated");
-  assert.deepEqual(await stored(org.tenantId, leaving.userId), []);
-  assert.equal(mailsTo(org.ownerEmail, "passkey_added"), 0);
+  // The session signs out after the response was verified and before it is stored, and after it is
+  // stored and before the session is replaced.
+  for (const [at, last] of [[lock, false], [/SET revoked_at = now\(\), revoked_reason = 'rotated'/, true]] as const) {
+    const leaving = await login();
+    const lost = await d.create(await optionsOf(leaving));
+    const held = holdStatement(at);
+    const stopped = register(leaving, lost);
+    try {
+      await held.reachedBy(stopped);
+      assert.equal((await A.inject({ method: "POST", url: "/auth/logout", headers: sess(leaving, false) })).statusCode, 204);
+    } finally { held.release(); }
+    expectError(await stopped, 401, "unauthenticated");
+    assert.deepEqual(await stored(org.tenantId, leaving.userId), [], last ? "undone" : "not stored");
+    assert.equal(mailsTo(org.ownerEmail, "passkey_added"), 0);
+    // The browser made it all the same, and would refuse this account a second one.
+    await d.cdp.send("WebAuthn.clearCredentials", { authenticatorId: d.authenticatorId });
+  }
 
   // The same response twice: the first has used the challenge up when the second comes.
   const [s, other] = [await login(), await login()];
   const [made, second] = [await d.create(await optionsOf(s)), await (await device()).create(await optionsOf(other))];
-  held = holdStatement(lock);
+  const held = holdStatement(lock);
   const waiting = register(s, made);
-  await held.reachedBy(waiting);
   try {
+    await held.reachedBy(waiting);
     const again = register(s, made);
     assert.equal(await blockedOrDone(again), "done", "refused before it waits for the account");
     expectError(await again, 401, "mfa_verification_failed");
@@ -479,10 +475,498 @@ test("registration that meets another request: one response is stored once, and 
   await d.close();
 });
 
-// ---------- registration on the sign-in pages ----------
+// ---------- a passkey as the second factor (contract sections 4.1, 4.2) ----------
+
+type Choices = { methods: string[]; passkey_options?: Json & { challenge: string; allowCredentials?: Json[] } };
+const askChoices = (slug: string, loginChallenge: string | null, app = A, remoteAddress = "127.0.0.1"): Promise<Res> =>
+  app.inject({
+    method: "POST", url: `/t/${slug}/auth/mfa/options`, remoteAddress,
+    headers: { origin: json.origin, ...(loginChallenge ? { cookie: `mfa=${loginChallenge}` } : {}) },
+  });
+async function choices(slug: string, loginChallenge: string, app = A): Promise<Choices> {
+  const res = await askChoices(slug, loginChallenge, app);
+  assert.equal(res.statusCode, 200, res.body);
+  return res.json();
+}
+const signOptions = async (slug: string, loginChallenge: string, app = A) => must((await choices(slug, loginChallenge, app)).passkey_options);
+const ownerPassword = (org: Org, app = A) => passwordStep(app, org.slug, org.ownerEmail, org.ownerPassword);
+/** The organisation's owner signs in with the password and the passkey on `d`. */
+async function passkeyLogin(org: Org, d: Device): Promise<Signed> {
+  const ch = await ownerPassword(org);
+  const res = await verify(A, org.slug, ch, { passkey: await d.get(await signOptions(org.slug, ch)) });
+  assert.equal(res.statusCode, 200, res.body);
+  return whoAmI(A, must(cookieFrom(res.headers["set-cookie"], "sid")));
+}
+const counts = async (tenantId: string, userId: string) =>
+  (await rows<{ window: number; row: number; blocked: boolean }>(tenantId,
+    `SELECT failed_login_count AS "window", second_factor_failures AS "row", password_reset_required_at IS NOT NULL AS blocked
+       FROM users WHERE tenant_id = $1 AND id = $2`, [tenantId, userId]))[0];
+/** Every failure of the second factor's routes is this one answer. */
+const wrongFactor = (res: Res) => { expectError(res, 401, "mfa_verification_failed"); assert.equal(res.headers["set-cookie"], undefined); };
+
+test("15. a password and a passkey: what the account may use, the options, and a full session", async () => {
+  const { org, passkey, codes, d } = await passkeyOwner("pk-signin");
+  const userId = await userIdByEmail(org.tenantId, org.ownerEmail);
+  const ch = await ownerPassword(org); // the password alone gives no session (checked by the helper)
+  wrongFactor(await verify(A, org.slug, ch, { code: "000000" })); // a failure, to see it forgotten
+  const { methods, passkey_options: options } = await choices(org.slug, ch);
+  assert.deepEqual(methods, ["passkey", "recovery_code"]);
+  const [before] = await stored(org.tenantId, userId);
+  const [kept] = await rows<{ challenge: Buffer; ttl: number }>(org.tenantId,
+    `SELECT w.challenge, w.expires_at FROM webauthn_challenges w JOIN mfa_challenges m ON m.id = w.login_challenge_id
+      WHERE w.tenant_id = $1 AND w.purpose = 'second_factor' AND w.user_id = $2 AND m.user_id = $2`, [org.tenantId, userId]);
+  assert.deepEqual(options, {
+    rpId: "localhost", challenge: kept.challenge.toString("base64url"), timeout: 300_000, userVerification: "required",
+    allowCredentials: [{ id: before.credential_id.toString("base64url"), type: "public-key", transports: ["internal"] }],
+  });
+
+  const res = await verify(A, org.slug, ch, { passkey: await d.get(must(options)) });
+  assert.equal(res.statusCode, 200, res.body);
+  const body = res.json<SessionAnswer>();
+  assert.deepEqual(Object.keys(body), ["status", "session"]);
+  assert.equal(body.session.scope, "full");
+  assert.equal(cookieFrom(res.headers["set-cookie"], "mfa"), "");
+  const s = await whoAmI(A, must(cookieFrom(res.headers["set-cookie"], "sid")));
+  const row = await sessionRow(org.tenantId, s.sessionId);
+  assert.deepEqual([row.auth_methods, row.passkey_ids, row.mfa_verified_at?.toISOString()], [["pwd", "passkey"], [passkey.id], clock().toISOString()]);
+  const [after] = await stored(org.tenantId, userId);
+  assert.deepEqual([Number(before.sign_count), Number(after.sign_count), after.last_used_at?.toISOString()], [1, 2, clock().toISOString()]);
+  assert.deepEqual(await counts(org.tenantId, userId), { window: 0, row: 0, blocked: false });
+  assert.ok((await userRow(org.tenantId, userId)).last_login_at);
+  const event = must((await auditOf(org.tenantId)).findLast((e) => e.action === "auth.login.success"));
+  assert.deepEqual([event.resource_id, event.metadata], [s.sessionId, { scope: "full", method: "passkey" }]);
+
+  // The recovery codes are still a way in, and one of them does not end the passkey's session.
+  const back = await verify(A, org.slug, await ownerPassword(org), { recovery_code: codes[0] });
+  assert.equal(back.json<{ recovery_codes_remaining: number }>().recovery_codes_remaining, 9);
+  assert.equal(await isAlive(A, s.cookie), true);
+  await d.close();
+});
+
+test("what the account may use follows what it has: the app, a passkey that is not disabled, recovery codes that are left", async () => {
+  const { org, owner: o } = await orgWithEnrolledOwner(A, sentA, "pk-methods");
+  const methods = async () => { const c = await choices(org.slug, await ownerPassword(org)); return [...c.methods, ...(c.passkey_options ? ["(options)"] : [])]; };
+  assert.deepEqual(await methods(), ["totp", "recovery_code"]);
+  const d = await device({ defaultBackupEligibility: true });
+  assert.equal((await register(o.session, await d.create(await optionsOf(o.session)))).statusCode, 201);
+  assert.deepEqual(await methods(), ["totp", "passkey", "recovery_code", "(options)"]);
+  assert.equal((await mfaLogin(A, org.slug, o.email, o.password, o.secret)).scope, "full");
+
+  // The passkey was backed up since: the flag follows at its next use.
+  assert.equal((await stored(org.tenantId, o.userId))[0].backup_state, false);
+  const { credentials: [held] } = await d.cdp.send("WebAuthn.getCredentials", { authenticatorId: d.authenticatorId });
+  await d.cdp.send("WebAuthn.setCredentialProperties", { authenticatorId: d.authenticatorId, credentialId: held.credentialId, backupEligibility: true, backupState: true });
+  assert.equal((await passkeyLogin(org, d)).scope, "full");
+  assert.equal((await stored(org.tenantId, o.userId))[0].backup_state, true);
+
+  await rows(org.tenantId, "UPDATE webauthn_credentials SET disabled_at = now() WHERE user_id = $1", [o.userId]);
+  await rows(org.tenantId, "UPDATE recovery_codes SET used_at = now() WHERE user_id = $1", [o.userId]);
+  assert.deepEqual(await methods(), ["totp"]);
+  await d.close();
+});
+
+test("the second factor's options need the challenge of a correct password, at its own organisation", async () => {
+  const { org, d } = await passkeyOwner("pk-options");
+  const other = await createOrg(A, sentA, { slug: "pk-options-other" });
+  const ch = await ownerPassword(org);
+  const refused = [await askChoices(org.slug, null), await askChoices(org.slug, "not-a-challenge"), await askChoices(other.slug, ch), await askChoices("no-such-org", ch)];
+  await pool.query("UPDATE tenants SET status = 'suspended' WHERE id = $1", [org.tenantId]);
+  refused.push(await askChoices(org.slug, ch));
+  await pool.query("UPDATE tenants SET status = 'active' WHERE id = $1", [org.tenantId]);
+  const options = await signOptions(org.slug, ch);
+  assert.equal((await verify(A, org.slug, ch, { passkey: await d.get(options) })).statusCode, 200);
+  refused.push(await askChoices(org.slug, ch)); // the challenge has been used
+  for (const res of refused) wrongFactor(res);
+  assert.equal(new Set(refused.map((r) => r.body)).size, 1);
+  expectError(await A.inject({ method: "POST", url: `/t/${org.slug}/auth/mfa/options`, headers: { origin: "https://elsewhere.example", cookie: `mfa=${ch}` } }), 403, "csrf_failed");
+  assert.equal((await rows(org.tenantId, "SELECT 1 FROM webauthn_challenges WHERE purpose = 'second_factor' AND tenant_id = $1", [org.tenantId])).length, 1, "a refusal makes no challenge");
+
+  // One limit per address, for the options and the check together.
+  const strict = (await makeApp(shared, { APP_ORIGIN: ORIGIN, RL_MFA_PER_IP_PER_MIN: "1" })).app;
+  const again = await ownerPassword(org);
+  const from = "203.0.113.20";
+  assert.equal((await askChoices(org.slug, again, strict, from)).statusCode, 200);
+  expectError(await askChoices(org.slug, again, strict, from), 429, "rate_limited");
+  expectError(await verify(strict, org.slug, again, { recovery_code: "x" }, from), 429, "rate_limited");
+  await d.close();
+});
+
+test("20. a refused passkey after a correct password counts as a wrong code does; a dead challenge counts nowhere", async () => {
+  const { org, s, passkey, d } = await passkeyOwner("pk-refused");
+  await addUser(A, sentA, s, org.slug, "colleague@pk-refused.test", "member");
+  const c = await loginSession(A, org.slug, "colleague@pk-refused.test", ALT_PW);
+  const theirs = await device();
+  assert.equal((await register(c, await theirs.create(await optionsOf(c)))).statusCode, 201);
+
+  const ch = await ownerPassword(org);
+  const row = async () => (await counts(org.tenantId, s.userId)).row;
+  // Made for a challenge that a newer one has replaced.
+  const old = await d.get(await signOptions(org.slug, ch));
+  const options = await signOptions(org.slug, ch);
+  wrongFactor(await verify(A, org.slug, ch, { passkey: old }));
+  assert.equal(await row(), 1);
+  // That try used the newer challenge up: a right response to it is no longer compared, and not counted.
+  wrongFactor(await verify(A, org.slug, ch, { passkey: await d.get(options) }));
+  assert.equal(await row(), 1);
+  // 18. Without user verification.
+  await d.verifiesUser(false);
+  wrongFactor(await verify(A, org.slug, ch, { passkey: await d.get({ ...await signOptions(org.slug, ch), userVerification: "discouraged" }) }));
+  await d.verifiesUser(true);
+  assert.equal(await row(), 2);
+  // A colleague's passkey.
+  wrongFactor(await verify(A, org.slug, ch, { passkey: await theirs.get({ ...await signOptions(org.slug, ch), allowCredentials: [] }) }));
+  assert.equal(await row(), 3);
+  // Another website's page, and a disabled passkey.
+  const next = await ownerPassword(org);
+  const elsewhere = await Device.open(chrome, await website("Another website"));
+  await d.copyTo(elsewhere, 100);
+  wrongFactor(await verify(A, org.slug, next, { passkey: await elsewhere.get(await signOptions(org.slug, next)) }));
+  assert.equal(await row(), 4);
+  const live = await signOptions(org.slug, next);
+  await rows(org.tenantId, "UPDATE webauthn_credentials SET disabled_at = now() WHERE id = $1", [passkey.id]);
+  wrongFactor(await verify(A, org.slug, next, { passkey: await d.get(live) }));
+  assert.equal(await row(), 5);
+  await rows(org.tenantId, "UPDATE webauthn_credentials SET disabled_at = NULL WHERE id = $1", [passkey.id]);
+  // A wrong code does not use the passkey's challenge.
+  const mixed = await d.get(await signOptions(org.slug, next));
+  wrongFactor(await verify(A, org.slug, next, { recovery_code: "AAAA-AAAA-AAAA-AAAA" }));
+  assert.equal(await row(), 6);
+
+  const audit = await auditOf(org.tenantId);
+  const reasons = audit.filter((e) => e.action === "auth.mfa.verify").map((e) => e.metadata.reason);
+  assert.deepEqual(reasons, ["bad_passkey", "challenge_dead", "bad_passkey", "unknown_passkey", "bad_passkey", "disabled_passkey", "bad_recovery_code"]);
+  await A.backgroundIdle();
+  assert.equal(mailsTo(org.ownerEmail, "password_known"), 1, "someone has the password: told once");
+
+  const done = await verify(A, org.slug, next, { passkey: mixed });
+  assert.equal(done.statusCode, 200, done.body);
+  assert.equal(await row(), 0, "a completed sign-in starts the count again");
+  await theirs.close();
+  await elsewhere.close();
+
+  // Exactly one of the three.
+  expectError(await verify(A, org.slug, next, { passkey: mixed, code: "123456" }), 400, "invalid_request");
+  expectError(await verify(A, org.slug, next, { passkey: { ...mixed, response: {} } }), 400, "invalid_request");
+  await d.close();
+});
+
+test("20. ten refused passkeys in a row block the password, and the window limit locks the account; nothing is then verified", async () => {
+  const { org, s, d } = await passkeyOwner("pk-ten");
+  const wrong = async (app = A) => {
+    const ch = await ownerPassword(org, app);
+    const old = await d.get(await signOptions(org.slug, ch, app));
+    await signOptions(org.slug, ch, app);
+    wrongFactor(await verify(app, org.slug, ch, { passkey: old }));
+  };
+  // The window: three failures lock the account in a service with that limit.
+  const strict = (await makeApp(shared, { APP_ORIGIN: ORIGIN, RL_LOGIN_FAILS_PER_ACCOUNT: "3" })).app;
+  const waiting = await ownerPassword(org, strict);
+  for (let i = 0; i < 3; i++) await wrong(strict);
+  wrongFactor(await verify(strict, org.slug, waiting, { passkey: await d.get(await signOptions(org.slug, waiting, strict)) }));
+  let audit = await auditOf(org.tenantId);
+  assert.equal(countAudit(audit, "auth.lockout", "failure"), 1);
+  assert.equal(countAudit(audit, "auth.mfa.verify", "failure", "locked"), 1);
+  advance(901);
+
+  const later = await ownerPassword(org);
+  for (let i = 3; i < 10; i++) await wrong();
+  assert.deepEqual([(await counts(org.tenantId, s.userId)).row, (await counts(org.tenantId, s.userId)).blocked], [10, true]);
+  wrongFactor(await verify(A, org.slug, later, { passkey: await d.get(await signOptions(org.slug, later)) }));
+  assert.equal((await login(A, org.slug, org.ownerEmail, org.ownerPassword)).statusCode, 401, "the password no longer works");
+  audit = await auditOf(org.tenantId);
+  assert.equal(countAudit(audit, "auth.password.reset_required", "failure", "second_factor_failures"), 1);
+  assert.equal(countAudit(audit, "auth.mfa.verify", "failure", "password_reset_required"), 1);
+  await A.backgroundIdle();
+  assert.equal(mailsTo(org.ownerEmail, "password_reset_required"), 1);
+  await d.close();
+});
+
+test("10. the second factor's challenge lives five minutes, also when the sign-in's lives longer", async () => {
+  const { org, d } = await passkeyOwner("pk-expiry");
+  const long = (await makeApp(shared, { APP_ORIGIN: ORIGIN, MFA_CHALLENGE_TTL_SECONDS: "900" })).app;
+  const ch = await ownerPassword(org, long);
+  const late = await d.get(await signOptions(org.slug, ch, long));
+  advance(301);
+  wrongFactor(await verify(long, org.slug, ch, { passkey: late }));
+  assert.equal(countAudit(await auditOf(org.tenantId), "auth.mfa.verify", "failure", "challenge_dead"), 1);
+  const good = await signOptions(org.slug, ch, long);
+  advance(299);
+  assert.equal((await verify(long, org.slug, ch, { passkey: await d.get(good) })).statusCode, 200);
+  await d.close();
+});
+
+test("19. a count that does not go up disables the passkey, ends the sessions that used it with their product grants, and tells the user; a count that stays zero works", async () => {
+  const { org, owner: o } = await orgWithEnrolledOwner(A, sentA, "pk-count", { mfaRequired: false });
+  await giveProduct(org);
+  const d = await device();
+  const passkey = (await register(o.session, await d.create(await optionsOf(o.session)))).json<Registered>().passkey;
+  const thief = await device();
+  await d.copyTo(thief, 1); // one use behind from the next line on
+  const used = await passkeyLogin(org, d);
+  await toSignIn(d, { scope: "openid offline_access", prompt: "consent" });
+  await passwordOnPage(d, org);
+  await press(d, "Use a passkey");
+  const tokens = await tokensAtProduct(d);
+  assert.equal(Number((await stored(org.tenantId, o.userId))[0].sign_count), 3);
+
+  const ch = await ownerPassword(org);
+  wrongFactor(await verify(A, org.slug, ch, { passkey: await thief.get(await signOptions(org.slug, ch)) }));
+  const [row] = await stored(org.tenantId, o.userId);
+  assert.ok(row.disabled_at);
+  assert.equal(Number(row.sign_count), 3, "the count that was refused is not kept");
+  assert.equal(await isAlive(A, used.cookie), false);
+  assert.equal((await sessionRow(org.tenantId, used.sessionId)).revoked_reason, "passkey_disabled");
+  const refreshed = await refresh(tokens.refresh_token);
+  assert.deepEqual([refreshed.statusCode, refreshed.json<OAuthError>().error], [400, "invalid_grant"]);
+  assert.equal(await isAlive(A, o.session.cookie), true, "a session that never used it");
+  assert.deepEqual(await counts(org.tenantId, o.userId), { window: 1, row: 1, blocked: false });
+  const audit = await auditOf(org.tenantId);
+  assert.equal(countAudit(audit, "auth.mfa.verify", "failure", "sign_count"), 1);
+  const event = must(audit.find((e) => e.action === "mfa.passkey.disable"));
+  assert.deepEqual([event.outcome, event.resource_type, event.resource_id, event.actor_user_id, event.metadata],
+    ["failure", "passkey", passkey.id, o.userId, { reason: "sign_count", stored_count: 3, received_count: 2, via: "second_factor", sessions_ended: 2 }]);
+  assert.equal(mailsTo(o.email, "passkey_disabled"), 1);
+
+  // From now on it is refused, on the device it came from too, and it still counts as a second factor.
+  assert.deepEqual((await choices(org.slug, ch)).methods, ["totp", "recovery_code"]);
+  assert.equal((await mfaLogin(A, org.slug, o.email, o.password, o.secret)).scope, "full");
+  await rows(org.tenantId, "DELETE FROM mfa_enrollments WHERE user_id = $1", [o.userId]);
+  await ownerPassword(org);
+
+  // An authenticator that does not count: zero stays zero.
+  await rows(org.tenantId, "UPDATE webauthn_credentials SET disabled_at = NULL, sign_count = 0 WHERE id = $1", [passkey.id]);
+  const uncounted = await device();
+  await d.copyTo(uncounted, -1);
+  for (let i = 0; i < 2; i++) await passkeyLogin(org, uncounted);
+  assert.deepEqual((await stored(org.tenantId, o.userId)).map((p) => [Number(p.sign_count), p.disabled_at]), [[0, null]]);
+  for (const x of [d, thief, uncounted]) await x.close();
+});
+
+test("7. (B-2) removing the app leaves a passkey's session untouched, and its product grant still refreshes", async () => {
+  const { org, owner: o } = await orgWithEnrolledOwner(A, sentA, "pk-app-removed");
+  await giveProduct(org);
+  const d = await device();
+  assert.equal((await register(o.session, await d.create(await optionsOf(o.session)))).statusCode, 201);
+  const kept = await passkeyLogin(org, d);
+  await toSignIn(d, { scope: "openid offline_access", prompt: "consent" });
+  await passwordOnPage(d, org);
+  await press(d, "Use a passkey");
+  const tokens = await tokensAtProduct(d);
+
+  assert.equal((await A.inject({ method: "DELETE", url: "/me/mfa", headers: sess(kept, false) })).statusCode, 204);
+  assert.equal(await isAlive(A, o.session.cookie), false, "a session signed in with the app");
+  assert.equal(await isAlive(A, kept.cookie), true);
+  const again = await refresh(tokens.refresh_token);
+  assert.equal(again.statusCode, 200, again.body);
+  const { claims } = await readIdToken(A, ORIGIN, again.json<Tokens>().id_token);
+  assert.deepEqual([claims.amr, claims.acr], [["pwd", "hwk", "user", "mfa"], "urn:whh:acr:mfa"]);
+  await d.close();
+});
+
+test("a passkey sign-in that meets another request: one response signs in once, a count that moved or a passkey that went is refused", async () => {
+  const { org, s, passkey, d } = await passkeyOwner("pk-signin-overlap");
+  const complete = /SELECT email, status FROM users .* FOR NO KEY UPDATE/;
+  const start = async () => { const ch = await ownerPassword(org); return { ch, passkey: await d.get(await signOptions(org.slug, ch)) }; };
+  const send = (x: { ch: string; passkey: Json }) => verify(A, org.slug, x.ch, { passkey: x.passkey });
+
+  // The same response twice at once.
+  const one = await start();
+  let held = holdStatement(complete);
+  let first = send(one);
+  await held.reachedBy(first);
+  try { wrongFactor(await send(one)); } finally { held.release(); }
+  assert.equal((await first).statusCode, 200);
+
+  // A later use of the same passkey finishes first.
+  const [slow, quick] = [await start(), await start()];
+  held = holdStatement(complete);
+  first = send(slow);
+  await held.reachedBy(first);
+  try { assert.equal((await send(quick)).statusCode, 200); } finally { held.release(); }
+  wrongFactor(await first);
+  assert.deepEqual(await counts(org.tenantId, s.userId), { window: 1, row: 0, blocked: false }, "counted toward the window only");
+
+  // The passkey is removed, or everything is, after the response was verified.
+  for (const [remove, reason] of [
+    [() => rows(org.tenantId, "UPDATE webauthn_credentials SET disabled_at = now() WHERE id = $1", [passkey.id]), "overtaken"],
+    [() => rows(org.tenantId, "DELETE FROM webauthn_credentials WHERE id = $1", [passkey.id]), "challenge_dead"],
+  ] as const) {
+    await rows(org.tenantId, "UPDATE webauthn_credentials SET disabled_at = NULL WHERE id = $1", [passkey.id]);
+    const x = await start();
+    held = holdStatement(complete);
+    first = send(x);
+    await held.reachedBy(first);
+    try { await remove(); } finally { held.release(); }
+    wrongFactor(await first);
+    assert.equal(must((await auditOf(org.tenantId)).findLast((e) => e.action === "auth.mfa.verify")).metadata.reason, reason);
+  }
+  assert.deepEqual(countAudit(await auditOf(org.tenantId), "auth.mfa.verify", "failure", "overtaken"), 2);
+  await d.close();
+});
+
+// ---------- step-up (contract sections 4.3, 4.4) ----------
+
+const askStepUp = (s: Signed): Promise<Res> => A.inject({ method: "POST", url: "/auth/step-up/options", headers: sess(s, false) });
+const stepUpOptions = async (s: Signed) => {
+  const res = await askStepUp(s);
+  assert.equal(res.statusCode, 200, res.body);
+  return res.json<Choices>();
+};
+const stepUpWith = (s: Signed, passkey: Json): Promise<Res> => A.inject({ method: "POST", url: "/auth/step-up", headers: sess(s), payload: { passkey } });
+const regenerate = (s: Signed): Promise<Res> => A.inject({ method: "POST", url: "/me/mfa/recovery-codes/regenerate", headers: sess(s, false) });
+
+test("22, 5. step-up with a passkey: the session's check is fresh again, and recovery codes can be made anew", async () => {
+  const { org, s, passkey, codes, d } = await passkeyOwner("pk-stepup");
+  advance(301);
+  expectError(await regenerate(s), 403, "step_up_required");
+  const { methods, passkey_options: options } = await stepUpOptions(s);
+  assert.deepEqual(methods, ["passkey"], "recovery codes are not offered at step-up");
+  const [kept] = await rows<{ challenge: Buffer }>(org.tenantId, "SELECT challenge FROM webauthn_challenges WHERE purpose = 'step_up' AND session_id = $1", [s.sessionId]);
+  const [row] = await stored(org.tenantId, s.userId);
+  assert.deepEqual(options, {
+    rpId: "localhost", challenge: kept.challenge.toString("base64url"), timeout: 300_000, userVerification: "required",
+    allowCredentials: [{ id: row.credential_id.toString("base64url"), type: "public-key", transports: ["internal"] }],
+  });
+  const res = await stepUpWith(s, await d.get(must(options)));
+  assert.equal(res.statusCode, 200, res.body);
+  assert.deepEqual(res.json(), { status: "verified", mfa_verified_at: clock().toISOString() });
+  const after = await sessionRow(org.tenantId, s.sessionId);
+  assert.deepEqual([after.auth_methods, after.passkey_ids, after.mfa_verified_at?.toISOString()], [["pwd", "passkey"], [passkey.id], clock().toISOString()]);
+  assert.deepEqual((await stored(org.tenantId, s.userId)).map((p) => [Number(p.sign_count), p.last_used_at?.toISOString()]), [[2, clock().toISOString()]]);
+  const event = must((await auditOf(org.tenantId)).findLast((e) => e.action === "auth.step_up"));
+  assert.deepEqual([event.outcome, event.resource_id, event.metadata], ["success", s.sessionId, { method: "passkey" }]);
+
+  const fresh = await regenerate(s);
+  assert.equal(fresh.statusCode, 200, fresh.body);
+  assert.equal(fresh.json<RecoveryCodes>().recovery_codes.length, 10);
+  wrongFactor(await verify(A, org.slug, await ownerPassword(org), { recovery_code: codes[0] }));
+  await d.close();
+
+  // A session signed in with the app: the passkey is added to what it used. The app still works there.
+  const both = await orgWithEnrolledOwner(A, sentA, "pk-stepup-both");
+  const o = both.owner;
+  const key = await device();
+  const added = (await register(o.session, await key.create(await optionsOf(o.session)))).json<Registered>().passkey;
+  assert.deepEqual((await stepUpOptions(o.session)).methods, ["totp", "passkey"]);
+  for (let i = 0; i < 2; i++) assert.equal((await stepUpWith(o.session, await key.get(must((await stepUpOptions(o.session)).passkey_options)))).statusCode, 200);
+  const used = await sessionRow(both.org.tenantId, o.session.sessionId);
+  assert.deepEqual([used.auth_methods, used.passkey_ids], [["pwd", "otp", "passkey"], [added.id]]);
+  assert.equal((await stepUp(A, o.session, freshCode(o.secret))).statusCode, 200);
+  await key.close();
+
+  // No second factor: nothing to step up with.
+  const none = await createOrg(A, sentA, { slug: "pk-stepup-none", mfaRequired: false });
+  const n = await loginSession(A, none.slug, none.ownerEmail, none.ownerPassword);
+  expectError(await askStepUp(n), 409, "mfa_not_enrolled");
+  expectError(await askStepUp({ ...n, csrf: "wrong" }), 403, "csrf_failed");
+});
+
+test("22. a refused passkey at step-up counts on the session only, and the fifth ends it", async () => {
+  const { org, s, passkey, d } = await passkeyOwner("pk-stepup-refused");
+  const two = await passkeyLogin(org, d);
+  const refused = async (x: Signed, made: Json) => { wrongFactor(await stepUpWith(x, made)); };
+  const options = async (x = s) => must((await stepUpOptions(x)).passkey_options);
+
+  const made = await d.get(await options());
+  await refused(two, made); // the other session has no challenge
+  const old = await d.get(await options(two));
+  await options(two);
+  await refused(two, old); // replaced by a newer one
+  assert.equal((await stepUpWith(s, made)).statusCode, 200);
+  await refused(s, made); // used
+  await d.verifiesUser(false);
+  await refused(s, await d.get({ ...await options(), userVerification: "discouraged" }));
+  await d.verifiesUser(true);
+  const late = await d.get(await options());
+  advance(301);
+  await refused(s, late);
+  const live = await options();
+  await rows(org.tenantId, "UPDATE webauthn_credentials SET disabled_at = now() WHERE id = $1", [passkey.id]);
+  await refused(s, await d.get(live));
+  assert.equal(await isAlive(A, s.cookie), true, "four refusals");
+  await rows(org.tenantId, "UPDATE webauthn_credentials SET disabled_at = NULL WHERE id = $1", [passkey.id]);
+  const stranger = await device();
+  const elsewhere = await createOrg(A, sentA, { slug: "pk-stepup-stranger", mfaRequired: false });
+  const e = await loginSession(A, elsewhere.slug, elsewhere.ownerEmail, elsewhere.ownerPassword);
+  assert.equal((await register(e, await stranger.create(await optionsOf(e)))).statusCode, 201);
+  await refused(s, await stranger.get({ ...await options(), allowCredentials: [] }));
+  assert.equal(await isAlive(A, s.cookie), false, "the fifth");
+  assert.equal(await isAlive(A, two.cookie), true);
+
+  assert.deepEqual(await counts(org.tenantId, s.userId), { window: 0, row: 0, blocked: false }, "nothing on the account");
+  const audit = await auditOf(org.tenantId);
+  assert.deepEqual(audit.filter((x) => x.action === "auth.step_up" && x.outcome === "failure").map((x) => x.metadata.reason),
+    ["challenge_dead", "bad_passkey", "challenge_dead", "bad_passkey", "challenge_dead", "disabled_passkey", "unknown_passkey"]);
+  assert.ok(hasAudit(audit, "session.revoked", "success", { reason: "step_up_failures", failures: 5 }));
+  expectError(await A.inject({ method: "POST", url: "/auth/step-up", headers: sess(two), payload: { passkey: made, code: "123456" } }), 400, "invalid_request");
+  expectError(await A.inject({ method: "POST", url: "/auth/step-up", headers: sess(two), payload: {} }), 400, "invalid_request");
+  await d.close();
+  await stranger.close();
+});
+
+test("19. a count that does not go up at step-up: the passkey is disabled, and this session, which used it, ends", async () => {
+  const { org, s, passkey, d } = await passkeyOwner("pk-stepup-count");
+  const thief = await device();
+  await d.copyTo(thief, 1);
+  assert.equal((await stepUpWith(s, await d.get(must((await stepUpOptions(s)).passkey_options)))).statusCode, 200);
+  wrongFactor(await stepUpWith(s, await thief.get(must((await stepUpOptions(s)).passkey_options))));
+  assert.equal(await isAlive(A, s.cookie), false);
+  assert.equal((await sessionRow(org.tenantId, s.sessionId)).revoked_reason, "passkey_disabled");
+  const audit = await auditOf(org.tenantId);
+  assert.equal(countAudit(audit, "auth.step_up", "failure", "sign_count"), 1);
+  assert.deepEqual(must(audit.find((e) => e.action === "mfa.passkey.disable")).metadata,
+    { reason: "sign_count", stored_count: 2, received_count: 2, via: "step_up", sessions_ended: 1 });
+  assert.equal(must(audit.find((e) => e.action === "mfa.passkey.disable")).resource_id, passkey.id);
+  assert.equal(mailsTo(org.ownerEmail, "passkey_disabled"), 1);
+  assert.deepEqual(await counts(org.tenantId, s.userId), { window: 0, row: 0, blocked: false });
+  await d.close();
+  await thief.close();
+});
+
+test("step-up that meets another request: a passkey that was disabled in between does not make the check fresh", async () => {
+  const { org, s, passkey, d } = await passkeyOwner("pk-stepup-overlap");
+  advance(301);
+  const made = await d.get(must((await stepUpOptions(s)).passkey_options));
+  const held = holdStatement(/SELECT 1 FROM users .* FOR NO KEY UPDATE/);
+  const waiting = stepUpWith(s, made);
+  await held.reachedBy(waiting);
+  try { await rows(org.tenantId, "UPDATE webauthn_credentials SET disabled_at = now() WHERE id = $1", [passkey.id]); } finally { held.release(); }
+  wrongFactor(await waiting);
+  expectError(await regenerate(s), 403, "step_up_required");
+  assert.equal(countAudit(await auditOf(org.tenantId), "auth.step_up", "failure", "overtaken"), 1);
+  await d.close();
+});
+
+// ---------- the sign-in pages: adding a passkey, and using one after the password ----------
 
 const PASSKEY_CSP = "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; base-uri 'none'; frame-ancestors 'none'";
 const PAGE_CSP = "default-src 'none'; style-src 'self'; img-src 'self'; base-uri 'none'; frame-ancestors 'none'";
+
+/** The product, for the organisation and its owner. Gives the owner's id. */
+async function giveProduct(org: Org): Promise<string> {
+  await runAppCommand(["enable", "--slug", org.slug, "--app", PRODUCT.key], testConfig({ MIGRATION_DATABASE_URL: ownerUrl.toString() }));
+  const userId = await userIdByEmail(org.tenantId, org.ownerEmail);
+  await rows(org.tenantId,
+    "INSERT INTO user_application_roles (tenant_id, user_id, application_id, role_key) SELECT $1, $2, id, 'member' FROM applications WHERE key = $3",
+    [org.tenantId, userId, PRODUCT.key]);
+  return userId;
+}
+/** The browser follows the product's link to the sign-in page. */
+const toSignIn = (d: Device, over: Record<string, string> = {}) => d.page.goto(ORIGIN + new Browser(A, ORIGIN).authUrl(PRODUCT, over));
+/** The owner's password on the sign-in page. */
+async function passwordOnPage(d: Device, org: Org) {
+  await d.page.getByLabel("Organisation").fill(org.slug);
+  await d.page.getByLabel("Email").fill(org.ownerEmail);
+  await d.page.getByLabel("Password").fill(org.ownerPassword);
+  return press(d, "Sign in");
+}
+/** The browser is back at the product: the tokens it gets there. */
+async function tokensAtProduct(d: Device) {
+  assert.equal(await d.page.title(), "Back at the product");
+  return tokensFor(A, ORIGIN, PRODUCT, must(new URL(d.page.url()).searchParams.get("code")));
+}
+const refresh = (refreshToken: string | undefined): Promise<Res> =>
+  tokenRequest(A, ORIGIN, PRODUCT, { grant_type: "refresh_token", refresh_token: must(refreshToken) });
 
 /** Clicks a button, and gives the answer of the page it leads to on the service. */
 async function press(d: Device, name: string): Promise<{ status: number; headers: Record<string, string>; body: string }> {
@@ -496,11 +980,7 @@ async function press(d: Device, name: string): Promise<{ status: number; headers
 
 test("the enrollment page offers a passkey: the one script, the recovery codes once, and back at the product (sections 2.9, 6.1)", async () => {
   const org = await createOrg(A, sentA, { slug: "pk-page" }); // requires a second factor
-  await runAppCommand(["enable", "--slug", org.slug, "--app", PRODUCT.key], testConfig({ MIGRATION_DATABASE_URL: ownerUrl.toString() }));
-  const userId = (await rows<{ id: string }>(org.tenantId, "SELECT id FROM users WHERE tenant_id = $1", [org.tenantId]))[0].id;
-  await rows(org.tenantId,
-    "INSERT INTO user_application_roles (tenant_id, user_id, application_id, role_key) SELECT $1, $2, id, 'member' FROM applications WHERE key = $3",
-    [org.tenantId, userId, PRODUCT.key]);
+  const userId = await giveProduct(org);
 
   const script = await A.inject({ method: "GET", url: "/signin/passkey.js" });
   assert.deepEqual([script.statusCode, script.headers["content-type"], script.headers["cache-control"], script.headers["x-content-type-options"]],
@@ -511,11 +991,8 @@ test("the enrollment page offers a passkey: the one script, the recovery codes o
   const complaints: string[] = [];
   d.page.on("pageerror", (e) => { complaints.push(e.message); });
   d.page.on("console", (m) => { if (m.type() === "error" && !m.text().includes("status of 401")) complaints.push(m.text()); });
-  await d.page.goto(ORIGIN + new Browser(A, ORIGIN).authUrl(PRODUCT));
-  await d.page.getByLabel("Organisation").fill(org.slug);
-  await d.page.getByLabel("Email").fill(org.ownerEmail);
-  await d.page.getByLabel("Password").fill(org.ownerPassword);
-  const choice = await press(d, "Sign in");
+  await toSignIn(d);
+  const choice = await passwordOnPage(d, org);
   assert.equal(await d.page.title(), "Set up a second factor");
   assert.equal(choice.headers["content-security-policy"], PAGE_CSP);
   assert.doesNotMatch(choice.body, /<script/);
@@ -545,12 +1022,77 @@ test("the enrollment page offers a passkey: the one script, the recovery codes o
   assert.deepEqual((await stored(org.tenantId, userId)).map((p) => p.name), ["Kitchen <tablet>"]);
 
   await press(d, "Continue");
-  assert.equal(await d.page.title(), "Back at the product");
-  const back = new URL(d.page.url());
-  const code = must(back.searchParams.get("code"));
-  const { claims } = await readIdToken(A, ORIGIN, (await tokensFor(A, ORIGIN, PRODUCT, code)).id_token);
+  const { claims } = await readIdToken(A, ORIGIN, (await tokensAtProduct(d)).id_token);
   assert.deepEqual([claims.sub, claims.amr, claims.acr], [userId, ["pwd", "hwk", "user", "mfa"], "urn:whh:acr:mfa"]);
   assert.deepEqual(complaints, []);
+  await d.close();
+});
+
+test("a first passkey added during a sign-in that prompt=login asked for: Continue ends at the product, with no second sign-in", async () => {
+  const org = await createOrg(A, sentA, { slug: "pk-page-fresh", mfaRequired: false });
+  const userId = await giveProduct(org);
+  const d = await device();
+  // The organisation asks for no second factor; the product does. So the password gives a full session first.
+  await toSignIn(d, { prompt: "login", acr_values: "urn:whh:acr:mfa" });
+  await passwordOnPage(d, org);
+  assert.equal(await d.page.title(), "Set up a second factor");
+  await d.page.getByLabel("Name for the passkey").fill("Laptop");
+  await press(d, "Add a passkey");
+  await press(d, "Continue");
+  assert.equal(await d.page.title(), "Your recovery codes");
+  await press(d, "Continue");
+  const { claims } = await readIdToken(A, ORIGIN, (await tokensAtProduct(d)).id_token);
+  assert.deepEqual([claims.sub, claims.acr], [userId, "urn:whh:acr:mfa"]);
+  await d.close();
+});
+
+test("15, 21. the second-factor page: it offers what the account has, a passkey signs in, and prompt=login and max_age accept it", async () => {
+  const { org, passkey, d } = await passkeyOwner("pk-factor-page");
+  const userId = await giveProduct(org);
+  await toSignIn(d);
+  const asked = await passwordOnPage(d, org);
+  assert.equal(await d.page.title(), "Second factor");
+  assert.deepEqual([asked.status, asked.headers["content-security-policy"], asked.body.match(/<script/g)?.length], [200, PASSKEY_CSP, 1]);
+  assert.equal(await d.page.getByLabel("Code from your authenticator app").count(), 0, "the account has no app");
+  assert.equal(await d.page.getByLabel("Recovery code").count(), 1);
+
+  // Cancelled in the browser: the page again, with a new challenge. A wrong recovery code: its own sentence.
+  const challenge = () => d.page.locator("#options").inputValue().then((v) => (JSON.parse(v) as { challenge: string }).challenge);
+  const before = await challenge();
+  await d.verifiesUser(false);
+  assert.equal((await press(d, "Use a passkey")).status, 401);
+  assert.equal(await d.page.getByText("That passkey did not work.").count(), 1);
+  assert.notEqual(await challenge(), before);
+  assert.deepEqual(await counts(org.tenantId, userId), { window: 0, row: 0, blocked: false }, "nothing was sent, nothing is counted");
+  await d.page.getByLabel("Recovery code").fill("AAAA-AAAA-AAAA-AAAA");
+  assert.equal((await press(d, "Continue")).status, 401);
+  assert.equal(await d.page.getByText("That code did not work.").count(), 1);
+
+  await d.verifiesUser(true);
+  await press(d, "Use a passkey");
+  const { claims } = await readIdToken(A, ORIGIN, (await tokensAtProduct(d)).id_token);
+  assert.deepEqual([claims.sub, claims.amr, claims.acr], [userId, ["pwd", "hwk", "user", "mfa"], "urn:whh:acr:mfa"]);
+  const [signedIn] = await rows<{ passkey_ids: string[] }>(org.tenantId, "SELECT passkey_ids FROM sessions WHERE user_id = $1 AND revoked_at IS NULL ORDER BY created_at DESC LIMIT 1", [userId]);
+  assert.deepEqual(signedIn.passkey_ids, [passkey.id]);
+
+  // Asked to sign in again: the passkey sign-in on these pages is the fresh one.
+  for (const again of [{ prompt: "login" }, { max_age: "0" }] as Array<Record<string, string>>) {
+    advance(5);
+    await toSignIn(d, again);
+    await passwordOnPage(d, org);
+    await press(d, "Use a passkey");
+    const fresh = await readIdToken(A, ORIGIN, (await tokensAtProduct(d)).id_token);
+    assert.deepEqual(fresh.claims.amr, ["pwd", "hwk", "user", "mfa"]);
+  }
+
+  // A passkey that is disabled is not offered, and the page has no script.
+  await rows(org.tenantId, "UPDATE webauthn_credentials SET disabled_at = now() WHERE id = $1", [passkey.id]);
+  await d.context.clearCookies();
+  await toSignIn(d);
+  const without = await passwordOnPage(d, org);
+  assert.equal(await d.page.title(), "Second factor");
+  assert.deepEqual([without.headers["content-security-policy"], without.body.match(/<script/g)], [PAGE_CSP, null]);
+  assert.equal(await d.page.getByRole("button", { name: "Use a passkey" }).count(), 0);
   await d.close();
 });
 

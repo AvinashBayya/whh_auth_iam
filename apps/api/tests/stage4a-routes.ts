@@ -13,4 +13,7 @@ export const STAGE4A_ROUTES: readonly string[] = [
   "GET /signin/passkey.js",
   "POST /interaction/:uid/enroll/passkey/start",
   "POST /interaction/:uid/enroll/passkey",
+  // A passkey as the second factor, and at step-up (section 4).
+  "POST /t/:slug/auth/mfa/options",
+  "POST /auth/step-up/options",
 ];

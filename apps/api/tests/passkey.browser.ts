@@ -90,6 +90,21 @@ export class Device {
     assert.ok(made, `the browser refused: ${String(refused)}`);
     return made;
   }
+  /** The browser signs with a passkey it has, for the service's options. */
+  async get(options: Json): Promise<Made> {
+    const { made, refused } = await this.ask("get", options);
+    assert.ok(made, `the browser refused: ${String(refused)}`);
+    return made;
+  }
+  /** This device's one passkey, copied to `other` as its provider or a thief might, with a count of its own. */
+  async copyTo(other: Device, signCount: number): Promise<void> {
+    const { credentials: [credential] } = await this.cdp.send("WebAuthn.getCredentials", { authenticatorId: this.authenticatorId });
+    await other.cdp.send("WebAuthn.addCredential", { authenticatorId: other.authenticatorId, credential: { ...credential, signCount } });
+  }
+  /** Whether the authenticator recognises its user from now on. */
+  async verifiesUser(yes: boolean): Promise<void> {
+    await this.cdp.send("WebAuthn.setUserVerified", { authenticatorId: this.authenticatorId, isUserVerified: yes });
+  }
   /** The name of the browser's own refusal. */
   async refusal(kind: "create" | "get", options: Json): Promise<string> {
     const { refused } = await this.ask(kind, options);

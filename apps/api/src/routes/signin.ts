@@ -18,13 +18,13 @@ import { recordAudit } from "../db/tenant-db.ts";
 import type { FullMailer } from "../email/mailer.ts";
 import { confirmTotpEnrollment, startTotpEnrollment } from "../flows/enroll.ts";
 import { passwordLogin } from "../flows/login.ts";
-import { secondFactorLogin } from "../flows/mfa-login.ts";
+import { secondFactorLogin, secondFactorOptions } from "../flows/mfa-login.ts";
 import { finishPasskeyRegistration, startPasskeyRegistration } from "../flows/passkeys.ts";
 import { clearCookieHeader, computeCsrfToken, mfaCookieHeader, parseCookie, sessionCookieHeader, verifyCsrfToken } from "../http/cookies.ts";
 import { HttpError } from "../http/errors.ts";
 import { auditWriteFailed, clientIp, clientUserAgent, requireAllowedOrigin, type FormCsrf } from "../http/guards.ts";
 import {
-  emailSchema, jsonText, mfaVerifyBodySchema, passkeyNameSchema, registrationResponseSchema, totpCodeSchema,
+  authenticationResponseSchema, emailSchema, jsonText, mfaVerifyBodySchema, passkeyNameSchema, registrationResponseSchema, totpCodeSchema,
 } from "../http/schemas.ts";
 import {
   enrollCodePage, enrolledPage, enrollStartPage, errorPage, PAGE_HEADERS, PASSKEY_PAGE_HEADERS, PASSKEY_SCRIPT,
@@ -49,6 +49,7 @@ type Interaction = Awaited<ReturnType<Provider["interactionDetails"]>>;
 
 const LOGIN_FAILED = "The organisation, email or password is not right.";
 const CODE_FAILED = "That code did not work.";
+const PASSKEY_FAILED = "That passkey did not work.";
 const PASSKEY_NOT_ADDED = "That passkey could not be added.";
 const GONE = "This sign-in has expired. Go back to the application and start again.";
 const SCOPES = new Set(["openid", "profile", "email", "offline_access"]);
@@ -254,6 +255,24 @@ export function signinRoutes(deps: SigninDeps) {
       return proceed(req, reply, interaction, await productSession(parseCookie(req.headers.cookie, cfg.session.cookieName), clock));
     });
 
+    /**
+     * Section 5.4: the second-factor page, with what the account of this login challenge can use and a
+     * new challenge for its passkeys. A login challenge that is over shows what every account may have.
+     */
+    async function askSecondFactor(
+      req: FastifyRequest, reply: FastifyReply, v: { uid: string; appName: string; org: string; error?: string },
+      challengeToken: string | undefined, status: number, cookies: string[] = [],
+    ) {
+      const usable: Partial<Awaited<ReturnType<typeof secondFactorOptions>>> = await secondFactorOptions(req, deps, { slug: v.org, challengeToken })
+        .catch((err: unknown) => {
+          if (err instanceof HttpError && err.statusCode === 401) return {};
+          throw err;
+        });
+      const { methods = ["totp", "recovery_code"], passkey_options: passkeyOptions } = usable;
+      return page(reply, status, secondFactorPage({ ...v, csrf: csrfFor(v.uid), methods, ...(passkeyOptions ? { passkeyOptions } : {}) }),
+        cookies, passkeyOptions ? PASSKEY_PAGE_HEADERS : PAGE_HEADERS);
+    }
+
     // Section 5.3.
     const loginFields = z.object({ org: z.string().min(1).max(64), email: emailSchema, password: z.string().min(1).max(1024) });
     app.post<{ Params: { uid: string } }>("/interaction/:uid/login", async (req, reply) => {
@@ -276,7 +295,7 @@ export function signinRoutes(deps: SigninDeps) {
         throw err;
       }
       if (outcome.kind === "mfa_required") {
-        return page(reply, 200, secondFactorPage({ uid, csrf: csrfFor(uid), appName, org: parsed.data.org }),
+        return askSecondFactor(req, reply, { uid, appName, org: parsed.data.org }, outcome.challengeToken, 200,
           [mfaCookieHeader(cfg.session.mfaCookieName, outcome.challengeToken, cfg.session.mfaChallengeTtlSeconds)]);
       }
       const cookie = sessionCookieHeader(cfg.session.cookieName, outcome.session.rawToken);
@@ -286,15 +305,17 @@ export function signinRoutes(deps: SigninDeps) {
       return proceed(req, reply, await interactionOf(req, reply, uid) ?? interaction, session, [cookie]);
     });
 
-    // Section 5.4.
+    // Section 5.4. The script sends an empty `passkey` when the browser gave none.
     app.post<{ Params: { uid: string } }>("/interaction/:uid/mfa", async (req, reply) => {
       const interaction = await formPost(req, reply);
       if (!interaction) return reply;
       const uid = interaction.uid;
-      const { org = "", code, recovery_code } = fields(req);
+      const { org = "", code, recovery_code, passkey } = fields(req);
+      const byPasskey = Object.hasOwn(req.body as object, "passkey");
       const appName = (await findApplicationByKey(String(interaction.params.client_id)))?.name ?? "";
-      const again = () => page(reply, 401, secondFactorPage({ uid, csrf: csrfFor(uid), appName, org, error: CODE_FAILED }));
-      const parsed = mfaVerifyBodySchema.safeParse({ ...(code !== undefined ? { code } : {}), ...(recovery_code !== undefined ? { recovery_code } : {}) });
+      const again = () => askSecondFactor(req, reply, { uid, appName, org, error: byPasskey ? PASSKEY_FAILED : CODE_FAILED },
+        parseCookie(req.headers.cookie, cfg.session.mfaCookieName), 401);
+      const parsed = mfaVerifyBodySchema.safeParse({ code, recovery_code, passkey: jsonText(authenticationResponseSchema).safeParse(passkey).data });
       if (!parsed.success || !org) return again();
       let done;
       try {

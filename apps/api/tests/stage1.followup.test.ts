@@ -90,6 +90,7 @@ const PUBLIC = [
   "POST /interaction/:uid/enroll/start", "POST /interaction/:uid/enroll/confirm", "POST /interaction/:uid/continue",
   // Stage 4a: a passkey on the enrollment page, and the passkey pages' script.
   "GET /signin/passkey.js", "POST /interaction/:uid/enroll/passkey/start", "POST /interaction/:uid/enroll/passkey",
+  "POST /t/:slug/auth/mfa/options",
 ];
 /** The routes that have opted in to an enroll_only session: who am I, sign out, and enrolling. */
 const ENROLL_ONLY_ALLOWED = ["GET /me", "POST /auth/logout", "GET /me/mfa", "POST /me/mfa/totp/start", "POST /me/mfa/totp/confirm",
@@ -103,6 +104,7 @@ const FULL_ONLY: Record<string, { payload?: Record<string, unknown> }> = {
   "DELETE /me/mfa": {},
   "POST /me/mfa/recovery-codes/regenerate": {},
   "POST /auth/step-up": { payload: { code: "123456" } },
+  "POST /auth/step-up/options": {}, // stage 4a
   "POST /invitations": { payload: { email: "someone@m2.test", role: "member" } },
   "GET /invitations": {},
   "DELETE /invitations/:id": {},

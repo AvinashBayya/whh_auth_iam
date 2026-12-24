@@ -29,6 +29,7 @@ export interface SecurityMailer {
   sendOperatorUnlockRequired(to: string, slug: string): Promise<void>;
   // Stage 4a, contract section 2.12.
   sendPasskeyAdded(to: string, slug: string): Promise<void>;
+  sendPasskeyDisabled(to: string, slug: string): Promise<void>;
 }
 
 export type FullMailer = Mailer & SecurityMailer;
@@ -96,6 +97,10 @@ export const messages = {
   passkeyAdded: (): Message => ({
     subject: "A passkey was added to your account",
     text: `A passkey was added to your account. It can now be used to sign in.\n\n${CONTACT}`,
+  }),
+  passkeyDisabled: (): Message => ({
+    subject: "A passkey on your account was switched off",
+    text: `A passkey on your account was used in a way that suggests someone may have copied it. That attempt was refused, the passkey no longer works, and every session that was signed in with it has been ended.\n\nRemove that passkey from your account and add a new one.\n\n${CONTACT}`,
   }),
   /** As unlockRequired, when nobody in the organisation is allowed to unlock this account. */
   operatorUnlockRequired: (): Message => ({
@@ -185,6 +190,7 @@ export function createMailer(cfg: AppConfig): FullMailer {
       deliver(to, messages.accountBlocked(blockedEmail, unlockRequired, `${cfg.origins.web}/t/${encodeURIComponent(slug)}/login`), "account blocked"),
     sendOperatorUnlockRequired: (to) => deliver(to, messages.operatorUnlockRequired(), "operator unlock required"),
     sendPasskeyAdded: (to) => deliver(to, messages.passkeyAdded(), "passkey added"),
+    sendPasskeyDisabled: (to) => deliver(to, messages.passkeyDisabled(), "passkey disabled"),
     sendPasswordKnown: (to, slug) =>
       deliver(to, messages.passwordKnown(`${cfg.origins.web}/t/${encodeURIComponent(slug)}/login`), "password known"),
   };
@@ -198,7 +204,7 @@ export function completeMailer(m: Mailer & Partial<SecurityMailer>, onMissing: (
   const names: (keyof SecurityMailer)[] = [
     "sendPasswordReset", "sendMfaEnrolled", "sendMfaRemoved", "sendMfaReset",
     "sendRecoveryCodeUsed", "sendPasswordChanged", "sendPasswordResetDone", "sendPasswordResetRequired",
-    "sendPasswordKnown", "sendAccountBlocked", "sendOperatorUnlockRequired", "sendPasskeyAdded",
+    "sendPasswordKnown", "sendAccountBlocked", "sendOperatorUnlockRequired", "sendPasskeyAdded", "sendPasskeyDisabled",
   ];
   const filled: Partial<SecurityMailer> = {};
   for (const name of names) {

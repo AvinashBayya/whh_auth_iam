@@ -115,17 +115,32 @@ ${csrfField(v.csrf)}
 </form>`);
 }
 
-/** Section 5.4. One form: a one-time code, or a recovery code. */
-export function secondFactorPage(v: { uid: string; csrf: string; appName: string; org: string; error?: string }): string {
-  return renderPage("Second factor", `${intro(v.appName)}${errorLine(v.error)}<form method="post" action="/interaction/${escapeHtml(v.uid)}/mfa">
+/**
+ * Section 5.4, with what the account has (stage 4a contract section 6.1): a form for a passkey, which
+ * makes it a passkey page, and a form for a one-time code or a recovery code.
+ */
+export function secondFactorPage(v: {
+  uid: string; csrf: string; appName: string; org: string; methods: readonly string[]; passkeyOptions?: object; error?: string;
+}): string {
+  const form = (attribute: string, body: string) => `<form method="post" action="/interaction/${escapeHtml(v.uid)}/mfa"${attribute}>
 ${csrfField(v.csrf)}
 <input type="hidden" name="org" value="${escapeHtml(v.org)}">
-<label for="code">Code from your authenticator app</label>
+${body}
+</form>`;
+  const app = v.methods.includes("totp");
+  const code = app ? `<label for="code">Code from your authenticator app</label>
 <input type="text" id="code" name="code" inputmode="numeric" autocomplete="one-time-code" pattern="[0-9]{6}">
-<label for="recovery_code">Or a recovery code</label>
+` : "";
+  const recovery = v.methods.includes("recovery_code") ? `<label for="recovery_code">${app ? "Or a recovery code" : "Recovery code"}</label>
 <input type="text" id="recovery_code" name="recovery_code" autocomplete="off">
-<button type="submit">Continue</button>
-</form>`);
+` : "";
+  const forms = [
+    ...(v.passkeyOptions ? [form(` data-passkey="get"`, `${passkeyFields(v.passkeyOptions)}\n<button type="submit">Use a passkey</button>`)] : []),
+    ...(code || recovery ? [form("", `${code}${recovery}<button type="submit">Continue</button>`)] : []),
+  ];
+  return renderPage("Second factor", `${intro(v.appName)}${errorLine(v.error)}${forms.join("\n")
+    || "<p>None of your second factors can be used. Ask your organisation's administrator to reset them.</p>"}`,
+  v.passkeyOptions ? PASSKEY_SCRIPT_TAG : "");
 }
 
 /**

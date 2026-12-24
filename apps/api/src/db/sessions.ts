@@ -123,11 +123,11 @@ export async function revokeUserSessions(
 
 /**
  * End every live session of the user that used `factor`, the current one included, and no other
- * (stage 4a contract section 2.4): the factor was removed while the user has another. Their
- * product grants end with them. Returns how many were ended.
+ * (stage 4a contract section 2.4): the factor was removed while the user has another, or it is a
+ * passkey that was disabled. Their product grants end with them. Returns how many were ended.
  */
 export async function endSessionsThatUsed(
-  db: PoolClient, tenantId: string, userId: string, factor: SecondFactor, reason: "mfa_removed",
+  db: PoolClient, tenantId: string, userId: string, factor: SecondFactor, reason: "mfa_removed" | "passkey_disabled",
 ): Promise<number> {
   const r = await db.query(
     `UPDATE sessions SET revoked_at = now(), revoked_reason = $3
