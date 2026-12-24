@@ -108,19 +108,22 @@ In the brief's order (contract `docs/api/stage-4a-contract.md`), each test first
 | 2 | `user_has_second_factor()` and its six call sites (section 2.3), sessions and recovery codes (2.4, 2.8) | Done, `f62682c`. Seven tests in `stage4a.passkeys.test.ts`, written first and seen failing, except the enrollment page's (written after the code; its page is new). 16 breaks of the code each caught. Existing test changed: `stage2.acceptance.test.ts` test 3 (approval 18). Stage 2 contract section 15 points to the changes. That a product grant of a passkey session still refreshes after the app is removed (B-2) is tested in the browser with item 4 |
 | 3 | `@simplewebauthn/server` 14.2.1 (decision 134), registration on the JSON API and the enrollment page (sections 2.2, 2.6, 2.9, 3, 6.1); the `WEBAUTHN_*` settings removed (approval 10) | Done, this commit. 15 tests in `browser/passkeys.test.ts` with Chromium's own virtual authenticator, 13 written first and seen failing on the committed code, for the missing routes; two written after the code (the enrollment page's forms; an authenticator that names no model). 33 breaks of the code: 30 caught. One (an AAGUID of zeros kept) led to the test on it. Two are caught only by tests that come with item 4: a session that ends between the account's lock and its replacement, and a first passkey added during a sign-in with `prompt=login`. Firefox cannot run them (decision 133); the coverage run now includes the browser suite, and CI runs it under both owners. Lists that gained entries (permission 1): `stage1.followup.test.ts` `PUBLIC`, `ENROLL_ONLY_ALLOWED`, and the routes its tour leaves to another file (`stage4a-routes.ts`), which `browser/passkeys.test.ts` checks the same way. For the report: a self attestation is refused (contract section 15, P-4) |
 | 4 | A passkey as the second factor and at step-up | Done, `b5451d2`. 13 tests, written first and seen failing, and two that close item 3's two gaps, written after the code. 43 breaks of the code: 42 caught. The other (a dead challenge counted toward the window lock) got past an assertion that read only one of the two counts; the assertion is tightened, and shown to catch it, in item 5's commit. The app is still offered as before; `flows/step-up.ts` is moved out of `routes/mfa-auth.ts` |
-| 5 | Password-less sign-in | Written, tests first; its own tests pass. **Not committed on `stage-4a`: it waits for the owner's answer below.** Its breaks: one of the first 19 got through (a disabled user's check), and now has a test |
-| 6 | Password removal; invitation completed with a passkey | Written, tests first; its own tests pass (decision 135). Its breaks are queued. Waits behind item 5 |
-| 7 | Management pages | Written, tests first (JSON routes, account pages, step-up page, test 26); its own tests pass. Its breaks are still to be made. Waits behind item 5 |
-| 8 | Emails and events | |
-| 9 | Integration guide | |
+| 5 | Password-less sign-in | Written, tests first; its own tests pass. **Not committed on `stage-4a`: it waits for the owner's answer below.** 27 breaks: 25 caught; the other two (a disabled user's check, the time of the last sign-in) each led to a tighter test, shown to catch it |
+| 6 | Password removal; invitation completed with a passkey | Written, tests first; its own tests pass (decision 135). 30 breaks, all caught. Waits behind item 5 |
+| 7 | Management pages | Written, tests first (JSON routes, account pages, step-up page, test 26); its own tests pass. Acceptance test 4 (an app and three passkeys side by side) was missing and is written after the code, shown to catch a break. 45 breaks: 42 caught; two (a colleague's passkey, an app replacement only started) each led to a new check, written after the code and shown to catch it; one changes nothing that can be seen (the step-up page gives every other refusal again by itself). Waits behind item 5 |
+| 8 | Emails and events | Written, test first: five stage 2 emails reworded where they were true only of an account with an app and no passkey (contract 2.12), the owner-recovery runbook and command name both kinds; each old wording is caught by the test. The message of `step_up_required` no longer asks for a one-time code. The new emails and events came with their items; the contract's events, the catalogue and `docs/events.md` agree. Waits behind item 5 |
+| 9 | Integration guide | Written (contract section 10). Waits behind item 5 |
 
 ## Uncommitted work
 
-Items 5, 6 and 7 of Phase 2 are parked, one commit each, on the local branch
-`parked/stage-4a-items-5-7` (not pushed), and are also in the working tree. Each still needs the
+Items 5 to 9 of Phase 2 are parked, one commit each, on the local branch
+`parked/stage-4a-items-5-9` (not pushed), and are also in the working tree. Each still needs the
 full check before it is committed on `stage-4a`: the full run stops at the first failing file, and
-Stage 3 test 13 fails until the owner has answered. Then items 8 and 9. `docs/prompts/` and `docs/stage-4a-prompt.md` are the owner's
-and are never committed. Nothing is kept only in a temporary folder (the owner's working rule):
+Stage 3 test 13 fails until the owner has answered. Checked together on 24 December, on a throwaway
+copy that also held the change proposed below: `npm test`, `npx eslint .` and `npx knip` clean;
+coverage run 307 of 307, lines 97.5%, branches 89.99%, 6 SQL tests, catalogue 62 pairs; superuser
+run 250 of 250; browser suites with a superuser owner 57 of 57. `docs/prompts/` and
+`docs/stage-4a-prompt.md` are the owner's and are never committed. Nothing is kept only in a temporary folder (the owner's working rule):
 F3 is committed (`984a10e`, decision 120); the commands it was rebuilt with (below, "Kept outside
 the repository") are no longer needed. F1 is `8191466`, F2 `7eb66f6`.
 
