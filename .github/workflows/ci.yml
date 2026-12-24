@@ -62,6 +62,13 @@ jobs:
           OWNER_DATABASE_URL: postgres://postgres:postgres_ci@127.0.0.1:5432/postgres
           TEST_DB: iam_test_su
         run: npm run test:db
+      - name: Real browsers (Playwright 1.66.1, Apache-2.0; Chromium and Firefox; the demo product's sign-in and sign-out; decision 125)
+        env:
+          OWNER_DATABASE_URL: postgres://iam_owner:iam_owner_dev@127.0.0.1:5432/postgres
+          TEST_DB: iam_test_browser
+        run: |
+          npx playwright install --with-deps chromium firefox
+          npm run test:browser
       - name: Migration by an owner that did not create the runtime role warns and still applies
         env:
           PGPASSWORD: postgres_ci

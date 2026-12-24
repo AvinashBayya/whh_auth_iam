@@ -15,9 +15,9 @@ Last updated: 2026-12-23, Claude Opus 5.5 in Claude Code (VS Code extension).
 | Brief | `docs/stage-4a-prompt.md` (the owner's file; untracked, never committed, like `docs/prompts/`) |
 | Phase | 0 (baseline, Stage 3 fixes, CI checks). Report to the owner before Phase 1 |
 | Branch | `stage-4a`, from `main` at `f0ff5c3` |
-| Last commit | The commit that adds this version: "fix(semgrep): AES-GCM tags are 16 bytes; the CORS finding recorded and tested". Before it: `d2df4ee` (Semgrep in CI) |
-| Pushed? | `d2df4ee` pushed. This commit: not yet |
-| Tests on last commit | Run on this commit's tree: `npm test` exit 0 (with `gcm-tag-length.test.ts`); `npm run test:db:coverage` 240/240 pass, lines 96.96%, branches 88.42% (gate 96.23 / 86.64); the superuser run 240/240; SQL tests all pass; `tsc` clean; `npx eslint .` and `npx knip` clean over all code, tests included. On `5c38943` (lint part B), 239/239 (a first superuser run there was cut short by Windows standby, 10:03 to 10:09 on 24 December, and passed when run again in full) |
+| Last commit | The commit that adds this version: "test(browser): Playwright; the demo product's sign-in and sign-out in Chromium and Firefox". Before it: `8ed91b4` (Semgrep findings) |
+| Pushed? | `8ed91b4` pushed. This commit: not yet |
+| Tests on last commit | Run on this commit's tree: `npm test` exit 0; `npm run test:db:coverage` 240/240 pass, lines 96.96%, branches 88.43% (gate 96.23 / 86.64); the superuser run 240/240; `npm run test:browser` 2/2 (Chromium, Firefox); SQL tests all pass; `tsc` clean; `npx eslint .` and `npx knip` clean over all code, tests included. On `8ed91b4`, the same counts without the browser tests |
 
 ## Phase 0 baseline (21-22 December 2026)
 
@@ -31,15 +31,18 @@ Last updated: 2026-12-23, Claude Opus 5.5 in Claude Code (VS Code extension).
 
 ## CI on this branch (latest read in full)
 
-CI 51325636074 on `8191466` (F1), read in full on 23 December: every step passed; 236 of 236
-under each owner; Stage 1 and 2 files alone 23 and 28; coverage 97.29% lines, 88.03% branches;
-gitleaks 86 commits, no leaks; OSV nothing High or Critical; `actions/setup-node` v7.2.0 no longer
-prints the two Node deprecation warnings. New since the baseline: `npm audit` and OSV report four
-moderate advisories, all in development tools only (c8 11 → test-exclude → glob 13.0.7 and
-minimatch 10.2.6: GHSA-qxr8-q827-836c, GHSA-g3hv-75wg-m249, GHSA-c859-jr93-m5j4), and `npm ci`
-warns that glob 13.0.7 is deprecated. Below the High gate, so CI passes. `npm audit fix --force`
-would move c8 back to 10.1.3. For the owner, in the Phase 0 report. CI 51321356018 (`984a10e`)
-and 51318715321 (`56f926b`): success (conclusion only).
+CI 51518885845 on `8ed91b4` (Semgrep findings), read in full on 24 December: every step of the three
+jobs passed. `test`: `npm test`; `npx eslint .` and `npx knip` clean (the new steps); 240 of 240 under
+each owner; Stage 1 and 2 files alone 23 and 28; coverage 97.3% lines, 88.5% branches; `npm audit`
+four moderate. `secrets-and-known-holes`: gitleaks 93 commits, no leaks; OSV nothing High or Critical
+(three below High, the same as before). `security-mistakes`: Semgrep 74 rules on 63 files, 0
+findings (39 files left out by its default ignore list, the tests among them). Warnings, all known:
+`npm ci` says glob 13.0.7 is deprecated; Node's `NODE_TLS_REJECT_UNAUTHORIZED` warning, set on
+purpose by a Stage 2 test (Stage 3 report). The four moderate advisories are in development tools only
+(c8 11 → test-exclude → glob 13.0.7 and minimatch 10.2.6: GHSA-qxr8-q827-836c, GHSA-g3hv-75wg-m249,
+GHSA-c859-jr93-m5j4), below the High gate; `npm audit fix --force` would move c8 back to 10.1.3. For
+the owner, in the Phase 0 report. Earlier: CI 51515139313 (`d2df4ee`) failed only in Semgrep's first
+run, three findings (decision 124); 51515033721 (`3bbefbc`) and 51511930444 (`5c38943`) success.
 
 ## Phase 0 items
 
@@ -55,31 +58,29 @@ and 51318715321 (`56f926b`): success (conclusion only).
 | 4 | CI checks: gitleaks and OSV-Scanner | In CI (decision 116), green in CI 50998940197: no leaks; OSV nothing High or Critical. OSV's deprecated `--output` flag replaced by `--output-file` in `047d6b3` |
 | 4 | CI checks: c8 | In CI (decision 117): baseline lines 96.73%, branches 87.64%. Gate from this commit (owner, B-9; decision 119): fails below 96.23% / 86.64%. CI 51268146648 measured 97.2% / 87.87% |
 | 4 | CI checks: ESLint (strict type-checked), knip | Done, in CI over all code (decision 123). Service code, `packages/core`, demo and scripts clean in `047d6b3` and checked in CI (step "Code rules"; decision 118). Test files (approval 7), in separate commits with both suites before and after, no assertion value or text changed: (A) `3d126b9`, the node:test exception (`test()`, `describe()` and their hooks only, test files only) and ESLint's own fixes, 1,214 findings to 559; (B) `5c38943`, the rest by hand, 559 to 0 (`npx eslint .` clean over all code): `x!` becomes `must(x)` (helpers.ts: fails with an assertion error where `!` failed with a TypeError), answers typed with `.json<T>()` and named answer types in helpers.ts, `String()` around numbers in messages, unused names removed, and five per-line exceptions, each with its reason (three `no-unnecessary-condition` where another callback changes a variable, one `unbound-method`, one `no-confusing-void-expression`); every scripted change checked by script, the rest read line by line; (C) `75c4515`: the six exports no other file uses (`STRONG_PW` in `helpers.ts`, `PAGE_ROUTES`, `TENANT_ROUTES`, `AUDIT_ROUTES` in `stage3-routes.ts`, `CHALLENGE` and `backTo()` in `stage3.browser.ts`) are module-local, each still used in its own file, so `npx knip` is clean. CI (`3bbefbc`, decision 123): step "Code rules" runs `npx eslint .` and a new step runs `npx knip`, over all code, tests included; any finding fails. Audit B-8 closed |
-| 4 | CI checks: Semgrep CE | In CI from `d2df4ee`, job `security-mistakes` (decision 124, approval 8). First run (CI 51515139313, read in full): no account or token needed; 74 rules, 63 files; three findings. This commit: AES-GCM decryption fixes its tag length at 16 bytes (`open()` opened a sealed empty value cut to 4 or 8 bytes; test `packages/core/tests/gcm-tag-length.test.ts` first, seen failing); the CORS finding is a false positive, recorded on the line with `nosemgrep` and its reason, and `apps/api/tests/stage4a.tools.test.ts` shows close but unequal origins get no CORS header (it failed when the check was broken once). Next: read this commit's CI log |
-| 4 | CI checks: Playwright (Chromium, Firefox) | Approved by the owner (approval 9); not yet built |
+| 4 | CI checks: Semgrep CE | In CI from `d2df4ee`, job `security-mistakes` (decision 124, approval 8). First run (CI 51515139313, read in full): no account or token needed; 74 rules, 63 files; three findings. This commit: AES-GCM decryption fixes its tag length at 16 bytes (`open()` opened a sealed empty value cut to 4 or 8 bytes; test `packages/core/tests/gcm-tag-length.test.ts` first, seen failing); the CORS finding is a false positive, recorded on the line with `nosemgrep` and its reason, and `apps/api/tests/stage4a.tools.test.ts` shows close but unequal origins get no CORS header (it failed when the check was broken once). CI 51518885845 on `8ed91b4`: 0 findings |
+| 4 | CI checks: Playwright (Chromium, Firefox) | This commit (decision 125, approval 9): Playwright 1.66.1, exact development dependency; Chromium 161 and Firefox 162 in `%LOCALAPPDATA%\ms-playwright` (1.4 GB; how to remove them in decision 125); `npm run test:browser` runs `apps/api/tests/browser/demo-product.test.ts`, the demo product's sign-in and sign-out in each browser, shown to catch a sign-out that ends no service session and an inline script on the pages; a CI step installs both browsers and runs it |
 | 5 | `docs/STAGE-4A-AUDIT.md` | Done, `39fb4f1` |
 
 ## Next step
 
-Finish Phase 0 with the owner's answers (approvals 4 to 13): F1, F2, F3, the test-file lint and
-ESLint and knip in CI are done. Left: Semgrep in CI (approval 8; Docker image 1.190.0 pinned by
-digest, packs `p/typescript` and `p/nodejs`, `--metrics=off`; read its first CI log and fix or
-record each finding); Playwright (approval 9; 1.66.1, browsers in `%LOCALAPPDATA%\ms-playwright`,
-`npm run test:browser` for the demo product's sign-in and sign-out in Chromium and Firefox, a CI
-step). Then the report before Phase 1. Do not start Phase 1 before the owner answers that report.
+Phase 0 is built: F1 to F5, gitleaks, OSV, c8 with its gate, ESLint and knip over all code, Semgrep
+and Playwright, each in CI. Left: read the CI log of this commit in full, then the Phase 0 report to
+the owner. Do not start Phase 1 before the owner answers that report. Before every commit from now
+on: `npm test`, `npm run test:db:coverage`, the superuser run and `npm run test:browser`.
 
 ## Uncommitted work
 
 None in the tree after this commit. `docs/prompts/` and `docs/stage-4a-prompt.md` are the owner's
 and are never committed. Nothing is kept only in a temporary folder (the owner's working rule):
-F3 is committed (`984a10e`, decision 120), and the scratchpad copy it was rebuilt from is no
-longer needed. F1 is `8191466`, F2 `7eb66f6`.
+F3 is committed (`984a10e`, decision 120); the commands it was rebuilt with (below, "Kept outside
+the repository") are no longer needed. F1 is `8191466`, F2 `7eb66f6`.
 
 ## Waiting for the owner
 
-Nothing. The owner answered the Phase 0 report on 23 December 2026 (below, "Approvals in force"
-4 to 13). Phase 0 continues with F1, F2, F3, the test-file lint, ESLint and knip in CI, Semgrep and
-Playwright, then a report before Phase 1.
+The Phase 0 report, once this commit's CI log is read. The owner answered the first Phase 0 report
+on 23 December 2026 (below, "Approvals in force" 4 to 13); everything those answers asked for in
+Phase 0 is built.
 
 ## Approvals in force
 
@@ -151,7 +152,8 @@ first-party applications, the unused `oidc_clients` table (A-5), and the M-3 rou
 
 ## Kept outside the repository
 
-- F3's recovered build commands: `D:\iam-service-stage0\stage4a-parked\f3-recovery\` (see above).
+- F3's recovered build commands: `D:\iam-service-stage0\stage4a-parked\f3-recovery\`. F3 is committed
+  (`984a10e`), so they are no longer needed; the folder is deleted only if the owner asks.
 - The Stage 3 reviewer's proofs: `D:\iam-service-stage0\stage3-review-proofs\review.proofs.test.ts`.
   Written against `b47062b`. To run: copy into `apps/api/tests/`, then
   `TEST_DB=iam_test_rev node scripts/db-test.mjs --only=review.proofs.test.ts`. Each passing test is

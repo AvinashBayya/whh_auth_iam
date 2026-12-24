@@ -19,6 +19,9 @@ const root = path.join(path.dirname(fileURLToPath(import.meta.url)), "..");
 const onlyArg = process.argv.find((a) => a.startsWith("--only="))?.slice("--only=".length);
 // --name=<pattern>: with --only, run just the tests of that file whose name matches (node --test-name-pattern).
 const nameArg = process.argv.find((a) => a.startsWith("--name="))?.slice("--name=".length);
+// --browser: the real-browser tests (apps/api/tests/browser, Playwright; decision 125) instead of the
+// others. They need the browsers: npx playwright install chromium firefox.
+const browserArg = process.argv.includes("--browser");
 const port = process.env.IAM_DB_PORT ?? "5433";
 const ownerUrl = new URL(process.env.OWNER_DATABASE_URL ?? `postgres://iam_owner:iam_owner_dev@127.0.0.1:${port}/postgres`);
 const testDb = process.env.TEST_DB ?? "iam_test";
@@ -79,7 +82,7 @@ if (!onlyArg) {
 }
 
 console.log("4/4 integration & acceptance tests (as the runtime role iam_app)");
-const testDir = path.join(root, "apps", "api", "tests");
+const testDir = path.join(root, "apps", "api", "tests", ...(browserArg ? ["browser"] : []));
 let testFiles = (await readdir(testDir)).filter((f) => f.endsWith(".test.ts")).sort();
 if (onlyArg) {
   testFiles = testFiles.filter((f) => f === onlyArg);

@@ -32,7 +32,11 @@ npm run db:up       # start PostgreSQL 16 in Docker
 npm run test:db     # fresh test database, migration, isolation, integration & acceptance tests
 npm run test:acceptance         # Stage 1 acceptance tests only
 npm run test:acceptance:stage2  # Stage 2 acceptance tests only
+npm run test:browser            # real browsers: Chromium and Firefox through Playwright
 ```
+
+`npm run test:browser` needs the two browsers once: `npx playwright install chromium firefox`
+(about 1.4 GB, in `%LOCALAPPDATA%\ms-playwright` on Windows; decision 125 says how to remove them).
 
 The Docker database listens on port 5433, so it does not clash with another PostgreSQL on 5432.
 Set `IAM_DB_PORT` to use a different port (for both `db:up` and `test:db`).

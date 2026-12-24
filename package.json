@@ -17,6 +17,7 @@
     "test:unit": "node packages/core/tests/primitives.test.ts && node packages/core/tests/config.test.ts && node packages/core/tests/trusted-proxies.test.ts && node packages/core/tests/seal-for.test.ts && node packages/core/tests/redirect-uri.test.ts && node packages/core/tests/config-stage3.test.ts && node packages/core/tests/gcm-tag-length.test.ts && node apps/api/tests/unit/export-format.test.ts",
     "test:db": "node scripts/db-test.mjs",
     "test:db:coverage": "c8 node scripts/db-test.mjs",
+    "test:browser": "node scripts/db-test.mjs --browser",
     "lint": "eslint . && knip",
     "test:acceptance": "node scripts/db-test.mjs --only=stage1.acceptance.test.ts",
     "test:acceptance:stage2": "node scripts/db-test.mjs --only=stage2.acceptance.test.ts",
@@ -47,6 +48,7 @@
     "jose": "6.3.1",
     "knip": "6.57.0",
     "openid-client": "6.9.1",
+    "playwright": "1.66.1",
     "typescript": "^5.7.0",
     "typescript-eslint": "8.77.0"
   }
