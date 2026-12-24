@@ -113,3 +113,25 @@ jobs:
           ./osv-scanner scan source --lockfile package-lock.json --format json --output-file osv.json || status=$?
           if [ "$status" -gt 1 ]; then echo "osv-scanner failed (exit $status)"; exit 1; fi
           node scripts/osv-gate.mjs osv.json
+
+  # Stage 4a, Phase 0 item 4 (decision 124). Semgrep runs as its Docker image, pinned by digest.
+  # The rule packs come from the Semgrep registry at each run (Semgrep Rules License v1.0, the
+  # owner's approval 8); none is copied here. No account and no token: nothing logs in.
+  security-mistakes:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout repository (SHA-256)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          git init --object-format=sha256
+          git remote add origin "https://x-access-token:${GH_TOKEN}@github.com/${{ github.repository }}.git"
+          git fetch --depth=1 origin "${{ github.sha }}"
+          git checkout --detach FETCH_HEAD
+          git remote set-url origin "https://github.com/${{ github.repository }}.git"
+      - name: Security mistakes (Semgrep CE 1.190.0, LGPL-2.1; packs p/typescript and p/nodejs; metrics off; any finding fails)
+        run: |
+          docker run --rm -v "$PWD:/src" -w /src \
+            semgrep/semgrep:1.190.0@sha256:7addb2e70ff1a67e571b3b5ace219c6148b3cb0ba533008a6e1cf5d6ef164402 \
+            semgrep scan --config p/typescript --config p/nodejs --metrics=off --disable-version-check --error
