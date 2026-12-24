@@ -13,11 +13,11 @@ Last updated: 2026-12-24, Claude Opus 5.6 in Claude Code (VS Code extension).
 |---|---|
 | Stage | 4a — passkeys, several second factors, Stage 3 fixes, free CI checks |
 | Brief | `docs/stage-4a-prompt.md` (the owner's file; untracked, never committed, like `docs/prompts/`) |
-| Phase | 2 (build) is finished: nine items, "Phase 2 items" below. Its report is with the owner. Phase 3 (one independent review) starts only after the owner's answer. Phase 1: the contract, `0873abc`. Phase 0: built and answered (approval 14) |
+| Phase | 3 (one independent review), started on 24 December 2026 with the owner's answers to the Phase 2 report (approvals 23 to 25). First two changes from those answers: P-5 and the test runner's retry ("After Phase 2" below). Phase 2 (build) is finished: nine items, "Phase 2 items" below. Phase 1: the contract, `0873abc`. Phase 0: built and answered (approval 14) |
 | Branch | `stage-4a`, from `main` at `f0ff5c3` |
-| Last commit | The commit that adds this version changes this file only. The code is `7eda6e9`: Phase 2 item 9 (the integration guide on passkeys). Before it: `8a08b7b`, `c31466d`, `20cc338`, `6c88271` (item 5), `b5451d2` (item 4), `e79819f` (item 3), `f62682c` (item 2), `7d67c2b` (item 1); the commits between change this file only |
+| Last commit | The commit that adds this version: P-5 and the test runner's retry ("After Phase 2" below). Before it: `4af659b` (this file only), `7eda6e9` (item 9), `8a08b7b`, `c31466d`, `20cc338`, `6c88271`, `b5451d2`, `e79819f`, `f62682c`, `7d67c2b` (items 8 to 1) |
 | Pushed? | With this commit |
-| Tests on last commit | Run on 24 December on the content of `7eda6e9` (a copy of it; only this file differs): `npm test` exit 0 (no-outside-calls 65 files, 9 runtime dependencies); `npm run test:db:coverage`, both suites, 307/307 pass, lines 97.5%, branches 89.99% (gate 96.23 / 86.64), 6 SQL tests pass, catalogue 62 pairs; the superuser run 250/250; `npm run test:browser` with a superuser owner 57/57; `npx eslint .` and `npx knip` clean |
+| Tests on last commit | Run on 24 December on its content (a copy of it; only this file differs): `npm test` exit 0 (no-outside-calls 65 files, 9 runtime dependencies); `npm run test:db:coverage`, both suites, 310/310 pass, lines 97.52%, branches 90.04% (gate 96.23 / 86.64), 6 SQL tests pass, catalogue 62 pairs; the superuser run 250/250; `npm run test:browser` with a superuser owner 60/60; `npx eslint .` and `npx knip` clean |
 
 ## Phase 0 baseline (21-22 December 2026)
 
@@ -101,10 +101,11 @@ run, three findings (decision 124).
 
 ## Next step
 
-The owner's answer to the Phase 2 report. Then Phase 3: one independent reviewer, fixes test first,
-`docs/STAGE-4A-REPORT.md`, and a pull request to `main` that the owner merges. Before every commit:
-`npm test`, `npm run test:db:coverage`, the superuser run, `npm run test:browser`, `npx eslint .` and
-`npx knip`.
+The one reviewer (approval 23), on the commit with P-5 and the retry. Then: Critical and High findings
+fixed with a test each, the rest recorded with a proposal; the reviewer's proof files moved outside
+the repository; `docs/STAGE-4A-REPORT.md`; a pull request to `main`, which the owner merges. Before the
+pull request the final commit's CI log is read in full. Before every commit: `npm test`,
+`npm run test:db:coverage`, the superuser run, `npm run test:browser`, `npx eslint .` and `npx knip`.
 
 ## Phase 2 items
 
@@ -122,17 +123,23 @@ In the brief's order (contract `docs/api/stage-4a-contract.md`), each test first
 | 8 | Emails and events | Done, `8a08b7b`. Written, test first: five stage 2 emails reworded where they were true only of an account with an app and no passkey (contract 2.12), the owner-recovery runbook and command name both kinds; each old wording is caught by the test. The message of `step_up_required` no longer asks for a one-time code. The new emails and events came with their items; the contract's events, the catalogue and `docs/events.md` agree. |
 | 9 | Integration guide | Done, `7eda6e9`. Written (contract section 10). |
 
+## After Phase 2
+
+| Change | State |
+|---|---|
+| P-5: removing a blocked password lifts the block (approval 24, decision 136, contract sections 2.4, 2.7, 5.1) | Done, this commit. Two tests written first and seen failing: today's code let a session with a fresh code remove a blocked password. Then 18 breaks: 14 caught. Of the other four, two showed that a passkey *sign-in* counted as the confirmation, which is looser than the owner's condition; now only step-up counts, with a third test, written together with that change. One went with code that was not needed, one (what is left when the last factor goes) is in the third test. All 17 breaks of the final code are caught. Told to the owner in the next report: a passkey is now checked at step-up while the password is blocked (stage 2 checked nothing then), and adding a second factor needs that check too |
+| The test runner's retry (approval 25, decision 137) | Done, this commit. Shown against the real error, both ways |
+
 ## Uncommitted work
 
-None. `docs/prompts/` and
+`docs/STAGE-4A-REPORT.md`, a draft with gaps for the review and the last CI run. `docs/prompts/` and
 `docs/stage-4a-prompt.md` are the owner's and are never committed. Nothing is kept only in a temporary folder (the owner's working rule):
 F3 is committed (`984a10e`, decision 120); the commands it was rebuilt with (below, "Kept outside
 the repository") are no longer needed. F1 is `8191466`, F2 `7eb66f6`.
 
 ## Waiting for the owner
 
-The answer to the Phase 2 report (24 December 2026): whether Phase 3 may start; P-5 (contract section
-15: removing a blocked password lifts the block); the test runner's retry (last section).
+Nothing. The next report comes with the pull request.
 
 ## Approvals in force
 
@@ -216,6 +223,18 @@ The owner's answer during Phase 2 (24 December 2026):
     token and the sign-in's id are there twice (contract section 6.1). Every assertion stays; the
     test still fails when the two pages differ by one space. Used in item 5's commit.
 
+The owner's answers to the Phase 2 report (24 December 2026):
+
+23. **Phase 3 may start**, with one reviewer and the brief's instruction.
+24. **P-5.** Removing the password lifts the block only when the removal was confirmed by fresh
+    step-up with a passkey (not a recovery code). Clear the block's counts, end every session made
+    with the removed password, audit it, and email the user. Test first; also test that a stolen
+    session without the passkey cannot do it.
+25. **Test runner.** Retry deleting the temporary database at most 3 times with a short wait; if it
+    still fails, fail the run with a clear message. No test changes.
+
+Before the pull request: read the final commit's CI log in full.
+
 Used so far (name each in the Phase 0 report): permission 1 in `stage1.followup.test.ts` test L-9,
 one entry in its list of direct pool queries (`db/runtime-role.ts: query`) and one name in its
 README list (`runtimeRoleProblems()`), for F5; and for F1, one more entry in the same list
@@ -253,11 +272,10 @@ first-party applications, the unused `oidc_clients` table (A-5), and the M-3 rou
 - The audit export's hash has no key (decision 105; signed exports in stage 6).
 - Mutations that survived: M10 (item 9) and N1 (item 10), decisions 104 and 105.
 - The guide's Python example and the headless-Chrome check were run locally only (decisions 107, 108).
-- Test runner: `DROP DATABASE ... WITH (FORCE)` in `scripts/db-test.mjs` fails now and then with
-  "permission denied to terminate process". Seen once in Stage 3, and in CI 51573557049 on `6c88271`
-  (between two test files; the 217 tests before it had passed). The owner role can end its own and the service's
-  connections, so another process was connected, most likely PostgreSQL's own clean-up; its log does
-  not name it. Proposal, not built: try the drop again a few times on that one error (42501).
+- **For the internal trial** (the owner, 24 December 2026): passkeys are tested only on Chromium's
+  virtual device. Before any customer uses them, test a real Android phone, an iPhone, Windows Hello
+  and a security key; and see on them whether a self attestation is refused (P-4). Also in the open
+  list of `docs/DECISIONS.md`.
 - `stage2.smtp.test.ts` "smtp 3" starts the real server and gives it 30 seconds to refuse (usually 2).
   It ran out of time once, in item 7's first coverage run on the owner's machine with several runs
   at once; the whole coverage run was made again and passed.

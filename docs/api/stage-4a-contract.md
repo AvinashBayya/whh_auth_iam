@@ -143,6 +143,10 @@ Verification:
   `{pwd,passkey}`; a passkey alone records `{passkey}`. Step-up adds the method it used (stage 2
   adds `otp`; now also `passkey`).
 - `sessions.passkey_ids` (new) lists the passkeys used on the session, at sign-in and at step-up.
+- `sessions.passkey_step_up_at` (new, migration 018) is when the session was last confirmed by
+  step-up with a passkey (section 4.4). Neither a sign-in nor registering a passkey sets it, a new
+  or rotated session starts without it, and it goes when `mfa_verified_at` does. It matters only
+  while the password is blocked (section 5.1).
 - A passkey sign-in sets `mfa_verified_at`, as a code does. A rotated session keeps both lists,
   as stage 2's rotation keeps `auth_methods`.
 - **Removing a factor.** A session *used* the app when `otp` is in its `auth_methods`, and a
@@ -226,7 +230,10 @@ One table, `webauthn_challenges` (section 9), for every WebAuthn exchange. Each 
   password" email is not sent, for the same reason. A credential that is not found counts against no
   account.
 - **Step-up.** As stage 2: a refused passkey counts on the session only, and the fifth refusal on
-  a session ends it.
+  a session ends it. While the password is blocked stage 2 compares no code at step-up, so that a
+  session cannot be used to learn whether a code is right. That stays. A passkey is checked: there
+  is nothing to guess, and it is what confirms the removal of that password (section 5.1). While
+  the account is locked nothing is checked, as before.
 - **Refused** means: anything the library refuses (signature, challenge, origin, relying party,
   user verification, type), a credential that is not the user's or is disabled, and the sign
   count. A challenge that is used or expired is refused and counts nowhere on the account, as a
@@ -639,6 +646,15 @@ Order of checks, under the user's row lock: the account has a password (`409 pas
 it has at least one passkey that is not disabled (`409 passkey_required`); fresh step-up
 (`403 step_up_required`).
 
+**A blocked password** (stage 2 section 2.8; the owner's decision on P-5, decision 136). Then only
+step-up with a passkey on this session counts, and is fresh for as long as any step-up is
+(`passkey_step_up_at`, section 2.4): no code, no recovery code and no sign-in, since a session
+alone may be stolen, however fresh its sign-in or its last code is. The same holds for adding a
+second factor (section 3 and stage 2 section 3), since a new passkey could confirm the removal. The
+removal lifts the block, also from the third block on, and forgets its history:
+`password_reset_required_at` NULL, `second_factor_failures` and `second_factor_blocks` 0. What
+someone knew is worth nothing once the password is gone.
+
 Response `200`, with `Set-Cookie` for the new session:
 
 ```json
@@ -649,7 +665,9 @@ Effects, in one transaction, as `POST /me/password` (stage 2 section 6) does for
 `password_hash` is set to NULL; the user's other sessions are ended (`password_removed`); the
 current session is rotated, keeping its scope, `mfa_verified_at`, `auth_methods`, `passkey_ids`,
 `auth_time` and absolute expiry, with `password_verified_at` NULL; the user's unused reset links
-and open login challenges are removed. Then the `password_removed` email.
+and open login challenges are removed. Then the `password_removed` email, which also says so when a
+block was lifted. So no session that the password made goes on: the one that asked is replaced by a
+new one, which the step-up has just confirmed.
 
 Afterwards a password sign-in answers the generic `401 invalid_credentials` (stage 3 rule 20),
 audited as for any account without a password.
@@ -657,8 +675,8 @@ audited as for any account without a password.
 Errors: `401 unauthenticated`, `403 csrf_failed`, `403 step_up_required`, `409 password_not_set`,
 `409 passkey_required`.
 
-Audit: `auth.password.remove` (success, `metadata.sessions_revoked`); `auth.password.remove`
-(failure, `metadata.reason` `passkey_required`); `auth.step_up.required` (failure).
+Audit: `auth.password.remove` (success, `metadata.sessions_revoked`, and `metadata.block_lifted`
+`true` when a block was lifted); `auth.password.remove` (failure, `metadata.reason` `passkey_required`); `auth.step_up.required` (failure).
 
 ### 5.2 The emailed reset link
 
@@ -889,7 +907,7 @@ Added. Names may be added, never renamed or reused (stage 3 section 9).
 | `mfa.passkey.disable` | organisation | failure | passkey | `reason` `sign_count`, `stored_count`, `received_count`, `via` (`second_factor`, `passwordless`, `step_up`), `sessions_ended` | credential disabled for a sign-count problem |
 | `mfa.passkey.rename` | organisation | success | passkey | — | passkey renamed |
 | `mfa.passkey.remove` | organisation | success, failure | passkey | success: `last`, `sessions_ended`; failure: `policy`, `passkey_required` | passkey removed |
-| `auth.password.remove` | organisation | success, failure | user | success: `sessions_revoked`; failure: `passkey_required` | password removed |
+| `auth.password.remove` | organisation | success, failure | user | success: `sessions_revoked`, `block_lifted` (only when it was); failure: `passkey_required` | password removed |
 
 **Session replaced (F1)** has been written since Phase 0 as `session.revoked` with
 `metadata.reason` `replaced` (decision 121; stage 3 contract section 5.3). It gets no name of its
@@ -913,7 +931,7 @@ below check the document, the constant and every chain of the run.
 
 ## 9. Schema
 
-Migration `017_passkeys.sql`. No applied migration is edited.
+Migrations `017_passkeys.sql` and `018_passkey_step_up_time.sql`. No applied migration is edited.
 
 - **`webauthn_credentials`** (created in 001, unused until now): add
   `backup_eligible BOOLEAN NOT NULL`, `backup_state BOOLEAN NOT NULL`, `aaguid UUID`,
@@ -922,7 +940,8 @@ Migration `017_passkeys.sql`. No applied migration is edited.
   `UNIQUE (tenant_id, credential_id)` (audit B-4). The table already has `tenant_id`, the
   composite foreign key to `users` (cascade), forced row level security and the standard policy
   (001).
-- **`sessions`**: add `passkey_ids UUID[] NOT NULL DEFAULT '{}'` (section 2.4).
+- **`sessions`**: add `passkey_ids UUID[] NOT NULL DEFAULT '{}'`, and in 018
+  `passkey_step_up_at TIMESTAMPTZ` (section 2.4).
 - **`webauthn_challenges`** (new): `id`, `tenant_id`, `purpose` (the five of section 2.6),
   `challenge BYTEA NOT NULL`, `user_id`, `session_id`, `login_challenge_id`, `interaction_hash`,
   `invitation_id`, `new_user_id`, `expires_at`, `used_at`, `created_at`. Composite foreign keys
@@ -1044,6 +1063,9 @@ Password-less accounts
 
 23. Removing the password needs a passkey and fresh step-up; afterwards a password sign-in is
     refused with the generic answer (JSON and page), and the other sessions have ended.
+    When the password is blocked, only step-up with a passkey within its five minutes allows the
+    removal, which lifts the block (P-5): not a code, a recovery code or any sign-in, and not a
+    passkey that a session confirmed by one of those tries to add first.
 24. A reset link sets a password on a password-less account, and the next sign-in still needs a
     passkey or a recovery code.
 25. An invitation completed with a passkey: the account has no password, one passkey and 10
@@ -1167,9 +1189,10 @@ Each is also recorded in `docs/DECISIONS.md` (126 to 130).
   the install guide (stage 6).
 - **P-4.** A passkey with a self attestation is refused (section 2.2). Proposal: if a real device
   is refused with reason `attestation`, accept the format `packed` when it holds no certificate: it
-  is verified with the passkey's own key, and nothing is fetched.
-- **P-5.** A password that is blocked (ten wrong second factors, stage 2) can be removed on a live
-  session, and the block stays: a passkey alone is refused too, until a reset link gives the
-  account a password again (sections 2.7, 5.1). Nobody is locked out for good. Proposal: removing
-  the password lifts the block, since the password it was about is gone.
+  is verified with the passkey's own key, and nothing is fetched. To be checked on real devices in
+  the internal trial.
+- **Real devices.** Every passkey test uses Chromium's virtual device. In the internal trial, before
+  any customer uses passkeys: a real Android phone, an iPhone, Windows Hello and a security key.
+- **P-5 (decided, 24 December 2026).** Removing a blocked password lifts the block, when fresh step-up
+  with a passkey confirmed the removal (section 5.1, decision 136).
 - A browser without the WebAuthn JSON functions cannot use passkeys on the pages (section 2.9).

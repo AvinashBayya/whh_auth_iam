@@ -10,6 +10,11 @@ be built on what exists?
 
 ## Verdict
 
+*Since this was written, on 23 and 24 December 2026:* F1, F2 and F3 are fixed (`8191466`, `7eb66f6`,
+`984a10e`; decisions 121, 122 and 120), and B-1 to B-7 are settled in Phase 2 as the owner answered
+(approval 10 in `docs/STATE.md`). `docs/STAGE-4A-REPORT.md` has the outcome of each. The text below is
+as it was.
+
 - **One High item is open: F1** from the Stage 3 review. The fix is designed, but it changes an
   existing acceptance test, so it waits for the owner (CLAUDE.md rule 9, brief rule 5). Until it
   lands, a new sign-in on the pages does not end the session it replaces, and a confirmed

@@ -1567,6 +1567,119 @@ test("23. removing the password needs a passkey that works and a fresh step-up; 
   await d.close();
 });
 
+// ---------- removing a password that is blocked (contract section 5.1, decision 136) ----------
+
+const blockOf = async (org: Org) => (await rows<{ password: boolean; blocked: boolean; failures: number; blocks: number }>(org.tenantId,
+  `SELECT password_hash IS NOT NULL AS password, password_reset_required_at IS NOT NULL AS blocked, second_factor_failures AS failures, second_factor_blocks AS blocks
+     FROM users WHERE email = $1`, [org.ownerEmail]))[0];
+const passkeyStepUp = async (s: Signed, d: Device): Promise<Res> => stepUpWith(s, await d.get(must((await stepUpOptions(s)).passkey_options)));
+
+test("P-5. removing a blocked password lifts the block, once a passkey has confirmed it: counts, sessions, audit and email", async () => {
+  const { org, s, codes, d } = await passkeyOwner("pk-unblock");
+  const two = await passkeyLogin(org, d); // made with the password
+  for (let i = 0; i < 10; i++) {
+    wrongFactor(await verify(A, org.slug, await ownerPassword(org), { code: "000000" }));
+    if (i % 4 === 3) advance(901); // the limit per window is another one
+  }
+  advance(901);
+  // From the third block on nothing the user does by email lifts it.
+  await rows(org.tenantId, "UPDATE users SET second_factor_blocks = 3 WHERE id = $1", [s.userId]);
+  const blocked = { password: true, blocked: true, failures: 10, blocks: 3 };
+  assert.deepEqual(await blockOf(org), blocked);
+  const x = await alone(org.slug);
+  notSignedIn(x, await x.finish(await d.get(await x.options())));
+
+  expectError(await removePassword(s), 403, "step_up_required");
+  assert.equal((await passkeyStepUp(s, d)).statusCode, 200, "a passkey is checked while the password is blocked");
+  assert.deepEqual(await blockOf(org), blocked, "that alone lifts nothing");
+  const res = await removePassword(s);
+  assert.equal(res.statusCode, 200, res.body);
+  const next = await whoAmI(A, must(cookieFrom(res.headers["set-cookie"], "sid")));
+  assert.deepEqual(await blockOf(org), { password: false, blocked: false, failures: 0, blocks: 0 });
+  const sessions = await rows<{ id: string; revoked_reason: string | null }>(org.tenantId, "SELECT id, revoked_reason FROM sessions WHERE user_id = $1", [s.userId]);
+  assert.deepEqual(sessions.filter((r) => r.revoked_reason === null).map((r) => r.id), [next.sessionId], "every session there was has ended");
+  assert.equal((await sessionRow(org.tenantId, two.sessionId)).revoked_reason, "password_removed");
+  const removed = async () => must((await auditOf(org.tenantId)).findLast((e) => e.action === "auth.password.remove")).metadata;
+  assert.deepEqual(await removed(), { sessions_revoked: 1, block_lifted: true });
+  const mail = async () => { await A.backgroundIdle(); return must(sentA.findLast((m) => m.kind === "password_removed" && m.to === org.ownerEmail)).args; };
+  assert.deepEqual(await mail(), [true]);
+  await signedInAlone(org, d);
+
+  // A password that is not blocked: nothing is lifted, and nothing says so. A recovery code's check is enough.
+  const password = "A-New-Password-42!";
+  seen.passwords.add(password);
+  assert.equal((await reset(org, await resetLink(org), password)).statusCode, 200);
+  const back = await verify(A, org.slug, await passwordStep(A, org.slug, org.ownerEmail, password), { recovery_code: codes[0] });
+  assert.equal((await removePassword(await whoAmI(A, must(cookieFrom(back.headers["set-cookie"], "sid"))))).statusCode, 200);
+  assert.deepEqual(Object.keys(await removed()), ["sessions_revoked"]);
+  assert.deepEqual(await mail(), [false]);
+  await d.close();
+});
+
+test("P-5. a stolen session without the passkey cannot lift the block, however fresh its last code is", async () => {
+  const { org, owner: o } = await orgWithEnrolledOwner(A, sentA, "pk-unblock-stolen", { mfaRequired: false });
+  const { d } = await another(o.session, "Key");
+  // One session used the passkey some time ago and the app just now; the other came from a recovery code.
+  const byApp = await passkeyLogin(org, d);
+  const byRecovery = await verify(A, org.slug, await ownerPassword(org), { recovery_code: o.recoveryCodes[0] });
+  const stolen = [byApp, await whoAmI(A, must(cookieFrom(byRecovery.headers["set-cookie"], "sid")))];
+  advance(301);
+  for (const s of stolen) assert.equal((await stepUp(A, s, freshCode(o.secret))).statusCode, 200);
+  await rows(org.tenantId, "UPDATE users SET password_reset_required_at = now(), second_factor_failures = 10, second_factor_blocks = 1 WHERE id = $1", [o.userId]);
+  const thief = await device();
+  const elsewhere = await createOrg(A, sentA, { slug: "pk-unblock-thief", mfaRequired: false });
+  const e = await loginSession(A, elsewhere.slug, elsewhere.ownerEmail, elsewhere.ownerPassword);
+  assert.equal((await register(e, await thief.create(await optionsOf(e)))).statusCode, 201);
+
+  const before = await blockOf(org);
+  assert.deepEqual(before, { password: true, blocked: true, failures: 10, blocks: 1 });
+  for (const s of stolen) {
+    expectError(await removePassword(s), 403, "step_up_required");
+    // Nor by adding a passkey of their own first, or by any check but the account's passkey.
+    expectError(await askOptions(s), 403, "step_up_required");
+    expectError(await stepUp(A, s, freshCode(o.secret)), 401, "mfa_verification_failed");
+    wrongFactor(await stepUpWith(s, await thief.get({ ...must((await stepUpOptions(s)).passkey_options), allowCredentials: [] })));
+    expectError(await removePassword(s), 403, "step_up_required");
+    shows(await account(s).post("password/remove"), 403, CONFIRM, "Use a passkey", true);
+    assert.equal(await isAlive(A, s.cookie), true);
+  }
+  assert.deepEqual(await blockOf(org), before);
+  assert.equal((await list(byApp)).passkeys.length, 1);
+  assert.equal(countAudit(await auditOf(org.tenantId), "auth.password.remove", "success"), 0);
+  await A.backgroundIdle();
+  assert.equal(mailsTo(org.ownerEmail, "password_removed"), 0);
+  // The person with the passkey can, on the same session.
+  assert.equal((await passkeyStepUp(byApp, d)).statusCode, 200);
+  assert.equal((await removePassword(byApp)).statusCode, 200);
+  assert.deepEqual(await blockOf(org), { password: false, blocked: false, failures: 0, blocks: 0 });
+  await d.close();
+  await thief.close();
+});
+
+test("P-5. on a blocked account only step-up with a passkey, within its five minutes, confirms: no sign-in does, and it goes with the last factor", async () => {
+  const { org, s, passkey, codes, d } = await passkeyOwner("pk-unblock-fresh", { mfaRequired: false });
+  const code = await verify(A, org.slug, await ownerPassword(org), { recovery_code: codes[0] });
+  const justNow = [await passkeyLogin(org, d), await whoAmI(A, must(cookieFrom(code.headers["set-cookie"], "sid")))];
+  await rows(org.tenantId, "UPDATE users SET password_reset_required_at = now() WHERE id = $1", [s.userId]);
+  const refused = async (one: Signed) => {
+    expectError(await removePassword(one), 403, "step_up_required");
+    expectError(await askOptions(one), 403, "step_up_required");
+  };
+  for (const one of justNow) await refused(one);
+  assert.equal((await passkeyStepUp(s, d)).statusCode, 200);
+  advance(301);
+  await refused(s);
+  // Confirmed, it allows another passkey too; and nothing of it is left when the last factor goes.
+  assert.equal((await passkeyStepUp(s, d)).statusCode, 200);
+  assert.equal((await askOptions(s)).statusCode, 200);
+  const at = async () => (await rows<{ at: Date | null }>(org.tenantId, "SELECT passkey_step_up_at AS at FROM sessions WHERE id = $1", [s.sessionId]))[0].at;
+  assert.ok(await at());
+  assert.equal((await remove(s, passkey.id)).statusCode, 204);
+  assert.equal(await isAlive(A, s.cookie), true);
+  assert.equal(await at(), null);
+  await d.close();
+});
+
 test("24. a reset link gives an account without a password one, and its next sign-in still needs the passkey or a recovery code", async () => {
   const { org, s, codes, d } = await passkeyOwner("pk-reset");
   await giveProduct(org);

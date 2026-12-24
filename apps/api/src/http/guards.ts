@@ -522,6 +522,21 @@ export function requireFreshStepUp(ctx: AuthContext, cfg: AppConfig, now: Date, 
   });
 }
 
+/**
+ * requireFreshStepUp() for the two actions that can end the block on a password: removing it, and
+ * adding a second factor, which could then confirm the removal. While the password is blocked only
+ * step-up with a passkey counts: a session alone may be stolen, however fresh its sign-in or its
+ * last code is (stage 4a, decision 136). Under the account's row lock. Says whether the password is blocked.
+ */
+export async function requireStepUpAgainstBlock(db: PoolClient, ctx: AuthContext, cfg: AppConfig, now: Date, action: string): Promise<boolean> {
+  const { blocked, passkey_step_up_at: byPasskey } = (await db.query<{ blocked: boolean; passkey_step_up_at: Date | null }>(
+    `SELECT u.password_reset_required_at IS NOT NULL AS blocked, s.passkey_step_up_at
+       FROM users u JOIN sessions s ON s.tenant_id = u.tenant_id AND s.user_id = u.id
+      WHERE s.tenant_id = $1 AND s.id = $2`, [ctx.tenantId, ctx.sessionId])).rows[0];
+  requireFreshStepUp(blocked ? { ...ctx, mfaVerifiedAt: byPasskey } : ctx, cfg, now, action);
+  return blocked;
+}
+
 // ---------- a recent password check, for an account that has no second factor to step up with ----------
 
 /** How long a password check on a session counts as fresh (stage 2 review, finding 4). */

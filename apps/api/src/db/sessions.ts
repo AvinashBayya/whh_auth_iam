@@ -150,7 +150,7 @@ export async function endSessionsThatUsed(
 export async function endSecondFactorOfSessions(db: PoolClient, tenantId: string, userId: string, current: string): Promise<number> {
   const others = await revokeUserSessions(db, tenantId, userId, "mfa_removed", current);
   const kept = await db.query(
-    `UPDATE sessions SET mfa_verified_at = NULL, auth_methods = '{pwd}', passkey_ids = '{}'
+    `UPDATE sessions SET mfa_verified_at = NULL, auth_methods = '{pwd}', passkey_ids = '{}', passkey_step_up_at = NULL
       WHERE id = $1 AND tenant_id = $2 AND 'pwd' = ANY(auth_methods)`,
     [current, tenantId],
   );

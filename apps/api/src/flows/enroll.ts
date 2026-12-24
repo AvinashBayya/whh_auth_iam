@@ -15,7 +15,7 @@ import { notify, type FullMailer } from "../email/mailer.ts";
 import { enrollmentNotPending, mfaVerificationFailed, unauthenticated } from "../http/errors.ts";
 import {
   AuditedFailure, clientIp, clientUserAgent, confirmCurrentPassword, lockOwnAccount, mfaAccountRateLimit,
-  requireFreshPassword, requireFreshStepUp, runWithAuth, settleFailures, type FormCsrf,
+  requireFreshPassword, requireStepUpAgainstBlock, runWithAuth, settleFailures, type FormCsrf,
 } from "../http/guards.ts";
 import type { Clock } from "../security/clock.ts";
 import {
@@ -52,7 +52,7 @@ export async function startAddingFactor<T>(
       // Changing how an account with a second factor signs in is a sensitive action: fresh
       // step-up. A first one has nothing to check against: a fresh password check on this session.
       if (first) await requireFreshPassword(db, ctx, now, action);
-      else requireFreshStepUp(ctx, cfg, now, action);
+      else await requireStepUpAgainstBlock(db, ctx, cfg, now, action);
       return start(ctx, db, now, first);
     });
   });

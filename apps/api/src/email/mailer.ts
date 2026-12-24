@@ -31,7 +31,7 @@ export interface SecurityMailer {
   sendPasskeyAdded(to: string, slug: string): Promise<void>;
   sendPasskeyRemoved(to: string, slug: string): Promise<void>;
   sendPasskeyDisabled(to: string, slug: string): Promise<void>;
-  sendPasswordRemoved(to: string, slug: string): Promise<void>;
+  sendPasswordRemoved(to: string, slug: string, blockLifted: boolean): Promise<void>;
 }
 
 export type FullMailer = Mailer & SecurityMailer;
@@ -108,9 +108,11 @@ export const messages = {
     subject: "A passkey on your account was switched off",
     text: `A passkey on your account was used in a way that suggests someone may have copied it. That attempt was refused, the passkey no longer works, and every session that was signed in with it has been ended.\n\nRemove that passkey from your account and add a new one.\n\n${CONTACT}`,
   }),
-  passwordRemoved: (): Message => ({
+  passwordRemoved: (blockLifted: boolean): Message => ({
     subject: "The password of your account was removed",
-    text: `The password of your account was removed. You now sign in with a passkey, and your other sessions have been ended.\n\nYou can set a password again at any time with "Forgot password".\n\n${CONTACT}`,
+    text: `The password of your account was removed. You now sign in with a passkey, and your other sessions have been ended.${blockLifted
+      ? " That password was blocked, because someone had entered it and then got the second sign-in step wrong too often. Since you confirmed the removal with a passkey, the block has been lifted."
+      : ""}\n\nYou can set a password again at any time with "Forgot password".\n\n${CONTACT}`,
   }),
   /** As unlockRequired, when nobody in the organisation is allowed to unlock this account. */
   operatorUnlockRequired: (): Message => ({
@@ -202,7 +204,7 @@ export function createMailer(cfg: AppConfig): FullMailer {
     sendPasskeyAdded: (to) => deliver(to, messages.passkeyAdded(), "passkey added"),
     sendPasskeyRemoved: (to) => deliver(to, messages.passkeyRemoved(), "passkey removed"),
     sendPasskeyDisabled: (to) => deliver(to, messages.passkeyDisabled(), "passkey disabled"),
-    sendPasswordRemoved: (to) => deliver(to, messages.passwordRemoved(), "password removed"),
+    sendPasswordRemoved: (to, _slug, blockLifted) => deliver(to, messages.passwordRemoved(blockLifted), "password removed"),
     sendPasswordKnown: (to, slug) =>
       deliver(to, messages.passwordKnown(`${cfg.origins.web}/t/${encodeURIComponent(slug)}/login`), "password known"),
   };

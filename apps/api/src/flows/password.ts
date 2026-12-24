@@ -8,8 +8,9 @@ import { consumeUserChallenges, revokeUserSessions, rotateSession, type NewSessi
 import { auditInTx } from "../db/tenant-db.ts";
 import { notify, type FullMailer } from "../email/mailer.ts";
 import { passkeyRequired, passwordNotSet, unauthenticated } from "../http/errors.ts";
-import { AuditedFailure, clientIp, clientUserAgent, lockOwnAccount, requireFreshStepUp, runWithAuth, settleFailures, type FormCsrf } from "../http/guards.ts";
+import { AuditedFailure, clientIp, clientUserAgent, lockOwnAccount, requireStepUpAgainstBlock, runWithAuth, settleFailures, type FormCsrf } from "../http/guards.ts";
 import type { Clock } from "../security/clock.ts";
+import { blockLiftedInTx } from "../security/lockout.ts";
 import { hasUsablePasskey } from "../security/passkeys.ts";
 
 /**
@@ -34,7 +35,10 @@ export async function endOldPassword(
   return { session, revoked };
 }
 
-/** Removes the password of an account that can sign in with a passkey. Gives the session that takes this one's place. */
+/**
+ * Removes the password of an account that can sign in with a passkey, and with it the block on that
+ * password, if there is one. Gives the session that takes this one's place.
+ */
 export async function removePassword(
   req: FastifyRequest, deps: { config: AppConfig; mailer: FullMailer; clock: Clock }, csrf: true | FormCsrf,
 ): Promise<NewSession> {
@@ -51,14 +55,16 @@ export async function removePassword(
     if (!(await hasUsablePasskey(db, ctx))) {
       throw new AuditedFailure(passkeyRequired(), ctx.tenantId, { ...event, outcome: "failure", metadata: { reason: "passkey_required" } });
     }
-    requireFreshStepUp(ctx, cfg, now, "auth.password.remove");
+    const blocked = await requireStepUpAgainstBlock(db, ctx, cfg, now, event.action);
     await db.query("UPDATE users SET password_hash = NULL, updated_at = now() WHERE id = $1 AND tenant_id = $2", [ctx.userId, ctx.tenantId]);
+    if (blocked) await blockLiftedInTx(db, ctx.tenantId, ctx.userId);
     const { session, revoked } = await endOldPassword(req, db, cfg, ctx, "password_removed", null, now);
     await auditInTx(db, ctx.tenantId, {
-      ...event, outcome: "success", ip: clientIp(req), userAgent: clientUserAgent(req), metadata: { sessions_revoked: revoked },
+      ...event, outcome: "success", ip: clientIp(req), userAgent: clientUserAgent(req),
+      metadata: { sessions_revoked: revoked, ...(blocked ? { block_lifted: true } : {}) },
     });
-    return { session, ...who };
+    return { session, blocked, ...who };
   }));
-  notify(req.log, "password_removed", () => mailer.sendPasswordRemoved(done.email, done.slug));
+  notify(req.log, "password_removed", () => mailer.sendPasswordRemoved(done.email, done.slug, done.blocked));
   return done.session;
 }

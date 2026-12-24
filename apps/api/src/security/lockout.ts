@@ -278,10 +278,11 @@ export type StepUpAttempt =
  *
  * The account's state is still respected. While the account is locked, or its password is being
  * treated as compromised, no code is compared: a session of that account cannot be used to
- * learn whether a code is right.
+ * learn whether a code is right. A passkey is checked while the password is blocked: there is
+ * nothing to guess, and it is what confirms the password's removal (stage 4a, decision 136).
  */
 export async function attemptStepUp(
-  tenantId: string, userId: string, now: Date,
+  tenantId: string, userId: string, what: "code" | "passkey", now: Date,
   compare: (db: PoolClient) => Promise<"right" | "wrong" | "void">,
   /** Runs last in the transaction, whatever was compared: the place for an audit event (rule 4). */
   last: (db: PoolClient) => Promise<void> = async () => {},
@@ -295,7 +296,7 @@ export async function attemptStepUp(
       [userId, tenantId, now],
     )).rows.at(0);
     if (!cur || cur.locked) return { outcome: "refused", reason: "locked" };
-    if (cur.required) return { outcome: "refused", reason: "password_reset_required" };
+    if (cur.required && what === "code") return { outcome: "refused", reason: "password_reset_required" };
     const compared = await compare(db);
     await last(db);
     return { outcome: compared };
@@ -352,6 +353,17 @@ export async function secondFactorSignInCompletedInTx(db: PoolClient, tenantId: 
   await clearAuthFailuresInTx(db, tenantId, userId);
   await db.query(
     "UPDATE users SET second_factor_failures = 0, second_factor_blocks = 0 WHERE id = $1 AND tenant_id = $2",
+    [userId, tenantId],
+  );
+}
+
+/**
+ * Inside the transaction that removes a blocked password, confirmed with a passkey (stage 4a,
+ * decision 136): what someone knew is worth nothing now, so the block goes, with its history.
+ */
+export async function blockLiftedInTx(db: PoolClient, tenantId: string, userId: string): Promise<void> {
+  await db.query(
+    "UPDATE users SET password_reset_required_at = NULL, second_factor_failures = 0, second_factor_blocks = 0 WHERE id = $1 AND tenant_id = $2",
     [userId, tenantId],
   );
 }

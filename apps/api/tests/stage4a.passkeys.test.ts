@@ -343,6 +343,9 @@ test("the emails about second factors are true for an account with passkeys too 
   // An administrator's reset takes every kind, and an account may have no password (sections 5.2, 7).
   assert.match(text(messages.mfaReset()), /passkeys/);
   assert.match(text(messages.mfaReset()), /no password.*Forgot password/);
+  // A blocked password that was removed (decision 136).
+  assert.match(messages.passwordRemoved(true).text, /blocked.*you confirmed the removal with a passkey.*lifted/);
+  assert.doesNotMatch(messages.passwordRemoved(false).text, /blocked/);
   // A blocked password, of someone who may have no app.
   for (const blocked of [messages.passwordResetRequired("https://web.example.test"), messages.unlockRequired()]) {
     assert.match(blocked.text, /Your second sign-in step is unchanged, and you will still need it\./);

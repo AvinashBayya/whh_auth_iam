@@ -8,6 +8,7 @@
 //   IAM_APP_PASSWORD    password to give the runtime role for this run
 import { readdir } from "node:fs/promises";
 import { spawnSync } from "node:child_process";
+import { setTimeout } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import path from "node:path";
 import pg from "pg";
@@ -43,10 +44,25 @@ async function run(connectionString, fn) {
   try { return await fn(db); } finally { await db.end(); }
 }
 
+// PostgreSQL's own background work can be connected to the old database for a moment, and the owner role
+// may not end it ("permission denied to terminate process"). So: at most three more tries, a second apart.
+async function dropTestDb(db) {
+  for (let retries = 0; ; retries++) {
+    try {
+      await db.query(`DROP DATABASE IF EXISTS ${testDb} WITH (FORCE)`);
+      return;
+    } catch (err) {
+      if (retries === 3) throw new Error(`Could not delete the temporary database ${testDb}, also after ${retries} retries: ${err.message}`, { cause: err });
+      console.warn(`  could not delete the temporary database ${testDb} (${err.message}); trying again`);
+      await setTimeout(1000);
+    }
+  }
+}
+
 async function resetAndMigrate(quiet = false) {
   if (!quiet) console.log(`1/4 fresh database ${testDb}`);
   await run(ownerUrl.toString(), async (db) => {
-    await db.query(`DROP DATABASE IF EXISTS ${testDb} WITH (FORCE)`);
+    await dropTestDb(db);
     await db.query(`CREATE DATABASE ${testDb}`);
   });
   if (!quiet) console.log("2/4 migrations");

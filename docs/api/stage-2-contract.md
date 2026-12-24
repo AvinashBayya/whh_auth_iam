@@ -1034,3 +1034,4 @@ The owner decided each open review finding. What changed in this document:
 | An administrator's reset and the owner recovery remove every kind of factor | 7 there; 7 here |
 | A passkey is a third way to complete a sign-in, and a second way to step up | 4 there; 4, 5 here |
 | A user with a passkey can remove their password; it ends what a change ends | 5.1 there; 6 here |
+| While the password is blocked a passkey is still checked at step-up (codes are not), and only that confirms adding a second factor or removing the password; the removal lifts the block | 2.7, 5.1 there; 2.8, 3, 5 here |

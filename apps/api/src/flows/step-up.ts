@@ -66,7 +66,7 @@ export async function stepUp(
         // counts on the SESSION, and the fifth ends the session. That count is never set back.
         const now = clock();
         let revoked = false;
-        const attempt = await attemptStepUp(ctx.tenantId, ctx.userId, now,
+        const attempt = await attemptStepUp(ctx.tenantId, ctx.userId, passkey ? "passkey" : "code", now,
           async (db) => {
             revoked = false;
             // Requests on one session take turns here. One that waited while an earlier
@@ -128,7 +128,8 @@ export async function stepUp(
         `UPDATE sessions
             SET mfa_verified_at = $3,
                 auth_methods = CASE WHEN $4::text = ANY(auth_methods) THEN auth_methods ELSE array_append(auth_methods, $4::text) END,
-                passkey_ids = CASE WHEN $5::uuid IS NULL OR $5::uuid = ANY(passkey_ids) THEN passkey_ids ELSE array_append(passkey_ids, $5::uuid) END
+                passkey_ids = CASE WHEN $5::uuid IS NULL OR $5::uuid = ANY(passkey_ids) THEN passkey_ids ELSE array_append(passkey_ids, $5::uuid) END,
+                passkey_step_up_at = CASE WHEN $5::uuid IS NULL THEN passkey_step_up_at ELSE $3 END
           WHERE id = $1 AND tenant_id = $2`,
         [ctx.sessionId, ctx.tenantId, now, use ? "passkey" : "otp", use?.passkeyId ?? null],
       );

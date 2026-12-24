@@ -72,7 +72,7 @@ Every event has an `outcome`, `success` or `failure`. A failure names its cause 
 | `auth.password.forgot` | organisation, log | success, failure | user | A password reset link was asked for | `unknown_user`, `not_active`, `rate_limited`, `owner_recovery`, `unlock_required`; in the log `unknown_tenant` | |
 | `auth.password.reset` | organisation | success, failure | user; for a refused link password_reset_token | A password reset link was used | `used`, `expired`, `not_active`, `unlock_required` | `sessions_revoked` |
 | `auth.password.change` | organisation | success, failure | user | The user changed their password | `bad_password`, `locked`, `password_reset_required` | `sessions_revoked` |
-| `auth.password.remove` | organisation | success, failure | user | The user removed their password, and signs in with a passkey | `passkey_required` | `sessions_revoked` |
+| `auth.password.remove` | organisation | success, failure | user | The user removed their password, and signs in with a passkey | `passkey_required` | `sessions_revoked`; `block_lifted` when the password was blocked |
 | `mfa.reset` | organisation | success, failure | user | An administrator removed someone's second factor | `self`, `role` | `target_role`, `sessions_revoked` |
 | `user.unlock` | organisation | success, failure | user | An administrator (`via` `admin`) or the operator (`via` `cli`) sent an unlock link to a blocked user | `self`, `role`, `rate_limited` | `via`, `target_role`, `block`, `limit` |
 | `owner.recover` | organisation | success | user | The operator started owner recovery (`iam recover-owner`) | | `via`, `sessions_revoked`, `password_cleared` |
