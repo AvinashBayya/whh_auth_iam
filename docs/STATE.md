@@ -15,9 +15,9 @@ Last updated: 2026-12-24, Claude Opus 5.6 in Claude Code (VS Code extension).
 | Brief | `docs/stage-4a-prompt.md` (the owner's file; untracked, never committed, like `docs/prompts/`) |
 | Phase | 2 (build) is finished: nine items, "Phase 2 items" below. Its report is with the owner. Phase 3 (one independent review) starts only after the owner's answer. Phase 1: the contract, `0873abc`. Phase 0: built and answered (approval 14) |
 | Branch | `stage-4a`, from `main` at `f0ff5c3` |
-| Last commit | The commit that adds this version: Phase 2 item 9 (the integration guide on passkeys). Before it: `8a08b7b`, `c31466d`, `20cc338`, `6c88271` (item 5), `b5451d2` (item 4), `e79819f` (item 3), `f62682c` (item 2), `7d67c2b` (item 1); the commits between change this file only |
+| Last commit | The commit that adds this version changes this file only. The code is `7eda6e9`: Phase 2 item 9 (the integration guide on passkeys). Before it: `8a08b7b`, `c31466d`, `20cc338`, `6c88271` (item 5), `b5451d2` (item 4), `e79819f` (item 3), `f62682c` (item 2), `7d67c2b` (item 1); the commits between change this file only |
 | Pushed? | With this commit |
-| Tests on last commit | Run on 24 December on this commit's content (a copy of it; only this file differs): `npm test` exit 0 (no-outside-calls 65 files, 9 runtime dependencies); `npm run test:db:coverage`, both suites, 307/307 pass, lines 97.5%, branches 89.99% (gate 96.23 / 86.64), 6 SQL tests pass, catalogue 62 pairs; the superuser run 250/250; `npm run test:browser` with a superuser owner 57/57; `npx eslint .` and `npx knip` clean |
+| Tests on last commit | Run on 24 December on the content of `7eda6e9` (a copy of it; only this file differs): `npm test` exit 0 (no-outside-calls 65 files, 9 runtime dependencies); `npm run test:db:coverage`, both suites, 307/307 pass, lines 97.5%, branches 89.99% (gate 96.23 / 86.64), 6 SQL tests pass, catalogue 62 pairs; the superuser run 250/250; `npm run test:browser` with a superuser owner 57/57; `npx eslint .` and `npx knip` clean |
 
 ## Phase 0 baseline (21-22 December 2026)
 
@@ -31,7 +31,7 @@ Last updated: 2026-12-24, Claude Opus 5.6 in Claude Code (VS Code extension).
 
 ## CI on this branch (latest read in full)
 
-Phase 2, items 4 to 8, results read on 24 December (not every line). All three jobs passed on each;
+Phase 2, items 4 to 9, results read on 24 December (not every line). All three jobs passed on each;
 `npm audit` the same four moderate, gitleaks no leaks, OSV nothing High or Critical, Semgrep 74 rules
 and 0 findings.
 
@@ -42,6 +42,7 @@ and 0 findings.
 | 6 | `20cc338` | 51574906141 | 635, none failed | 97.67% / 89.64% |
 | 7 | `c31466d` | 51577615238 | 661, none failed | 97.71% / 90.06% |
 | 8 | `8a08b7b` | 51577660063 | 665, none failed | 97.78% / 90.07% |
+| 9 | `7eda6e9` | 51578877190 | 665, none failed | 97.78% / 90.07% |
 
 CI 51557337054 on `e79819f` (item 3), read in full on 24 December: every step of the three jobs
 passed. `test`: `npx eslint .` and `npx knip` clean; 264 of 264 with coverage (lines 97.51%, branches
@@ -119,7 +120,7 @@ In the brief's order (contract `docs/api/stage-4a-contract.md`), each test first
 | 6 | Password removal; invitation completed with a passkey | Done, `20cc338`. Written, tests first; its own tests pass (decision 135). 30 breaks, all caught. |
 | 7 | Management pages | Done, `c31466d`. Written, tests first (JSON routes, account pages, step-up page, test 26); its own tests pass. Acceptance test 4 (an app and three passkeys side by side) was missing and is written after the code, shown to catch a break. 45 breaks: 42 caught; two (a colleague's passkey, an app replacement only started) each led to a new check, written after the code and shown to catch it; one changes nothing that can be seen (the step-up page gives every other refusal again by itself). |
 | 8 | Emails and events | Done, `8a08b7b`. Written, test first: five stage 2 emails reworded where they were true only of an account with an app and no passkey (contract 2.12), the owner-recovery runbook and command name both kinds; each old wording is caught by the test. The message of `step_up_required` no longer asks for a one-time code. The new emails and events came with their items; the contract's events, the catalogue and `docs/events.md` agree. |
-| 9 | Integration guide | Done, this commit. Written (contract section 10). |
+| 9 | Integration guide | Done, `7eda6e9`. Written (contract section 10). |
 
 ## Uncommitted work
 
