@@ -13,9 +13,9 @@ Last updated: 2026-12-24, Claude Opus 5.6 in Claude Code (VS Code extension).
 |---|---|
 | Stage | 4a — passkeys, several second factors, Stage 3 fixes, free CI checks |
 | Brief | `docs/stage-4a-prompt.md` (the owner's file; untracked, never committed, like `docs/prompts/`) |
-| Phase | 2 (build), started on 24 December 2026 with the owner's answers to the Phase 1 report (approvals 17 to 21). Items and their state: "Phase 2 items" below. Phase 1: the contract, `0873abc`. Phase 0: built and answered (approval 14) |
+| Phase | 2 (build) is finished: nine items, "Phase 2 items" below. Its report is with the owner. Phase 3 (one independent review) starts only after the owner's answer. Phase 1: the contract, `0873abc`. Phase 0: built and answered (approval 14) |
 | Branch | `stage-4a`, from `main` at `f0ff5c3` |
-| Last commit | The commit that adds this version: Phase 2 item 8 (the emails about second factors). Before it: `c31466d`, `20cc338`, `6c88271` (item 5), `b5451d2` (item 4), `e79819f` (item 3), `f62682c` (item 2), `7d67c2b` (item 1); the commits between change this file only |
+| Last commit | The commit that adds this version: Phase 2 item 9 (the integration guide on passkeys). Before it: `8a08b7b`, `c31466d`, `20cc338`, `6c88271` (item 5), `b5451d2` (item 4), `e79819f` (item 3), `f62682c` (item 2), `7d67c2b` (item 1); the commits between change this file only |
 | Pushed? | With this commit |
 | Tests on last commit | Run on 24 December on this commit's content (a copy of it; only this file differs): `npm test` exit 0 (no-outside-calls 65 files, 9 runtime dependencies); `npm run test:db:coverage`, both suites, 307/307 pass, lines 97.5%, branches 89.99% (gate 96.23 / 86.64), 6 SQL tests pass, catalogue 62 pairs; the superuser run 250/250; `npm run test:browser` with a superuser owner 57/57; `npx eslint .` and `npx knip` clean |
 
@@ -31,21 +31,17 @@ Last updated: 2026-12-24, Claude Opus 5.6 in Claude Code (VS Code extension).
 
 ## CI on this branch (latest read in full)
 
-CI 51574906141 on `20cc338` (item 6), its results read on 24 December (not every line): all three
-jobs passed. 635 tests in all its runs, none failed; coverage lines 97.67%, branches 89.64%;
-catalogue 60 pairs; gitleaks 107 commits, no leaks; OSV nothing High or Critical; Semgrep 74 rules on
-69 files, 0 findings; `npm audit` the same four moderate.
+Phase 2, items 4 to 8, results read on 24 December (not every line). All three jobs passed on each;
+`npm audit` the same four moderate, gitleaks no leaks, OSV nothing High or Critical, Semgrep 74 rules
+and 0 findings.
 
-CI 51573557049 on `6c88271` (item 5), its results read on 24 December (not every line): the first
-attempt failed in the test runner, not in a test (last section); the second passed in all three jobs.
-623 tests in all its runs, none failed; coverage lines 97.58%, branches 89.27%; catalogue 59 pairs;
-gitleaks 106 commits, no leaks; OSV nothing High or Critical; Semgrep 74 rules on 68 files, 0
-findings; `npm audit` the same four moderate.
-
-CI 51562180113 on `b5451d2` (item 4), its results read on 24 December (not every line): all three jobs
-passed. 609 tests in all its runs, none failed; coverage lines 97.53%, branches 89.05%; catalogue 58
-pairs; gitleaks 103 commits, no leaks; OSV nothing High or Critical; Semgrep 74 rules on 67 files,
-0 findings; `npm audit` the same four moderate.
+| Item | Commit | CI | Tests in all its runs | Lines / branches |
+|---|---|---|---|---|
+| 4 | `b5451d2` | 51562180113 | 609, none failed | 97.53% / 89.05% |
+| 5 | `6c88271` | 51573557049, second attempt; the first failed in the test runner (last section) | 623, none failed | 97.58% / 89.27% |
+| 6 | `20cc338` | 51574906141 | 635, none failed | 97.67% / 89.64% |
+| 7 | `c31466d` | 51577615238 | 661, none failed | 97.71% / 90.06% |
+| 8 | `8a08b7b` | 51577660063 | 665, none failed | 97.78% / 90.07% |
 
 CI 51557337054 on `e79819f` (item 3), read in full on 24 December: every step of the three jobs
 passed. `test`: `npx eslint .` and `npx knip` clean; 264 of 264 with coverage (lines 97.51%, branches
@@ -104,8 +100,8 @@ run, three findings (decision 124).
 
 ## Next step
 
-The first item of "Phase 2 items" that is not done, test first, committed with its tests. Then the
-Phase 2 report; Phase 3 (one independent review) after the owner's answer. Before every commit:
+The owner's answer to the Phase 2 report. Then Phase 3: one independent reviewer, fixes test first,
+`docs/STAGE-4A-REPORT.md`, and a pull request to `main` that the owner merges. Before every commit:
 `npm test`, `npm run test:db:coverage`, the superuser run, `npm run test:browser`, `npx eslint .` and
 `npx knip`.
 
@@ -122,23 +118,20 @@ In the brief's order (contract `docs/api/stage-4a-contract.md`), each test first
 | 5 | Password-less sign-in | Done, `6c88271`. Tests written first and seen failing. Existing test changed: `stage3.acceptance.test.ts` line 672 (approval 22). 27 breaks: 25 caught; the other two (a disabled user's check, the time of the last sign-in) each led to a tighter test, shown to catch it |
 | 6 | Password removal; invitation completed with a passkey | Done, `20cc338`. Written, tests first; its own tests pass (decision 135). 30 breaks, all caught. |
 | 7 | Management pages | Done, `c31466d`. Written, tests first (JSON routes, account pages, step-up page, test 26); its own tests pass. Acceptance test 4 (an app and three passkeys side by side) was missing and is written after the code, shown to catch a break. 45 breaks: 42 caught; two (a colleague's passkey, an app replacement only started) each led to a new check, written after the code and shown to catch it; one changes nothing that can be seen (the step-up page gives every other refusal again by itself). |
-| 8 | Emails and events | Done, this commit. Written, test first: five stage 2 emails reworded where they were true only of an account with an app and no passkey (contract 2.12), the owner-recovery runbook and command name both kinds; each old wording is caught by the test. The message of `step_up_required` no longer asks for a one-time code. The new emails and events came with their items; the contract's events, the catalogue and `docs/events.md` agree. |
-| 9 | Integration guide | Written (contract section 10). Commit follows |
+| 8 | Emails and events | Done, `8a08b7b`. Written, test first: five stage 2 emails reworded where they were true only of an account with an app and no passkey (contract 2.12), the owner-recovery runbook and command name both kinds; each old wording is caught by the test. The message of `step_up_required` no longer asks for a one-time code. The new emails and events came with their items; the contract's events, the catalogue and `docs/events.md` agree. |
+| 9 | Integration guide | Done, this commit. Written (contract section 10). |
 
 ## Uncommitted work
 
-Item 9 of Phase 2 is parked, one commit, on the local branch
-`parked/stage-4a-items-5-9` (not pushed), and are also in the working tree. Each is committed on
-`stage-4a` when its own full check has passed. All together were checked on 24 December: `npm test`,
-`npx eslint .` and `npx knip` clean; coverage run 307 of 307, lines 97.5%, branches 89.99%, 6 SQL
-tests, catalogue 62 pairs; superuser run 250 of 250; browser suites with a superuser owner 57 of 57. `docs/prompts/` and
+None. `docs/prompts/` and
 `docs/stage-4a-prompt.md` are the owner's and are never committed. Nothing is kept only in a temporary folder (the owner's working rule):
 F3 is committed (`984a10e`, decision 120); the commands it was rebuilt with (below, "Kept outside
 the repository") are no longer needed. F1 is `8191466`, F2 `7eb66f6`.
 
 ## Waiting for the owner
 
-Nothing. The next report is due when Phase 2 is done.
+The answer to the Phase 2 report (24 December 2026): whether Phase 3 may start; P-5 (contract section
+15: removing a blocked password lifts the block); the test runner's retry (last section).
 
 ## Approvals in force
 

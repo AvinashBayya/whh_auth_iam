@@ -1084,6 +1084,10 @@ coverage numbers do not depend on timing.
   Under B-3 they are kept. Those lines assert instead that the answer has no `recovery_codes` and
   that an old code still signs in, once (the owner's approval, 24 December 2026). Stage 2
   acceptance test 15 still proves that regenerating recovery codes cancels every old code.
+- `apps/api/tests/stage3.acceptance.test.ts` line 672, test 13: its helper blanks the form token and
+  the sign-in's id before it compares two sign-in pages. The page has a second form (section 6.1),
+  so it now blanks every one of them, not the first only (the owner's approval, 24 December 2026).
+  Every assertion stays.
 - Lists that gain entries (brief rule 5a, named in the report): the catalogue and document checks,
   the prune table list, the route lists of the hygiene tests, the SQL tests' table list.
 - Anything else the build turns up is stopped and asked about first.

@@ -26,8 +26,8 @@ service uses the **authorization code flow with PKCE**, and nothing else. In fiv
    It keeps them in the person's session, on the server, and sends the browser to the service's
    **authorization address**.
 2. The service shows its sign-in page: organisation, email, password, and a second factor if the
-   person has one. If the browser is already signed in to the service, no page is shown. The
-   service checks three things:
+   person has one. A person with a passkey can sign in with that alone. If the browser is already
+   signed in to the service, no page is shown. The service checks three things:
    - the person's organisation has your product;
    - the person holds at least one of your product's roles;
    - the second factor, if your product requires one.
@@ -117,7 +117,7 @@ secret. For reference:
 | Response mode | `query`, only (`form_post` and `fragment` are refused) |
 | Scopes | `openid` (required); `offline_access` (a refresh token, section 7); `email` (`email` and `email_verified`, from the userinfo address only); `profile` (no claims yet) |
 | ID token signature | `RS256` |
-| `prompt` | `none` (section 9), `login` (ask for the password again), `consent` (needed with `offline_access`; no page is shown) |
+| `prompt` | `none` (section 9), `login` (ask the person to sign in again), `consent` (needed with `offline_access`; no page is shown) |
 | `acr_values` | `urn:whh:acr:pwd`, `urn:whh:acr:mfa` (section 10) |
 | `max_age` | supported: the person signs in again if their sign-in is older |
 | `org` | an organisation's slug; fills in the organisation on the sign-in page |
@@ -502,8 +502,8 @@ have been checked by the library.
 | `sub` | The person's id. Stable, never reused. **Use it to recognise the person.** |
 | `org_id`, `org_slug` | The person's organisation. Each account belongs to exactly one organisation. |
 | `roles` | The person's role keys **in your product only**, sorted, for example `["editor", "viewer"]`. Never empty. |
-| `amr` | How they signed in: `["pwd"]`; `["pwd", "otp", "mfa"]` after a one-time code; `["pwd", "mfa"]` after a recovery code. |
-| `acr` | `urn:whh:acr:pwd`, or `urn:whh:acr:mfa` when a second factor was used. |
+| `amr` | How they signed in: `["pwd"]`; `["pwd", "otp", "mfa"]` after a one-time code; `["pwd", "mfa"]` after a recovery code; `["pwd", "hwk", "user", "mfa"]` with a password and a passkey; `["hwk", "user", "mfa"]` with a passkey alone. |
+| `acr` | `urn:whh:acr:pwd`, or `urn:whh:acr:mfa` when a second factor or a passkey was used. |
 | `auth_time` | When they signed in at the service (seconds since 1970). Signing in to a second product through the same sign-in does not change it. |
 | `sid` | The person's sign-in at the service. The same for every product they signed in to through it. |
 | `iss`, `aud`, `exp`, `iat`, `nonce` | Checked by the library. `aud` is your client id. |
@@ -550,8 +550,9 @@ short, or ask for a refresh token and use it:
   product. Nothing extends the second.
 - **A refused refresh (`invalid_grant`) means the sign-in is over.** The person signed out (in
   any product, or at the service), their sign-in expired or was ended from their account, their
-  password was changed or reset, they or their organisation were disabled, their organisation
-  lost your product, they lost their last role in it, or an old refresh token was sent again.
+  password was changed, reset or removed, a second factor that they signed in with was removed,
+  they or their organisation were disabled, their organisation lost your product, they lost their
+  last role in it, or an old refresh token was sent again.
   Forget the tokens and send them to sign in again. Do not retry.
 
 ## 8. Signing out
@@ -589,13 +590,20 @@ recorded as G-5 in `docs/api/stage-3-contract.md`, section 16.)
 
 - If your product was registered with "second factor required", every ID token for it has
   `acr` `urn:whh:acr:mfa`. A person without a second factor is first taken through enrolling
-  one.
+  one: an authenticator app or a passkey.
+- **Passkeys need no change in your product.** The browser asks for the person's fingerprint, face,
+  PIN or security key on the service's own pages. A sign-in with a passkey, with or without a
+  password, counts as a second factor: its `acr` is `urn:whh:acr:mfa`. So check `acr`, and do not
+  expect `pwd` or `otp` in `amr`: a person may have no password at all.
 - To ask for a second factor for one sign-in only (for example before a payment), add
   `acr_values=urn:whh:acr:mfa` to that sign-in request.
 - Either way, **check `acr` in the ID token** before you allow what needed it. Do not rely on
   having asked: check the answer.
-- To make someone type their password again, add `prompt=login`, or `max_age=N` to require a
-  sign-in no older than `N` seconds. Then check `auth_time`.
+- To make someone sign in again, add `prompt=login`, or `max_age=N` to require a sign-in no older
+  than `N` seconds. Then check `auth_time`. They may do it with their password (and second factor)
+  or with a passkey.
+- People manage their own passkeys at `{issuer}/account/passkeys`. You may link to it from your
+  product. It needs their sign-in at the service, and shows nothing without one.
 
 ## 11. Errors you may see
 
