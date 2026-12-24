@@ -11,6 +11,7 @@ import { invalidCredentials, rateLimited } from "../http/errors.ts";
 import { addressBucket, clientIp, clientUserAgent, recordFailure } from "../http/guards.ts";
 import type { Clock } from "../security/clock.ts";
 import { clearAuthFailuresInTx, recordAuthFailure, releaseAuthAttemptInTx, reserveAuthAttempt } from "../security/lockout.ts";
+import { hasSecondFactor } from "../security/mfa.ts";
 import { hashPassword, needsRehash, verifyPassword } from "../security/passwords.ts";
 
 export type LoginDeps = {
@@ -112,14 +113,7 @@ export async function passwordLogin(
     };
     let hasConfirmedMfa = false;
     if (user) {
-      const mRes = await db.query<{ exists: boolean }>(
-        `SELECT EXISTS (
-           SELECT 1 FROM mfa_enrollments
-            WHERE tenant_id = $1 AND user_id = $2 AND confirmed_at IS NOT NULL
-         ) AS exists`,
-        [tenant.id, user.id],
-      );
-      hasConfirmedMfa = mRes.rows.at(0)?.exists === true;
+      hasConfirmedMfa = await hasSecondFactor(db, { tenantId: tenant.id, userId: user.id });
     }
     return { user, policy, hasConfirmedMfa };
   });

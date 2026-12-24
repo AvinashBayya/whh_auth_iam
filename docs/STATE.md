@@ -15,9 +15,9 @@ Last updated: 2026-12-24, Claude Opus 5.6 in Claude Code (VS Code extension).
 | Brief | `docs/stage-4a-prompt.md` (the owner's file; untracked, never committed, like `docs/prompts/`) |
 | Phase | 2 (build), started on 24 December 2026 with the owner's answers to the Phase 1 report (approvals 17 to 21). Items and their state: "Phase 2 items" below. Phase 1: the contract, `0873abc`. Phase 0: built and answered (approval 14) |
 | Branch | `stage-4a`, from `main` at `f0ff5c3` |
-| Last commit | The commit that adds this version: Phase 2 item 1 (the passkey schema). Before it: `4541b63` (STATE only), `0873abc` (the contract, Phase 1) |
-| Pushed? | `4541b63` pushed (CI 51529846427: success, conclusion only; 51528464527 on `0873abc` read in full). This commit: pushed with it; its CI result goes into the next version |
-| Tests on last commit | Run on 24 December on this commit's code (its index, copied out): `npm test` exit 0 (no-outside-calls 56 files); `npm run test:db:coverage` 241/241 pass, lines 96.96%, branches 88.43% (gate 96.23 / 86.64), 6 SQL tests pass, catalogue 55 pairs; the superuser run 241/241; `npm run test:browser` 2/2; `npx eslint .` and `npx knip` clean. The first run failed under the superuser owner only: a count in `stage4a_tables.sql` (C5) relied on row level security; it now names the organisation |
+| Last commit | The commit that adds this version: Phase 2 item 2 (one answer to "has a second factor?", sessions and recovery codes per factor). Before it: `7d67c2b` (item 1, the passkey schema), `4541b63` (STATE only) |
+| Pushed? | `7d67c2b` pushed (CI 51535531209: success in all three jobs, conclusion only; the last log read in full is 51528464527 on `0873abc`). This commit: pushed with it; its CI result goes into the next version |
+| Tests on last commit | Run on 24 December on this commit's code (its index, copied out): `npm test` exit 0 (no-outside-calls 56 files); `npm run test:db:coverage` 247/247 pass, lines 96.98%, branches 88.51% (gate 96.23 / 86.64), 6 SQL tests pass, catalogue 55 pairs; the superuser run 247/247; `npm run test:browser` 2/2; `npx eslint .` and `npx knip` clean |
 
 ## Phase 0 baseline (21-22 December 2026)
 
@@ -92,9 +92,9 @@ In the brief's order (contract `docs/api/stage-4a-contract.md`), each test first
 
 | # | Item | State |
 |---|---|---|
-| 1 | Migration `017_passkeys.sql`, `db/tests/stage4a_tables.sql`, prune | Done, this commit. SQL tests seen failing first; four breaks of the migration each caught. Lists that gained an entry (permission 1): the prune table list in `stage3.operator.test.ts`, the SQL files in `stage2.acceptance.test.ts` test 28, the created tables in `stage3.acceptance.test.ts` test 36 |
-| 2 | `user_has_second_factor()` and its six call sites (section 2.3), sessions and recovery codes (2.4, 2.8) | Next |
-| 3 | `@simplewebauthn/server` (licence, exact pin, allowlist, DECISIONS, the "verified at install" items of 2.2), registration; the `WEBAUTHN_*` settings removed | |
+| 1 | Migration `017_passkeys.sql`, `db/tests/stage4a_tables.sql`, prune | Done, `7d67c2b`. SQL tests seen failing first; four breaks of the migration each caught. Lists that gained an entry (permission 1): the prune table list in `stage3.operator.test.ts`, the SQL files in `stage2.acceptance.test.ts` test 28, the created tables in `stage3.acceptance.test.ts` test 36 |
+| 2 | `user_has_second_factor()` and its six call sites (section 2.3), sessions and recovery codes (2.4, 2.8) | Done, this commit. Seven tests in `stage4a.passkeys.test.ts`, written first and seen failing, except the enrollment page's (written after the code; its page is new). 16 breaks of the code each caught. Existing test changed: `stage2.acceptance.test.ts` test 3 (approval 18). Stage 2 contract section 15 points to the changes. That a product grant of a passkey session still refreshes after the app is removed (B-2) is tested in the browser with item 4 |
+| 3 | `@simplewebauthn/server` (licence, exact pin, allowlist, DECISIONS, the "verified at install" items of 2.2), registration; the `WEBAUTHN_*` settings removed | Next |
 | 4 | A passkey as the second factor and at step-up | |
 | 5 | Password-less sign-in | |
 | 6 | Password removal; invitation completed with a passkey | |
@@ -104,7 +104,8 @@ In the brief's order (contract `docs/api/stage-4a-contract.md`), each test first
 
 ## Uncommitted work
 
-None in the tree after this commit. `docs/prompts/` and `docs/stage-4a-prompt.md` are the owner's
+Item 3 (registration) is in progress in the working tree, not in this commit: the `WEBAUTHN_*`
+settings removed, tests and code written, the library not installed yet. `docs/prompts/` and `docs/stage-4a-prompt.md` are the owner's
 and are never committed. Nothing is kept only in a temporary folder (the owner's working rule):
 F3 is committed (`984a10e`, decision 120); the commands it was rebuilt with (below, "Kept outside
 the repository") are no longer needed. F1 is `8191466`, F2 `7eb66f6`.

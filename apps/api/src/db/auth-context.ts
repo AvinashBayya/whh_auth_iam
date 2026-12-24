@@ -12,7 +12,7 @@ export type SessionScope = "full" | "enroll_only";
 export type AuthContext = {
   tenantId: string; userId: string; sessionId: string; role: Role; scope: SessionScope;
   mfaVerifiedAt: Date | null; authTime: Date; idleExpiresAt: Date; absoluteExpiresAt: Date;
-  /** The user has a CONFIRMED second factor right now (read in this request's transaction). */
+  /** The user has a second factor of any kind right now (read in this request's transaction). */
   hasConfirmedMfa: boolean;
   /**
    * A second factor is required of this user right now: by the organisation's policy, or of this
@@ -70,8 +70,7 @@ export async function withAuth<T>(
   return withTenant(s.tenant_id, async (db) => {
     const u = (await db.query<{ role: Role; status: string; has_mfa: boolean; mfa_required: boolean | null }>(
       `SELECT u.role, u.status,
-              EXISTS (SELECT 1 FROM mfa_enrollments m
-                       WHERE m.tenant_id = u.tenant_id AND m.user_id = u.id AND m.confirmed_at IS NOT NULL) AS has_mfa,
+              user_has_second_factor(u.tenant_id, u.id) AS has_mfa,
               (COALESCE((SELECT p.mfa_required FROM tenant_policies p WHERE p.tenant_id = u.tenant_id), TRUE)
                OR u.mfa_enrollment_required_at IS NOT NULL) AS mfa_required
          FROM users u WHERE u.id = $1 AND u.tenant_id = $2`,

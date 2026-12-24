@@ -58,6 +58,18 @@ export function otpauthUri(issuer: string, account: string, secretBase32: string
 
 export const secretToBase32 = (secret: Uint8Array): string => base32Encode(secret);
 
+/** One of a user's second factors: the authenticator app, or the passkey with this row id. */
+export type SecondFactor = "app" | { passkeyId: string };
+
+/**
+ * "Does this user have a second factor?" Migration 017's user_has_second_factor() is the one
+ * answer, for every kind (stage 4a contract section 2.3); nothing asks it another way.
+ */
+export async function hasSecondFactor(db: PoolClient, owner: Owner): Promise<boolean> {
+  const r = await db.query<{ has: boolean }>("SELECT user_has_second_factor($1, $2) AS has", [owner.tenantId, owner.userId]);
+  return r.rows[0].has;
+}
+
 export type ConfirmedEnrollment = SealedRow & { id: string; confirmed_at: Date };
 
 /** The user's CONFIRMED enrollment, or null. A pending secret is never returned from here. */
@@ -75,14 +87,16 @@ export async function loadConfirmedEnrollment(db: PoolClient, owner: Owner): Pro
  * Does what was submitted match the user's confirmed second factor right now? Reads only; it
  * consumes nothing. This is the `compare` step of attemptSecondFactor() (security/lockout.ts):
  * a wrong answer is counted there, a right one goes on to the request's own transaction, which
- * matches again and records the code as used. `void` means there is nothing to compare against.
+ * matches again and records the code as used. `void` means there is nothing to compare against:
+ * the user has no second factor of any kind. A code from someone who has one, but no app, is wrong.
  */
 export async function compareSecondFactor(
   db: PoolClient, keys: Keys, owner: Owner, submitted: { code?: string; recovery_code?: string }, now: Date,
 ): Promise<"right" | "wrong" | "void"> {
-  const enrollment = await loadConfirmedEnrollment(db, owner);
-  if (!enrollment) return "void";
+  if (!(await hasSecondFactor(db, owner))) return "void";
   if (submitted.code !== undefined) {
+    const enrollment = await loadConfirmedEnrollment(db, owner);
+    if (!enrollment) return "wrong";
     const secret = openTotpSecret(keys, owner, PURPOSE_CONFIRMED, enrollment);
     return matchTotpStep(secret, submitted.code, now) === null ? "wrong" : "right";
   }
@@ -147,10 +161,25 @@ export async function countRecoveryCodes(db: PoolClient, owner: Owner): Promise<
   return r.rows[0].n;
 }
 
-/** Remove everything that makes up a user's second factor. Used by admin reset, self-removal and owner recovery. */
-export async function deleteSecondFactor(db: PoolClient, owner: Owner): Promise<void> {
+/** Remove every second factor of a user, and all that goes with them. For the admin reset and the owner recovery. */
+export async function deleteEverySecondFactor(db: PoolClient, owner: Owner): Promise<void> {
   const p = [owner.tenantId, owner.userId];
   await db.query("DELETE FROM mfa_enrollments WHERE tenant_id = $1 AND user_id = $2", p);
   await db.query("DELETE FROM mfa_pending_enrollments WHERE tenant_id = $1 AND user_id = $2", p);
+  await db.query("DELETE FROM webauthn_credentials WHERE tenant_id = $1 AND user_id = $2", p);
+  await db.query("DELETE FROM webauthn_challenges WHERE tenant_id = $1 AND user_id = $2", p);
   await db.query("DELETE FROM recovery_codes WHERE tenant_id = $1 AND user_id = $2", p);
+}
+
+/**
+ * Remove the user's app, with any pending secret. TRUE when it was their last second factor: the
+ * recovery codes go only then (section 2.8), with whatever else belonged to having one.
+ */
+export async function deleteSecondFactor(db: PoolClient, owner: Owner): Promise<boolean> {
+  const p = [owner.tenantId, owner.userId];
+  await db.query("DELETE FROM mfa_enrollments WHERE tenant_id = $1 AND user_id = $2", p);
+  await db.query("DELETE FROM mfa_pending_enrollments WHERE tenant_id = $1 AND user_id = $2", p);
+  const last = !(await hasSecondFactor(db, owner));
+  if (last) await deleteEverySecondFactor(db, owner);
+  return last;
 }

@@ -24,7 +24,7 @@ import { HttpError } from "../http/errors.ts";
 import { auditWriteFailed, clientIp, clientUserAgent, requireAllowedOrigin, type FormCsrf } from "../http/guards.ts";
 import { emailSchema, mfaVerifyBodySchema, totpCodeSchema } from "../http/schemas.ts";
 import {
-  enrollCodePage, enrollStartPage, errorPage, PAGE_HEADERS, recoveryCodesPage, secondFactorPage, signInPage, STYLESHEET,
+  enrollCodePage, enrolledPage, enrollStartPage, errorPage, PAGE_HEADERS, secondFactorPage, signInPage, STYLESHEET,
 } from "../oidc/pages.ts";
 import { applicationAccess } from "../oidc/account.ts";
 import { OIDC_PATHS, wantsSecondFactor } from "../oidc/provider.ts";
@@ -347,7 +347,7 @@ export function signinRoutes(deps: SigninDeps) {
       // The new session took over from one signed in during this sign-in: it is signed in here too.
       const after = await productSession(done.session.rawToken, clock);
       if (after && before && signedInHere(interaction) === before.sessionId) await markSignedIn(req, reply, after.sessionId);
-      return page(reply, 200, recoveryCodesPage({ uid, csrf: csrfFor(uid), appName, codes: done.recoveryCodes }),
+      return page(reply, 200, enrolledPage({ uid, csrf: csrfFor(uid), appName, codes: done.recoveryCodes }),
         [sessionCookieHeader(cfg.session.cookieName, done.session.rawToken)]);
     });
 

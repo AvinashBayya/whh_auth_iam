@@ -15,7 +15,7 @@ import {
 } from "../http/guards.ts";
 import type { Clock } from "../security/clock.ts";
 import {
-  generateTotpSecret, loadConfirmedEnrollment, matchTotpStep, openTotpSecret, otpauthUri,
+  generateTotpSecret, hasSecondFactor, loadConfirmedEnrollment, matchTotpStep, openTotpSecret, otpauthUri,
   PENDING_ENROLLMENT_TTL_SECONDS, PURPOSE_CONFIRMED, PURPOSE_PENDING, replaceRecoveryCodes, sealTotpSecret,
   secretToBase32, TOTP, type SealedRow,
 } from "../security/mfa.ts";
@@ -23,8 +23,9 @@ import {
 export type EnrollDeps = { config: AppConfig; mailer: FullMailer; dummyHash: string; clock: Clock };
 
 /**
- * Creates a pending secret (contract stage 2 section 3). A first enrollment needs a fresh password
- * check on this session (`currentPassword` gives one); a replacement needs a fresh step-up.
+ * Creates a pending secret (contract stage 2 section 3). A user's first second factor needs a fresh
+ * password check on this session (`currentPassword` gives one); a user who has one, of any kind,
+ * needs a fresh step-up (stage 4a contract section 2.3).
  */
 export async function startTotpEnrollment(
   req: FastifyRequest, deps: EnrollDeps, input: { currentPassword?: string; csrf: true | FormCsrf },
@@ -44,14 +45,14 @@ export async function startTotpEnrollment(
     return runWithAuth(req, cfg, { csrf: input.csrf, allowEnrollOnly: true }, async (ctx, db) => {
       const now = clock();
       // The account's row lock first. A start and a confirmation for the same account now
-      // take turns, so "is there a confirmed second factor?" is read here, under the lock,
-      // and stays true until this transaction ends.
+      // take turns, so "is there a second factor?" is read here, under the lock, and stays true
+      // until this transaction ends.
       await lockOwnAccount(db, ctx);
       const replacement = (await loadConfirmedEnrollment(db, ctx)) !== null;
 
-      // Replacing an existing second factor is a sensitive action: fresh step-up. A first
-      // enrollment has no second factor to check: a fresh password check on this session.
-      if (replacement) requireFreshStepUp(ctx, cfg, now, "mfa.totp.start");
+      // Changing how an account with a second factor signs in is a sensitive action: fresh
+      // step-up. A first one has nothing to check against: a fresh password check on this session.
+      if (await hasSecondFactor(db, ctx)) requireFreshStepUp(ctx, cfg, now, "mfa.totp.start");
       else await requireFreshPassword(db, ctx, now, "mfa.totp.start");
 
       const who = (await db.query<{ email: string; org: string }>(
@@ -86,8 +87,9 @@ export async function startTotpEnrollment(
 }
 
 /**
- * Confirms the pending secret with a code: the enrollment, new recovery codes (shown once), every
- * other session of the user ended, and this session replaced by a full one.
+ * Confirms the pending secret with a code: the enrollment, every other session of the user ended, and
+ * this session replaced by a full one. Recovery codes (shown once) only for a user's first second
+ * factor; otherwise null, and the ones they have are kept (stage 4a contract section 2.8).
  */
 export async function confirmTotpEnrollment(req: FastifyRequest, deps: EnrollDeps, input: { code: string; csrf: true | FormCsrf }) {
   const { config: cfg, mailer, clock } = deps;
@@ -111,6 +113,7 @@ export async function confirmTotpEnrollment(req: FastifyRequest, deps: EnrollDep
         // same pending secret take turns; the second one finds the row gone.
         await lockOwnAccount(db, ctx);
         const replacement = (await loadConfirmedEnrollment(db, ctx)) !== null;
+        const first = !(await hasSecondFactor(db, ctx));
         const pending = (await db.query<SealedRow & { id: string; expires_at: Date }>(
           `SELECT id, secret_ciphertext, secret_nonce, key_version, expires_at
              FROM mfa_pending_enrollments
@@ -142,7 +145,7 @@ export async function confirmTotpEnrollment(req: FastifyRequest, deps: EnrollDep
         );
         await db.query("DELETE FROM mfa_pending_enrollments WHERE id = $1 AND tenant_id = $2", [pending.id, ctx.tenantId]);
 
-        const recoveryCodes = await replaceRecoveryCodes(db, ctx, cfg.keys);
+        const recoveryCodes = first ? await replaceRecoveryCodes(db, ctx, cfg.keys) : null;
 
         // Sessions opened before this account had (this) second factor must not outlive it.
         // An owner recovery asked this account to enroll. It has.
@@ -153,7 +156,7 @@ export async function confirmTotpEnrollment(req: FastifyRequest, deps: EnrollDep
         );
         await revokeUserSessions(db, ctx.tenantId, ctx.userId, "mfa_enrolled", ctx.sessionId);
         const session = await rotateSession(db, ctx, cfg, {
-          scope: "full", authMethods: ["pwd", "otp"], mfaVerifiedAt: now, ip, userAgent: ua,
+          scope: "full", used: "otp", mfaVerifiedAt: now, ip, userAgent: ua,
         });
         // This session was ended while the request was running: undo everything above.
         if (!session) throw unauthenticated();

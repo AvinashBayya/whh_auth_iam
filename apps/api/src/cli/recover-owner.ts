@@ -17,7 +17,7 @@ import { auditInTx, findTenantBySlug, withTenant } from "../db/tenant-db.ts";
 import { buildActionLink } from "../email/mailer.ts";
 import { emailSchema, slugSchema } from "../http/schemas.ts";
 import { systemClock, type Clock } from "../security/clock.ts";
-import { deleteSecondFactor } from "../security/mfa.ts";
+import { deleteEverySecondFactor } from "../security/mfa.ts";
 
 /** Same lifetime as an emailed password reset link (contract 2.1). */
 const RESET_LINK_TTL_SECONDS = 1800;
@@ -91,7 +91,7 @@ export async function runRecoverOwner(
     );
     if (locked.rowCount !== 1) throw new Error("That account changed while this command was running. Run it again.");
 
-    await deleteSecondFactor(db, { tenantId: tenant.id, userId: target.id });
+    await deleteEverySecondFactor(db, { tenantId: tenant.id, userId: target.id });
     // The old password stops working here, not when the link is used: otherwise whoever knows
     // it could log in first and set up their own authenticator. NULL matches no password. A
     // login already in flight with the old password is refused when it re-reads the row.

@@ -123,12 +123,15 @@ ${csrfField(v.csrf)}
 </form>`);
 }
 
-/** Section 5.5, last step: the recovery codes, shown once. */
-export function recoveryCodesPage(v: { uid: string; csrf: string; appName: string; codes: readonly string[] }): string {
-  const codes = v.codes.map((c) => `<li>${escapeHtml(c)}</li>`).join("");
-  return renderPage("Your recovery codes", `${intro(v.appName)}<p>Keep these codes somewhere safe. Each one works once, if you lose your phone. They are not shown again.</p>
-<ul class="codes">${codes}</ul>
-<form method="post" action="/interaction/${escapeHtml(v.uid)}/continue">
+/** The recovery codes, shown once. */
+const recoveryCodes = (codes: readonly string[]): string =>
+  `<p>Keep these codes somewhere safe. Each one works once, if you lose your phone. They are not shown again.</p>
+<ul class="codes">${codes.map((c) => `<li>${escapeHtml(c)}</li>`).join("")}</ul>
+`;
+
+/** Section 5.5, last step: the recovery codes, or none when the user already had some (stage 4a contract section 2.8). */
+export function enrolledPage(v: { uid: string; csrf: string; appName: string; codes: readonly string[] | null }): string {
+  return renderPage(v.codes ? "Your recovery codes" : "Second factor added", `${intro(v.appName)}${v.codes ? recoveryCodes(v.codes) : "<p>The recovery codes you already have still work.</p>\n"}<form method="post" action="/interaction/${escapeHtml(v.uid)}/continue">
 ${csrfField(v.csrf)}
 <button type="submit">Continue</button>
 </form>`);

@@ -1,7 +1,8 @@
 # Stage 2 contract: second factor, recovery and password reset
 
 Status: built. This document describes the code on the `stage-2` branch. If the code has to
-depart from it, change this document first, in the same pull request.
+depart from it, change this document first, in the same pull request. Stage 4a adds a second kind of
+second factor; section 15 lists what that changed here.
 
 Stage 2 is done when a person can set up an authenticator app, log in with a password and a
 one-time code, recover with a recovery code, reset a forgotten password, and an administrator can
@@ -89,6 +90,9 @@ was matched: the attempt fails and nothing further is compared. This applies to 
 and the step used to confirm an enrollment.
 
 ### 2.5 Session scope and second-factor state (replaces stage 1 section 2.5)
+
+Since stage 4a, "a confirmed enrollment" in this section means any second factor, a passkey included
+(stage 4a contract section 2.3).
 
 | Scope | When | Allowed |
 |---|---|---|
@@ -354,9 +358,10 @@ Authenticated. Any scope. The body is optional:
 
 Creates a pending secret. Starting again replaces the pending secret.
 
-- The user already has a confirmed enrollment: this starts a replacement and needs fresh step-up.
-  The confirmed secret stays valid until the replacement is confirmed.
-- The user has none (a first enrollment): the password must have been verified on this session
+- The user already has a second factor of any kind: this needs fresh step-up. When it is a confirmed
+  enrollment, this starts a replacement, and the confirmed secret stays valid until the replacement
+  is confirmed.
+- The user has no second factor (a first enrollment): the password must have been verified on this session
   within the last 10 minutes. Otherwise `403 password_required`, and the client sends the request
   again with `current_password` (section 2.6). A session cookie alone cannot give an account a
   second factor.
@@ -402,11 +407,14 @@ Response `200`, with `Set-Cookie` for the new session:
 }
 ```
 
+`recovery_codes` is there only when this is the user's first second factor. Otherwise the codes the
+user has are kept (stage 4a contract section 2.8).
+
 Effects, in one transaction: the pending secret becomes the user's confirmed enrollment (replacing
-any previous one) and the pending row is deleted; the matched step is recorded as used; all the
-user's recovery codes are deleted and 10 new ones are created; the current session is revoked
+any previous one) and the pending row is deleted; the matched step is recorded as used; for
+a first second factor, 10 recovery codes are created; the current session is revoked
 (reason `rotated`) and a new one is created with a new token, scope `full`, `mfa_verified_at` now
-and `auth_methods` `{pwd,otp}`; the user's other sessions are revoked (reason `mfa_enrolled`).
+and `otp` added to the old session's `auth_methods`; the user's other sessions are revoked (reason `mfa_enrolled`).
 The new session keeps the old one's `auth_time` and absolute expiry. The client reads the new
 CSRF token from `GET /me`. If the current session was ended while the request was running,
 nothing is changed and the answer is `401 unauthenticated` (section 2.12).
@@ -423,17 +431,20 @@ Audit: `mfa.totp.confirm` (success, `metadata.replacement`, `metadata.key_versio
 
 Authenticated. Scope `full`. Fresh step-up.
 
-Removes the caller's enrollment, pending enrollment and recovery codes. Refused with
-`403 mfa_required_by_policy` while the organisation's policy requires MFA.
+Removes the caller's enrollment and pending enrollment. When that was the caller's last second
+factor, it is refused with `403 mfa_required_by_policy` while the organisation's policy requires MFA,
+and otherwise the recovery codes go with it. When a passkey is left, stage 4a contract section 2.4
+says which sessions end instead of the effects below, and the recovery codes are kept.
 
 The endpoint is kept on five conditions, each with its own test in
 `apps/api/tests/stage2.decisions.test.ts` (`remove mfa 1` to `remove mfa 5`): it needs fresh
 step-up, it is refused while the organisation requires MFA, it revokes the user's other sessions,
 it emails the user, and it is audited. If one of them can no longer be met, the endpoint goes.
 
-Response `204`. Effects, in one transaction: enrollment, pending enrollment and recovery codes
-deleted; the user's other sessions revoked (reason `mfa_removed`); the current session's
-`mfa_verified_at` cleared and `auth_methods` set to `{pwd}`. Then the user is sent the "MFA
+Response `204`. Effects for the last factor, in one transaction: enrollment, pending enrollment and
+recovery codes deleted; the user's other sessions revoked (reason `mfa_removed`); the current session's
+`mfa_verified_at` cleared and `auth_methods` set to `{pwd}`, or that session revoked too when it was
+not signed in with the password. Then the user is sent the "MFA
 removed" email.
 
 Errors: `401 unauthenticated`, `403 csrf_failed`, `403 step_up_required`,
@@ -884,7 +895,7 @@ Enrollment
    session to `full`; the old session token stops working.
 2. A wrong code does not confirm. A pending secret cannot pass login verification.
 3. Replacing an enrollment needs fresh step-up; the old secret works until the new one is
-   confirmed, and stops working after.
+   confirmed, and stops working after. The recovery codes are kept (since stage 4a).
 4. The stored secret is not plaintext, and decrypting it with another user's or tenant's
    identifiers fails.
 5. Decryption works for a row written under an older key version after the active version changes.
@@ -1012,3 +1023,12 @@ The owner decided each open review finding. What changed in this document:
 | R3-3: the warning email is sent after the response; the 24 hours start when it has been sent | 2.8, 2.11 |
 | R3-4: a step-up code counts nowhere on the account and is not in the per-account bucket | 2.8, 5 |
 | R3-5: no action (`docs/DECISIONS.md`, decision 70) | - |
+
+## 15. Changed by stage 4a
+
+| Change (`docs/api/stage-4a-contract.md`) | Where |
+|---|---|
+| B-1: a second factor of any kind is what counts, not the app alone | 2.3 there; 2.5, 3, 5, 6 here |
+| B-2: removing one of several factors ends only the sessions that used it | 2.4 there; 3 here |
+| B-3: recovery codes are kept when a factor is added or replaced, and go with the last factor | 2.8 there; 3 here |
+| An administrator's reset and the owner recovery remove every kind of factor | 7 there; 7 here |

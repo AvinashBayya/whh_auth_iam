@@ -13,7 +13,7 @@ import {
 } from "../http/guards.ts";
 import { usersQuerySchema, uuidParamsSchema } from "../http/schemas.ts";
 import type { Clock } from "../security/clock.ts";
-import { deleteSecondFactor } from "../security/mfa.ts";
+import { deleteEverySecondFactor } from "../security/mfa.ts";
 
 /** Same lifetime as an emailed password reset link (contract 2.1). */
 const UNLOCK_LINK_TTL_SECONDS = 1800;
@@ -72,7 +72,7 @@ export function userRoutes(deps: UserDeps): FastifyPluginAsyncZod {
             if (t.id === ctx.userId) throw refused("self");
             if (!mayResetMfa(ctx.role, t.role)) throw refused("role");
 
-            await deleteSecondFactor(db, { tenantId: ctx.tenantId, userId: t.id });
+            await deleteEverySecondFactor(db, { tenantId: ctx.tenantId, userId: t.id });
             const revoked = await revokeUserSessions(db, ctx.tenantId, t.id, "mfa_reset");
             await consumeUserChallenges(db, ctx.tenantId, t.id, now);
 

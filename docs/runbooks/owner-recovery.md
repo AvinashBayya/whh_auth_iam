@@ -105,6 +105,10 @@ DELETE FROM mfa_enrollments
  WHERE tenant_id = current_setting('app.tenant_id')::uuid AND user_id = current_setting('recovery.user_id')::uuid;
 DELETE FROM mfa_pending_enrollments
  WHERE tenant_id = current_setting('app.tenant_id')::uuid AND user_id = current_setting('recovery.user_id')::uuid;
+DELETE FROM webauthn_credentials
+ WHERE tenant_id = current_setting('app.tenant_id')::uuid AND user_id = current_setting('recovery.user_id')::uuid;
+DELETE FROM webauthn_challenges
+ WHERE tenant_id = current_setting('app.tenant_id')::uuid AND user_id = current_setting('recovery.user_id')::uuid;
 DELETE FROM recovery_codes
  WHERE tenant_id = current_setting('app.tenant_id')::uuid AND user_id = current_setting('recovery.user_id')::uuid;
 DELETE FROM password_reset_tokens

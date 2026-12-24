@@ -14,8 +14,8 @@ import { addressBucket, AuditedFailure, clientIp, clientUserAgent, mfaAccountRat
 import type { Clock } from "../security/clock.ts";
 import { attemptSecondFactor, secondFactorSignInCompletedInTx, type FailureResult } from "../security/lockout.ts";
 import {
-  compareSecondFactor, consumeRecoveryCode, consumeTotpStep, countRecoveryCodes, loadConfirmedEnrollment,
-  matchTotpStep, openTotpSecret, PURPOSE_CONFIRMED,
+  compareSecondFactor, consumeRecoveryCode, consumeTotpStep, countRecoveryCodes, hasSecondFactor,
+  loadConfirmedEnrollment, matchTotpStep, openTotpSecret, PURPOSE_CONFIRMED,
 } from "../security/mfa.ts";
 
 export type SecondFactorDeps = { config: AppConfig; mailer: FullMailer; clock: Clock };
@@ -121,16 +121,16 @@ export async function secondFactorLogin(
       )).rows.at(0);
       if (!user || user.status !== "active") throw failure("not_active", null);
 
-      // Only a CONFIRMED enrollment is ever read here. Without one there is nothing to
-      // verify against (it was reset or removed after the challenge was issued).
-      const enrollment = await loadConfirmedEnrollment(db, owner);
-      if (!enrollment) throw failure("challenge_dead", null);
+      // The second factor was reset or removed since the comparison: nothing to verify against.
+      if (!(await hasSecondFactor(db, owner))) throw failure("challenge_dead", null);
 
       let method: "otp" | "recovery";
       let remaining: number | null = null;
       if (input.code !== undefined) {
-        const secret = openTotpSecret(cfg.keys, owner, PURPOSE_CONFIRMED, enrollment);
-        const step = matchTotpStep(secret, input.code, now);
+        // Only a CONFIRMED enrollment is ever read here.
+        const enrollment = await loadConfirmedEnrollment(db, owner);
+        if (!enrollment) throw failure("challenge_dead", null);
+        const step = matchTotpStep(openTotpSecret(cfg.keys, owner, PURPOSE_CONFIRMED, enrollment), input.code, now);
         if (step === null) throw failure("bad_code", "count");
         // A challenge works once. If a concurrent request already used it, stop here.
         if (!(await consumeChallenge(db, ch.tenantId, ch.id, now))) throw failure("challenge_dead", null);

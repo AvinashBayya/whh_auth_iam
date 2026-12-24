@@ -313,14 +313,10 @@ export function passwordRoutes(deps: PasswordDeps): FastifyPluginAsyncZod {
           );
           await consumeUserChallenges(db, ctx2.tenantId, ctx2.userId, now);
 
-          const cur = (await db.query<{ auth_methods: string[] }>(
-            "SELECT auth_methods FROM sessions WHERE id = $1 AND tenant_id = $2",
-            [ctx2.sessionId, ctx2.tenantId],
-          )).rows.at(0);
           const revoked = await revokeUserSessions(db, ctx2.tenantId, ctx2.userId, "password_changed", ctx2.sessionId);
           // Same person, same second-factor state, new token.
           const session = await rotateSession(db, ctx2, cfg, {
-            scope: ctx2.scope, authMethods: cur?.auth_methods ?? ["pwd"], mfaVerifiedAt: ctx2.mfaVerifiedAt,
+            scope: ctx2.scope, mfaVerifiedAt: ctx2.mfaVerifiedAt,
             // The current password was verified by this request.
             passwordVerifiedAt: now, ip, userAgent: ua,
           });

@@ -571,9 +571,7 @@ export async function confirmCurrentPassword(
     // The password was compared with a hash read a moment ago, with no lock held. Is that
     // still the account's password?
     const cur = (await db.query<{ password_hash: string | null; has_factor: boolean }>(
-      `SELECT u.password_hash,
-              EXISTS (SELECT 1 FROM mfa_enrollments e
-                       WHERE e.tenant_id = u.tenant_id AND e.user_id = u.id AND e.confirmed_at IS NOT NULL) AS has_factor
+      `SELECT u.password_hash, user_has_second_factor(u.tenant_id, u.id) AS has_factor
          FROM users u WHERE u.id = $1 AND u.tenant_id = $2`,
       [ctx.userId, ctx.tenantId],
     )).rows.at(0);

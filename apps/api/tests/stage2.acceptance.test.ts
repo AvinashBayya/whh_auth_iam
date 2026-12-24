@@ -241,15 +241,18 @@ test("3. replacing an enrollment needs fresh step-up; the old secret works until
 
   const confirm = await confirmTotp(A, owner.session, freshCode(s2));
   assert.equal(confirm.statusCode, 200, confirm.body);
-  const newCodes = confirm.json<RecoveryCodes>().recovery_codes;
-  assert.equal(newCodes.filter((c) => owner.recoveryCodes.includes(c)).length, 0, "a new batch of recovery codes");
+  // Changed by the owner's decision B-3 (Stage 4a, approval 18): recovery codes are kept when a factor
+  // is replaced. These lines used to expect a new batch, and below, the old codes to be dead.
+  assert.equal("recovery_codes" in confirm.json<object>(), false, "no new recovery codes: the old ones are kept");
   assert.equal(await isAlive(A, elsewhere.cookie), false, "other sessions end when the second factor changes");
   assert.equal(await isAlive(A, owner.session.cookie), false, "the confirming session is rotated");
   assert.equal(await isAlive(A, must(cookieFrom(confirm.headers["set-cookie"], "sid"))), true);
 
-  // After: the old secret and the old recovery codes are dead, the new secret works.
+  // After: the old secret is dead, the new secret works, and an old recovery code works once.
   const ch2 = await passwordStep(A, org.slug, owner.email, owner.password);
   expectError(await verify(A, org.slug, ch2, { code: freshCode(s1) }), 401, "mfa_verification_failed");
+  const ch3 = await passwordStep(A, org.slug, owner.email, owner.password);
+  assert.equal((await verify(A, org.slug, ch3, { recovery_code: owner.recoveryCodes[0] })).statusCode, 200);
   expectError(await verify(A, org.slug, ch2, { recovery_code: owner.recoveryCodes[0] }), 401, "mfa_verification_failed");
   assert.equal((await verify(A, org.slug, ch2, { code: freshCode(s2) })).statusCode, 200);
 

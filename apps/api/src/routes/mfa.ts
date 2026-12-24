@@ -2,7 +2,7 @@
 // Contract: docs/api/stage-2-contract.md sections 3 and 5.
 import type { FastifyPluginAsyncZod } from "fastify-type-provider-zod";
 import type { AppConfig } from "../../../../packages/core/src/config.ts";
-import { loadPolicy, revokeUserSessions } from "../db/sessions.ts";
+import { endSecondFactorOfSessions, endSessionsThatUsed, loadPolicy } from "../db/sessions.ts";
 import { auditInTx } from "../db/tenant-db.ts";
 import { confirmTotpEnrollment, startTotpEnrollment } from "../flows/enroll.ts";
 import { notify, type FullMailer } from "../email/mailer.ts";
@@ -13,7 +13,7 @@ import {
 } from "../http/guards.ts";
 import { codeBodySchema, startTotpBodySchema } from "../http/schemas.ts";
 import type { Clock } from "../security/clock.ts";
-import { deleteSecondFactor, loadConfirmedEnrollment, replaceRecoveryCodes } from "../security/mfa.ts";
+import { deleteSecondFactor, hasSecondFactor, loadConfirmedEnrollment, replaceRecoveryCodes } from "../security/mfa.ts";
 
 export type MfaDeps = { config: AppConfig; mailer: FullMailer; dummyHash: string; clock: Clock };
 
@@ -50,7 +50,7 @@ export function mfaRoutes(deps: MfaDeps): FastifyPluginAsyncZod {
     // Create a PENDING secret. It lives in its own table and nothing but /confirm ever reads it.
     //
     // Who may start one:
-    //  - an account that HAS a confirmed second factor (a replacement): fresh step-up;
+    //  - an account that HAS a second factor, of any kind: fresh step-up;
     //  - an account that has none (a first enrollment): there is no second factor to check, so
     //    the password stands in for it. It must have been verified on THIS session within the
     //    last 10 minutes. If not the answer is 403 password_required, and the request is sent
@@ -66,7 +66,7 @@ export function mfaRoutes(deps: MfaDeps): FastifyPluginAsyncZod {
       reply.header("Set-Cookie", sessionCookieHeader(cfg.session.cookieName, done.session.rawToken));
       return reply.status(200).send({
         status: "enrolled",
-        recovery_codes: done.recoveryCodes,
+        ...(done.recoveryCodes ? { recovery_codes: done.recoveryCodes } : {}),
         session: {
           scope: done.session.scope,
           idle_expires_at: done.session.idleExpiresAt.toISOString(),
@@ -75,7 +75,8 @@ export function mfaRoutes(deps: MfaDeps): FastifyPluginAsyncZod {
       });
     });
 
-    // Remove your own second factor. Never possible while the organisation requires one.
+    // Remove your own authenticator app. As the last second factor, never while the organisation
+    // requires one (stage 4a contract sections 2.3 and 2.4).
     app.delete("/me/mfa", async (req, reply) => {
       const ip = clientIp(req);
       const ua = clientUserAgent(req);
@@ -85,7 +86,10 @@ export function mfaRoutes(deps: MfaDeps): FastifyPluginAsyncZod {
           // The account's row lock first; what is decided below is read under it.
           await lockOwnAccount(db, ctx);
           if ((await loadConfirmedEnrollment(db, ctx)) === null) throw mfaNotEnrolled();
-          if ((await loadPolicy(db, ctx.tenantId, cfg)).mfa_required) {
+          // Removed first, so that "was it the last?" is asked of what is left. A refusal below
+          // ends the transaction, and the app is still there.
+          const last = await deleteSecondFactor(db, ctx);
+          if (last && (await loadPolicy(db, ctx.tenantId, cfg)).mfa_required) {
             throw new AuditedFailure(mfaRequiredByPolicy(), ctx.tenantId, {
               actorUserId: ctx.userId, action: "mfa.totp.remove", resourceType: "user", resourceId: ctx.userId,
               outcome: "failure", metadata: { reason: "policy" },
@@ -93,12 +97,8 @@ export function mfaRoutes(deps: MfaDeps): FastifyPluginAsyncZod {
           }
           requireFreshStepUp(ctx, cfg, clock(), "mfa.totp.remove");
 
-          await deleteSecondFactor(db, ctx);
-          await revokeUserSessions(db, ctx.tenantId, ctx.userId, "mfa_removed", ctx.sessionId);
-          await db.query(
-            "UPDATE sessions SET mfa_verified_at = NULL, auth_methods = ARRAY['pwd']::text[] WHERE id = $1 AND tenant_id = $2",
-            [ctx.sessionId, ctx.tenantId],
-          );
+          if (last) await endSecondFactorOfSessions(db, ctx.tenantId, ctx.userId, ctx.sessionId);
+          else await endSessionsThatUsed(db, ctx.tenantId, ctx.userId, "app", "mfa_removed");
           const w = (await db.query<{ email: string; slug: string }>(
             `SELECT u.email, t.slug FROM users u JOIN tenants t ON t.id = u.tenant_id WHERE u.id = $1 AND u.tenant_id = $2`,
             [ctx.userId, ctx.tenantId],
@@ -121,7 +121,7 @@ export function mfaRoutes(deps: MfaDeps): FastifyPluginAsyncZod {
       const recoveryCodes = await settleFailures(req, deps, () =>
         runWithAuth(req, cfg, { csrf: true }, async (ctx, db) => {
           await lockOwnAccount(db, ctx);
-          if ((await loadConfirmedEnrollment(db, ctx)) === null) throw mfaNotEnrolled();
+          if (!(await hasSecondFactor(db, ctx))) throw mfaNotEnrolled();
           requireFreshStepUp(ctx, cfg, clock(), "mfa.recovery_codes.regenerate");
 
           // Deletes the whole previous batch, used or not, then creates a new one.

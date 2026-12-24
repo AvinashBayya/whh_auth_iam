@@ -3,6 +3,7 @@
 import { randomBytes, randomUUID } from "node:crypto";
 import type { PoolClient } from "pg";
 import type { AppConfig } from "../../../../packages/core/src/config.ts";
+import type { SecondFactor } from "../security/mfa.ts";
 import { hashToken, type SessionScope } from "./auth-context.ts";
 import { auditInTx } from "./tenant-db.ts";
 
@@ -27,7 +28,9 @@ export type CreateSessionInput = {
   tenantId: string;
   userId: string;
   scope: SessionScope;
+  /** Every method used on the session, and the passkeys among them (stage 4a contract section 2.4). */
   authMethods: string[];
+  passkeyIds?: string[];
   mfaVerifiedAt: Date | null;
   /**
    * When the account's password was verified on this session (application clock), or null when
@@ -50,17 +53,17 @@ export async function createSession(db: PoolClient, s: CreateSessionInput): Prom
   const id = randomUUID();
   const r = await db.query<{ idle_expires_at: Date; absolute_expires_at: Date }>(
     `INSERT INTO sessions (id, tenant_id, user_id, token_hash, scope, auth_methods, mfa_verified_at, ip, user_agent,
-                           auth_time, absolute_expires_at, idle_expires_at, parent_session_id, password_verified_at)
+                           auth_time, absolute_expires_at, idle_expires_at, parent_session_id, password_verified_at, passkey_ids)
      SELECT $1::uuid, $2::uuid, $3::uuid, $4::bytea, $5::text, $6::text[], $7::timestamptz, $8::inet, $9::text,
             a.auth_time, a.absolute_expires_at,
-            LEAST(now() + make_interval(secs => $10::int), a.absolute_expires_at), $13::uuid, $15::timestamptz
+            LEAST(now() + make_interval(secs => $10::int), a.absolute_expires_at), $13::uuid, $15::timestamptz, $16::uuid[]
        FROM (SELECT COALESCE($11::timestamptz, now()) AS auth_time,
                     COALESCE($12::timestamptz, now() + make_interval(secs => $14::int)) AS absolute_expires_at) a
      RETURNING idle_expires_at, absolute_expires_at`,
     [
       id, s.tenantId, s.userId, hashToken(rawToken), s.scope, s.authMethods, s.mfaVerifiedAt, s.ip, s.userAgent,
       s.policy.session_idle_seconds, s.rotatedFrom?.authTime ?? null, s.rotatedFrom?.absoluteExpiresAt ?? null,
-      s.rotatedFrom?.id ?? null, s.policy.session_absolute_seconds, s.passwordVerifiedAt,
+      s.rotatedFrom?.id ?? null, s.policy.session_absolute_seconds, s.passwordVerifiedAt, s.passkeyIds ?? [],
     ],
   );
   return { id, rawToken, scope: s.scope, idleExpiresAt: r.rows[0].idle_expires_at, absoluteExpiresAt: r.rows[0].absolute_expires_at };
@@ -118,6 +121,39 @@ export async function revokeUserSessions(
   return r.rowCount ?? 0;
 }
 
+/**
+ * End every live session of the user that used `factor`, the current one included, and no other
+ * (stage 4a contract section 2.4): the factor was removed while the user has another. Their
+ * product grants end with them. Returns how many were ended.
+ */
+export async function endSessionsThatUsed(
+  db: PoolClient, tenantId: string, userId: string, factor: SecondFactor, reason: "mfa_removed",
+): Promise<number> {
+  const r = await db.query(
+    `UPDATE sessions SET revoked_at = now(), revoked_reason = $3
+      WHERE tenant_id = $1 AND user_id = $2 AND revoked_at IS NULL
+        AND CASE WHEN $4::uuid IS NULL THEN 'otp' = ANY(auth_methods) ELSE $4::uuid = ANY(passkey_ids) END`,
+    [tenantId, userId, reason, factor === "app" ? null : factor.passkeyId],
+  );
+  return r.rowCount ?? 0;
+}
+
+/**
+ * The user's last second factor was removed from the session `current`: every other session ends,
+ * and this one keeps only what its password gives, or ends too when no password was used on it.
+ * Returns how many were ended.
+ */
+export async function endSecondFactorOfSessions(db: PoolClient, tenantId: string, userId: string, current: string): Promise<number> {
+  const others = await revokeUserSessions(db, tenantId, userId, "mfa_removed", current);
+  const kept = await db.query(
+    `UPDATE sessions SET mfa_verified_at = NULL, auth_methods = '{pwd}', passkey_ids = '{}'
+      WHERE id = $1 AND tenant_id = $2 AND 'pwd' = ANY(auth_methods)`,
+    [current, tenantId],
+  );
+  if (kept.rowCount === 1) return others;
+  return others + (await revokeSession(db, tenantId, current, "mfa_removed") ? 1 : 0);
+}
+
 export type RotatableSession = {
   sessionId: string; tenantId: string; userId: string; authTime: Date; absoluteExpiresAt: Date;
 };
@@ -130,27 +166,30 @@ export type RotatableSession = {
  * must then refuse the request. A session that has been ended never comes back as a new one.
  *
  * The new session keeps the old one's password-check time, unless `passwordVerifiedAt` says the
- * password has just been verified again.
+ * password has just been verified again. It keeps what the old one recorded about how it was signed
+ * in, and adds `used`, a method that this request has just checked.
  */
 export async function rotateSession(
   db: PoolClient, current: RotatableSession, cfg: AppConfig,
   next: {
-    scope: SessionScope; authMethods: string[]; mfaVerifiedAt: Date | null; ip: string | null; userAgent: string | null;
-    passwordVerifiedAt?: Date;
+    scope: SessionScope; mfaVerifiedAt: Date | null; ip: string | null; userAgent: string | null;
+    passwordVerifiedAt?: Date; used?: "otp";
   },
 ): Promise<NewSession | null> {
   const policy = await loadPolicy(db, current.tenantId, cfg);
   // The UPDATE waits for a concurrent revocation of the same row and then sees its result.
-  const old = await db.query<{ password_verified_at: Date | null }>(
+  const old = await db.query<{ password_verified_at: Date | null; auth_methods: string[]; passkey_ids: string[] }>(
     `UPDATE sessions SET revoked_at = now(), revoked_reason = 'rotated'
       WHERE id = $1 AND tenant_id = $2 AND revoked_at IS NULL
-     RETURNING password_verified_at`,
+     RETURNING password_verified_at, auth_methods, passkey_ids`,
     [current.sessionId, current.tenantId],
   );
   if (old.rowCount !== 1) return null;
-  const { passwordVerifiedAt, ...rest } = next;
+  const { passwordVerifiedAt, used, ...rest } = next;
+  const { auth_methods: methods, passkey_ids: passkeyIds } = old.rows[0];
   return createSession(db, {
-    tenantId: current.tenantId, userId: current.userId, policy, ...rest,
+    tenantId: current.tenantId, userId: current.userId, policy, ...rest, passkeyIds,
+    authMethods: used === undefined || methods.includes(used) ? methods : [...methods, used],
     passwordVerifiedAt: passwordVerifiedAt ?? old.rows[0].password_verified_at,
     rotatedFrom: { id: current.sessionId, authTime: current.authTime, absoluteExpiresAt: current.absoluteExpiresAt },
   });
