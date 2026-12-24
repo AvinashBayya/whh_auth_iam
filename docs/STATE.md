@@ -5,7 +5,7 @@ a session and updates it after every build item and before it stops. Keep it sho
 replace old content, do not append a diary. History lives in git, `docs/DECISIONS.md` and the
 stage reports.
 
-Last updated: 2026-12-23, Claude Opus 5.5 in Claude Code (VS Code extension).
+Last updated: 2026-12-24, Claude Opus 5.5 in Claude Code (VS Code extension).
 
 ## Where the work is
 
@@ -13,11 +13,11 @@ Last updated: 2026-12-23, Claude Opus 5.5 in Claude Code (VS Code extension).
 |---|---|
 | Stage | 4a — passkeys, several second factors, Stage 3 fixes, free CI checks |
 | Brief | `docs/stage-4a-prompt.md` (the owner's file; untracked, never committed, like `docs/prompts/`) |
-| Phase | 1 (contract): `docs/api/stage-4a-contract.md` from the brief's fixed design, committed before any code; report to the owner at the end of Phase 1. Phase 0 built, reported on 24 December 2026 and answered the same day (approval 14) |
+| Phase | 1 (contract): `docs/api/stage-4a-contract.md` written and committed in this commit, before any code (decisions 126 to 130); reported to the owner; Phase 2 waits for the answer. Phase 0 built, reported on 24 December 2026 and answered the same day (approval 14) |
 | Branch | `stage-4a`, from `main` at `f0ff5c3` |
-| Last commit | The commit that adds this version: "docs: STATE, the owner's answers to the Phase 0 report; Phase 1 starts". Before it: `c714e40` (Phase 0 reported) |
-| Pushed? | `c714e40` pushed (CI 51522216913: success, conclusion only; STATE alone). This commit: not yet |
-| Tests on last commit | Run on this commit's code (`5c413b5` and this commit change only `.gitleaksignore` and documents after `fd32652`): `npm test` exit 0; `npm run test:db:coverage` 240/240 pass, lines 96.96%, branches 88.43% (gate 96.23 / 86.64); the superuser run 240/240; `npm run test:browser` 2/2 (Chromium, Firefox); SQL tests all pass; `tsc` clean; `npx eslint .` and `npx knip` clean over all code, tests included |
+| Last commit | The commit that adds this version: "docs: Stage 4a contract (Phase 1)". Before it: `e438633` (the owner's answers to the Phase 0 report) |
+| Pushed? | `e438633` pushed (CI 51523776235: success, conclusion only; STATE alone). This commit: not yet |
+| Tests on last commit | Run on 24 December on this commit's tree (code unchanged since `fd32652`; this commit adds documents only): `npm test` exit 0 (no-outside-calls 56 files, `tsc` clean); `npm run test:db:coverage` 240/240 pass, lines 96.96%, branches 88.43% (gate 96.23 / 86.64), 5 SQL tests pass, catalogue 55 pairs; the superuser run 240/240; `npm run test:browser` 2/2 (Chromium, Firefox); `npx eslint .` and `npx knip` clean over all code, tests included |
 
 ## Phase 0 baseline (21-22 December 2026)
 
@@ -74,12 +74,16 @@ run, three findings (decision 124).
 
 ## Next step
 
-Phase 1: write `docs/api/stage-4a-contract.md` from the brief's fixed design (sections "Design
-(fixed)" and the acceptance list), in the format of the Stage 2 and 3 contracts, with every
-endpoint, page, error and audit event, and the owner's audit answers (approval 10: B-1 to B-7).
-Commit it before any code, then report to the owner. Phase 2 (build) starts only after that.
-Before every commit: `npm test`, `npm run test:db:coverage`, the superuser run and
-`npm run test:browser`.
+Wait for the owner's answer to the Phase 1 report ("Waiting for the owner"). Then Phase 2, in the
+brief's order, each item test-first and committed with its tests: (1) migration `017_passkeys.sql`
+and `db/tests/stage4a_tables.sql` (contract section 9); (2) `user_has_second_factor()` and its six
+call sites (section 2.3); (3) install `@simplewebauthn/server` (licence, exact pin, no-outside-calls
+allowlist, DECISIONS; the three "verified at install" items of section 2.2) and registration;
+(4) a passkey as the second factor and at step-up; (5) password-less sign-in; (6) password removal
+and invitation by passkey; (7) management pages; (8) emails and events; (9) the integration guide.
+Remove the `WEBAUTHN_*` settings with item 3 (approval 10). Before every commit: `npm test`,
+`npm run test:db:coverage`, the superuser run, `npm run test:browser`, `npx eslint .` and
+`npx knip`.
 
 ## Uncommitted work
 
@@ -90,7 +94,16 @@ the repository") are no longer needed. F1 is `8191466`, F2 `7eb66f6`.
 
 ## Waiting for the owner
 
-Nothing. The owner answered the Phase 0 report on 24 December 2026 (approvals 14 to 16).
+The Phase 1 report (24 December 2026), its questions:
+
+1. May Phase 2 start on this contract?
+2. Stage 2 acceptance test 3 (`stage2.acceptance.test.ts` lines 244 to 245 and 252) asserts that
+   replacing the app makes a new batch of recovery codes and kills the old ones; B-3 keeps them
+   (contract section 12). Change those lines to assert that no new batch is returned and an old
+   code still works once?
+3. Open items P-1 and P-2 (contract section 15): count password-less refusals toward the window
+   lock only, instead of also toward the ten as the brief says? End the sessions made with a
+   passkey that is disabled for its sign count?
 
 ## Approvals in force
 
