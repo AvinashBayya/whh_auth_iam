@@ -8,7 +8,7 @@ import { pool, withTenant } from "../src/db/tenant-db.ts";
 import type { Mailer } from "../src/email/mailer.ts";
 
 export const ORIGIN = "http://localhost:5173";
-export const STRONG_PW = "correct-horse-battery-staple-99";
+const STRONG_PW = "correct-horse-battery-staple-99";
 export const ALT_PW = "another-long-passphrase-for-user-42";
 export const THIRD_PW = "a-third-rather-long-passphrase-7";
 

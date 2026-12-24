@@ -24,7 +24,7 @@ export const LIBRARY_ROUTES: readonly string[] = [
 ];
 
 /** Build item 5: the sign-in pages (contract section 5). */
-export const PAGE_ROUTES: readonly string[] = [
+const PAGE_ROUTES: readonly string[] = [
   "GET /signin/style.css",
   "GET /interaction/:uid",
   "POST /interaction/:uid/login",
@@ -35,14 +35,14 @@ export const PAGE_ROUTES: readonly string[] = [
 ];
 
 /** Build item 7: the tenant API for product roles (contract section 6). */
-export const TENANT_ROUTES: readonly string[] = [
+const TENANT_ROUTES: readonly string[] = [
   "GET /applications",
   "GET /users/:id/applications",
   "PUT /users/:id/applications/:applicationId/roles",
 ];
 
 /** Build item 10: the audit read API (contract section 7). */
-export const AUDIT_ROUTES: readonly string[] = [
+const AUDIT_ROUTES: readonly string[] = [
   "GET /audit/events",
 ];
 

@@ -17,7 +17,7 @@ export type Client = { key: string; redirect: string; secret?: string };
 export type Person = { org: string; email: string; password: string };
 
 export const VERIFIER = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk"; // RFC 7636 appendix B
-export const CHALLENGE = "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM";
+const CHALLENGE = "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM";
 export const LOGIN_FAILED = "The organisation, email or password is not right.";
 export const CODE_FAILED = "That code did not work.";
 export const sha256 = (v: string): Buffer => createHash("sha256").update(v, "utf8").digest();
@@ -157,7 +157,7 @@ export function csrfOf(res: Res): string {
 }
 
 /** The redirect to the application; its parameters. */
-export function backTo(res: Res, c: Client): URLSearchParams {
+function backTo(res: Res, c: Client): URLSearchParams {
   assert.equal(res.statusCode, 303, res.body);
   const location = String(res.headers.location);
   assert.ok(location.startsWith(`${c.redirect}?`), `back to the application: ${location}`);
