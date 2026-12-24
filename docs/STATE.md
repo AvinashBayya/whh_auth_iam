@@ -13,10 +13,10 @@ Last updated: 2026-12-23, Claude Opus 5.5 in Claude Code (VS Code extension).
 |---|---|
 | Stage | 4a — passkeys, several second factors, Stage 3 fixes, free CI checks |
 | Brief | `docs/stage-4a-prompt.md` (the owner's file; untracked, never committed, like `docs/prompts/`) |
-| Phase | 0 (baseline, Stage 3 fixes, CI checks): built and reported to the owner on 24 December 2026. Phase 1 waits for the owner's answer |
+| Phase | 1 (contract): `docs/api/stage-4a-contract.md` from the brief's fixed design, committed before any code; report to the owner at the end of Phase 1. Phase 0 built, reported on 24 December 2026 and answered the same day (approval 14) |
 | Branch | `stage-4a`, from `main` at `f0ff5c3` |
-| Last commit | The commit that adds this version: "docs: STATE after CI 51521598516; Phase 0 reported". Before it: `5c413b5` (gitleaks record) |
-| Pushed? | `5c413b5` pushed. This commit: pushed with it |
+| Last commit | The commit that adds this version: "docs: STATE, the owner's answers to the Phase 0 report; Phase 1 starts". Before it: `c714e40` (Phase 0 reported) |
+| Pushed? | `c714e40` pushed (CI 51522216913: success, conclusion only; STATE alone). This commit: not yet |
 | Tests on last commit | Run on this commit's code (`5c413b5` and this commit change only `.gitleaksignore` and documents after `fd32652`): `npm test` exit 0; `npm run test:db:coverage` 240/240 pass, lines 96.96%, branches 88.43% (gate 96.23 / 86.64); the superuser run 240/240; `npm run test:browser` 2/2 (Chromium, Firefox); SQL tests all pass; `tsc` clean; `npx eslint .` and `npx knip` clean over all code, tests included |
 
 ## Phase 0 baseline (21-22 December 2026)
@@ -74,10 +74,12 @@ run, three findings (decision 124).
 
 ## Next step
 
-Phase 0 is built and reported (24 December 2026): F1 to F5, gitleaks, OSV, c8 with its gate, ESLint
-and knip over all code, Semgrep and Playwright, each in CI; CI 51521598516 read in full, every step
-passed. Next: the owner's answer to the report. Do not start Phase 1 before it. Before every commit from now
-on: `npm test`, `npm run test:db:coverage`, the superuser run and `npm run test:browser`.
+Phase 1: write `docs/api/stage-4a-contract.md` from the brief's fixed design (sections "Design
+(fixed)" and the acceptance list), in the format of the Stage 2 and 3 contracts, with every
+endpoint, page, error and audit event, and the owner's audit answers (approval 10: B-1 to B-7).
+Commit it before any code, then report to the owner. Phase 2 (build) starts only after that.
+Before every commit: `npm test`, `npm run test:db:coverage`, the superuser run and
+`npm run test:browser`.
 
 ## Uncommitted work
 
@@ -88,11 +90,7 @@ the repository") are no longer needed. F1 is `8191466`, F2 `7eb66f6`.
 
 ## Waiting for the owner
 
-The answer to the Phase 0 report of 24 December 2026: whether Phase 1 may start; whether the four
-moderate development-only advisories (c8 → glob, minimatch) stay recorded until c8 has a fixed
-release; whether `D:\iam-service-stage0\stage4a-parked\` may be deleted. The owner answered the
-first Phase 0 report on 23 December 2026 (below, "Approvals in force" 4 to 13); everything those
-answers asked for in Phase 0 is built.
+Nothing. The owner answered the Phase 0 report on 24 December 2026 (approvals 14 to 16).
 
 ## Approvals in force
 
@@ -143,6 +141,18 @@ The owner's answers to the Phase 0 report (23 December 2026):
 13. **Working rule.** Unfinished work is never kept only in a temporary folder. Park it as a
     commit on a local branch.
 
+The owner's answers to the Phase 0 report of 24 December 2026 (the same day):
+
+14. **Phase 1 may start.**
+15. **Development-only advisories.** The four moderate advisories in c8's dependencies (c8 →
+    test-exclude → glob 13.0.7 and minimatch 10.2.6: GHSA-qxr8-q827-836c, GHSA-g3hv-75wg-m249,
+    GHSA-c859-jr93-m5j4) stay recorded. Recheck them at the start of each stage, and upgrade c8 when
+    a release without them exists. Rechecked on 24 December 2026: c8 12.0.0 is the latest; its
+    test-exclude 8.0.0 still requires glob ^13.0.6 and minimatch ^10.2.2, so no fixed release yet.
+    Next recheck: at the start of Stage 4b.
+16. **`D:\iam-service-stage0\stage4a-parked\` deleted** (F3's recovery commands; F3 is `984a10e`).
+    Done on 24 December 2026.
+
 Used so far (name each in the Phase 0 report): permission 1 in `stage1.followup.test.ts` test L-9,
 one entry in its list of direct pool queries (`db/runtime-role.ts: query`) and one name in its
 README list (`runtimeRoleProblems()`), for F5; and for F1, one more entry in the same list
@@ -164,8 +174,6 @@ first-party applications, the unused `oidc_clients` table (A-5), and the M-3 rou
 
 ## Kept outside the repository
 
-- F3's recovered build commands: `D:\iam-service-stage0\stage4a-parked\f3-recovery\`. F3 is committed
-  (`984a10e`), so they are no longer needed; the folder is deleted only if the owner asks.
 - The Stage 3 reviewer's proofs: `D:\iam-service-stage0\stage3-review-proofs\review.proofs.test.ts`.
   Written against `b47062b`. To run: copy into `apps/api/tests/`, then
   `TEST_DB=iam_test_rev node scripts/db-test.mjs --only=review.proofs.test.ts`. Each passing test is
