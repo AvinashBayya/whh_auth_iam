@@ -13,7 +13,7 @@ import { attemptStepUp, clearAuthFailuresInTx } from "../security/lockout.ts";
 import {
   compareSecondFactor, consumeTotpStep, hasSecondFactor, loadConfirmedEnrollment, matchTotpStep, openTotpSecret, PURPOSE_CONFIRMED,
 } from "../security/mfa.ts";
-import { checkAssertion, recordPasskeyUse, useUpChallenge, type CheckedAssertion, type DisabledPasskey } from "../security/passkeys.ts";
+import { checkAssertion, recordPasskeyUse, useUpChallenge, type CheckedAssertion, type DisabledPasskey, type WrongAssertion } from "../security/passkeys.ts";
 import { usableFactors } from "./mfa-login.ts";
 
 /**
@@ -24,7 +24,7 @@ const STEP_UP_MAX_FAILURES = 5;
 
 type FailureReason =
   "bad_code" | "replayed_code" | "locked" | "password_reset_required" | "challenge_dead" | "overtaken"
-  | Extract<CheckedAssertion, { outcome: "wrong" }>["reason"];
+  | WrongAssertion["reason"];
 
 // No CountedAttempt: a failed step-up is recorded and counted on the session, never on the account.
 const failure = (ctx: { tenantId: string; userId: string; sessionId: string }, reason: FailureReason, disabled: DisabledPasskey | null = null) =>

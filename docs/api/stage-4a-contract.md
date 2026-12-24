@@ -219,9 +219,9 @@ One table, `webauthn_challenges` (section 9), for every WebAuthn exchange. Each 
   toward the ten in a row (stage 2 section 2.8), and for the "someone has your password" email.
 - **Password-less.** Once the credential is found in the organisation, the attempt goes through
   the same functions: a locked or blocked account is refused and nothing is verified. A refused
-  assertion counts toward the per-window lock only, **never toward the ten in a row** (the owner's
-  decision on P-1): no password was given, so it says nothing about the password, and anyone who
-  knows a credential's id can send one. The "someone has your password" email is not sent, for the
+  assertion, or one that another request overtook, counts toward the per-window lock only, **never
+  toward the ten in a row** (the owner's decision on P-1): no password was given, so it says
+  nothing about the password, and anyone who knows a credential's id can send one. The "someone has your password" email is not sent, for the
   same reason. A credential that is not found counts against no account.
 - **Step-up.** As stage 2: a refused passkey counts on the session only, and the fifth refusal on
   a session ends it.
@@ -726,8 +726,10 @@ registration logic is written twice.
 ### 6.1 Sign-in pages (changed)
 
 - **Sign-in page** (`GET /interaction/{uid}`, stage 3 sections 5.2 and 5.3): a second form,
-  "Sign in with a passkey", with the `org` field and `csrf`, posting to
-  `/interaction/{uid}/passkey/start`. The page stays script-free.
+  "Or without a password", with the `org` field, `csrf` and the button "Use a passkey", posting to
+  `/interaction/{uid}/passkey/start`. The page stays script-free. The second `org` field is named
+  by its title and the button does not say "Sign in", so that the page has one label "Organisation"
+  and one button "Sign in".
 - **Second-factor page** (shown after the password, stage 3 section 5.4): it offers every kind the
   user holds: the code field if the user has the app; "Use a passkey" if they have a passkey that
   is not disabled; the recovery-code field while unused codes remain. With "Use a passkey" it is

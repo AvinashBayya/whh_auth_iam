@@ -28,7 +28,7 @@
 // A code at STEP-UP is outside both limits (second review, R2-3; third review, R3-4). A session
 // cookie is enough to try one, so a wrong one is not evidence about the password and must not be
 // a way to lock the account's owner out. Its only limit is on the session
-// (routes/mfa-auth.ts). attemptStepUp() below counts nothing on the account.
+// (flows/step-up.ts). attemptStepUp() below counts nothing on the account.
 //
 // A password is verified between the reservation and the outcome, with no transaction open
 // (Argon2id is slow on purpose). A second factor is different: comparing a code is fast, so
@@ -74,8 +74,10 @@ const NOTICE_INTERVAL_SECONDS = 86_400;
  *   (replayed, or another request got there first). It is not a guess at the code and says
  *   nothing new about the password, so it counts toward limit 1 only. Otherwise one right code
  *   sent many times, by a retrying client or on purpose, would block the account.
+ * `passwordless`: a refused sign-in with a passkey alone. No password was given, so it says
+ *   nothing about the password: limit 1 only (stage 4a, the owner's decision on P-1).
  */
-export type Factor = "password" | "second_factor" | "overtaken";
+export type Factor = "password" | "second_factor" | "overtaken" | "passwordless";
 
 type Limits = Pick<AppConfig["rateLimits"], "loginFailsPerAccount" | "loginWindowSeconds">;
 
@@ -247,11 +249,9 @@ export type SecondFactorAttempt =
 export async function attemptSecondFactor(
   tenantId: string, userId: string, limits: Limits, now: Date,
   compare: (db: PoolClient) => Promise<"right" | "wrong" | "void">,
-  /** Runs last in the transaction, whatever was compared: the place for an audit event (rule 4). */
-  last: (db: PoolClient) => Promise<void> = async () => {},
+  factor: "second_factor" | "passwordless" = "second_factor",
 ): Promise<SecondFactorAttempt> {
   return withTenant(tenantId, async (db) => {
-    const factor: Factor = "second_factor";
     const reservation = await reserveInTx(db, tenantId, userId, limits, now, factor);
     if (!reservation.reserved) return { outcome: "refused", reason: reservation.reason };
     const compared = await compare(db);
@@ -261,7 +261,6 @@ export async function attemptSecondFactor(
       await releaseAuthAttemptInTx(db, tenantId, userId);
       out = { outcome: "void" };
     } else out = { outcome: "wrong", result: await countFailureInTx(db, tenantId, userId, limits, now, factor) };
-    await last(db);
     return out;
   });
 }

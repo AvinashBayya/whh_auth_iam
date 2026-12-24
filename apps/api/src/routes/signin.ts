@@ -18,8 +18,9 @@ import { recordAudit } from "../db/tenant-db.ts";
 import type { FullMailer } from "../email/mailer.ts";
 import { confirmTotpEnrollment, startTotpEnrollment } from "../flows/enroll.ts";
 import { passwordLogin } from "../flows/login.ts";
-import { secondFactorLogin, secondFactorOptions } from "../flows/mfa-login.ts";
+import { secondFactorLogin, secondFactorOptions, type SignedIn } from "../flows/mfa-login.ts";
 import { finishPasskeyRegistration, startPasskeyRegistration } from "../flows/passkeys.ts";
+import { passkeySignIn, startPasskeySignIn } from "../flows/passwordless.ts";
 import { clearCookieHeader, computeCsrfToken, mfaCookieHeader, parseCookie, sessionCookieHeader, verifyCsrfToken } from "../http/cookies.ts";
 import { HttpError } from "../http/errors.ts";
 import { auditWriteFailed, clientIp, clientUserAgent, requireAllowedOrigin, type FormCsrf } from "../http/guards.ts";
@@ -28,7 +29,7 @@ import {
 } from "../http/schemas.ts";
 import {
   enrollCodePage, enrolledPage, enrollStartPage, errorPage, PAGE_HEADERS, PASSKEY_PAGE_HEADERS, PASSKEY_SCRIPT,
-  registerPasskeyPage, secondFactorPage, signInPage, STYLESHEET,
+  passkeySignInPage, registerPasskeyPage, secondFactorPage, signInPage, STYLESHEET,
 } from "../oidc/pages.ts";
 import { applicationAccess } from "../oidc/account.ts";
 import { OIDC_PATHS, wantsSecondFactor } from "../oidc/provider.ts";
@@ -50,6 +51,7 @@ type Interaction = Awaited<ReturnType<Provider["interactionDetails"]>>;
 const LOGIN_FAILED = "The organisation, email or password is not right.";
 const CODE_FAILED = "That code did not work.";
 const PASSKEY_FAILED = "That passkey did not work.";
+const PASSKEY_SIGN_IN_FAILED = "That passkey could not sign you in.";
 const PASSKEY_NOT_ADDED = "That passkey could not be added.";
 const GONE = "This sign-in has expired. Go back to the application and start again.";
 const SCOPES = new Set(["openid", "profile", "email", "offline_access"]);
@@ -273,6 +275,15 @@ export function signinRoutes(deps: SigninDeps) {
         cookies, passkeyOptions ? PASSKEY_PAGE_HEADERS : PAGE_HEADERS);
     }
 
+    /** After a completed sign-in on these pages: this browser has the new session, and the interaction goes on. */
+    async function signedIn(req: FastifyRequest, reply: FastifyReply, interaction: Interaction, done: SignedIn, more: string[] = []) {
+      const cookies = [sessionCookieHeader(cfg.session.cookieName, done.session.rawToken), ...more];
+      if (done.replaced === "other_person") return afterAnotherPerson(reply, interaction, cookies);
+      const session = await productSession(done.session.rawToken, clock);
+      if (session) await markSignedIn(req, reply, session.sessionId);
+      return proceed(req, reply, await interactionOf(req, reply, interaction.uid) ?? interaction, session, cookies);
+    }
+
     // Section 5.3.
     const loginFields = z.object({ org: z.string().min(1).max(64), email: emailSchema, password: z.string().min(1).max(1024) });
     app.post<{ Params: { uid: string } }>("/interaction/:uid/login", async (req, reply) => {
@@ -298,11 +309,7 @@ export function signinRoutes(deps: SigninDeps) {
         return askSecondFactor(req, reply, { uid, appName, org: parsed.data.org }, outcome.challengeToken, 200,
           [mfaCookieHeader(cfg.session.mfaCookieName, outcome.challengeToken, cfg.session.mfaChallengeTtlSeconds)]);
       }
-      const cookie = sessionCookieHeader(cfg.session.cookieName, outcome.session.rawToken);
-      if (outcome.replaced === "other_person") return afterAnotherPerson(reply, interaction, [cookie]);
-      const session = await productSession(outcome.session.rawToken, clock);
-      if (session) await markSignedIn(req, reply, session.sessionId);
-      return proceed(req, reply, await interactionOf(req, reply, uid) ?? interaction, session, [cookie]);
+      return signedIn(req, reply, interaction, outcome);
     });
 
     // Section 5.4. The script sends an empty `passkey` when the browser gave none.
@@ -324,11 +331,36 @@ export function signinRoutes(deps: SigninDeps) {
         if (err instanceof HttpError && err.statusCode === 401) return again();
         throw err;
       }
-      const cookies = [sessionCookieHeader(cfg.session.cookieName, done.session.rawToken), clearCookieHeader(cfg.session.mfaCookieName)];
-      if (done.replaced === "other_person") return afterAnotherPerson(reply, interaction, cookies);
-      const session = await productSession(done.session.rawToken, clock);
-      if (session) await markSignedIn(req, reply, session.sessionId);
-      return proceed(req, reply, await interactionOf(req, reply, uid) ?? interaction, session, cookies);
+      return signedIn(req, reply, interaction, done, [clearCookieHeader(cfg.session.mfaCookieName)]);
+    });
+
+    // Stage 4a contract section 6.2.
+    app.post<{ Params: { uid: string } }>("/interaction/:uid/passkey/start", async (req, reply) => {
+      const interaction = await formPost(req, reply);
+      if (!interaction) return reply;
+      const uid = interaction.uid;
+      const { org = "" } = fields(req);
+      const appName = (await findApplicationByKey(String(interaction.params.client_id)))?.name ?? "";
+      const options = await startPasskeySignIn(req, deps, { uid, slug: org });
+      return page(reply, 200, passkeySignInPage({ uid, csrf: csrfFor(uid), appName, org, options }), [], PASSKEY_PAGE_HEADERS);
+    });
+    app.post<{ Params: { uid: string } }>("/interaction/:uid/passkey", async (req, reply) => {
+      const interaction = await formPost(req, reply);
+      if (!interaction) return reply;
+      const uid = interaction.uid;
+      const { org = "", passkey } = fields(req);
+      const appName = (await findApplicationByKey(String(interaction.params.client_id)))?.name ?? "";
+      const again = () => page(reply, 401, signInPage({ uid, csrf: csrfFor(uid), appName, org, email: "", error: PASSKEY_SIGN_IN_FAILED }));
+      const parsed = jsonText(authenticationResponseSchema).safeParse(passkey);
+      if (!parsed.success) return again();
+      let done;
+      try {
+        done = await passkeySignIn(req, deps, { uid, slug: org, passkey: parsed.data, replaces: parseCookie(req.headers.cookie, cfg.session.cookieName) });
+      } catch (err) {
+        if (err instanceof HttpError && err.statusCode === 401) return again();
+        throw err;
+      }
+      return signedIn(req, reply, interaction, done);
     });
 
     /** A password that adding a factor needs: the enrollment page again, asking for it. Null for any other error. */

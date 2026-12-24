@@ -30,7 +30,7 @@ const named = (c: Named) => ({ id: c.credential_id.toString("base64url"), ...(c.
 // ---------- challenges (section 2.6) ----------
 
 /** The column that ties a challenge of each purpose to what the browser already proves. */
-const TIED_BY = { register: "session_id", step_up: "session_id", second_factor: "login_challenge_id" } as const;
+const TIED_BY = { register: "session_id", step_up: "session_id", second_factor: "login_challenge_id", passwordless: "interaction_hash" } as const;
 type Purpose = keyof typeof TIED_BY;
 
 /**
@@ -38,7 +38,7 @@ type Purpose = keyof typeof TIED_BY;
  * for one verification. Run it in a transaction of its own that commits before the response is
  * verified. Null when there is none: used, expired or never made.
  */
-export async function useUpChallenge(db: PoolClient, tenantId: string, purpose: Purpose, tiedTo: string, now: Date): Promise<Buffer | null> {
+export async function useUpChallenge(db: PoolClient, tenantId: string, purpose: Purpose, tiedTo: string | Buffer, now: Date): Promise<Buffer | null> {
   const r = await db.query<{ challenge: Buffer }>(
     `UPDATE webauthn_challenges SET used_at = $4
       WHERE tenant_id = $1 AND purpose = $2 AND ${TIED_BY[purpose]} = $3 AND used_at IS NULL AND expires_at > $4
@@ -48,8 +48,13 @@ export async function useUpChallenge(db: PoolClient, tenantId: string, purpose: 
   return r.rows.at(0)?.challenge ?? null;
 }
 
-/** A new challenge. It replaces an earlier one of the same purpose that is tied to the same thing. */
-async function newChallenge(db: PoolClient, owner: Owner, purpose: Purpose, tiedTo: string, now: Date): Promise<{ challenge: Buffer; expiresAt: Date }> {
+/**
+ * A new challenge. It replaces an earlier one of the same purpose that is tied to the same thing.
+ * No user while nobody knows who is signing in.
+ */
+async function newChallenge(
+  db: PoolClient, owner: { tenantId: string; userId: string | null }, purpose: Purpose, tiedTo: string | Buffer, now: Date,
+): Promise<{ challenge: Buffer; expiresAt: Date }> {
   await useUpChallenge(db, owner.tenantId, purpose, tiedTo, now);
   const challenge = randomBytes(32);
   const expiresAt = new Date(now.getTime() + CHALLENGE_TTL_SECONDS * 1000);
@@ -125,6 +130,13 @@ export async function verifyRegistration(
 
 // ---------- signing in and step-up ----------
 
+/** The browser's request options. With no `allowed`, the person picks any passkey they have for this service. */
+const requestOptions = (cfg: AppConfig, challenge: Buffer, allowed?: Named[]): Promise<PublicKeyCredentialRequestOptionsJSON> =>
+  generateAuthenticationOptions({
+    rpID: relyingParty(cfg).id, challenge: new Uint8Array(challenge), timeout: TIMEOUT_MS, userVerification: "required",
+    ...(allowed ? { allowCredentials: allowed.map(named) } : {}),
+  });
+
 /** The browser's request options for the user's passkeys, with a new challenge. Null when none can be used. */
 export async function assertionOptions(
   db: PoolClient, cfg: AppConfig, owner: Owner, purpose: "second_factor" | "step_up", tiedTo: string, now: Date,
@@ -133,23 +145,33 @@ export async function assertionOptions(
     `SELECT credential_id, transports FROM webauthn_credentials
       WHERE tenant_id = $1 AND user_id = $2 AND disabled_at IS NULL ORDER BY created_at, id`, [owner.tenantId, owner.userId])).rows;
   if (usable.length === 0) return null;
-  const { challenge } = await newChallenge(db, owner, purpose, tiedTo, now);
-  return generateAuthenticationOptions({
-    rpID: relyingParty(cfg).id, challenge: new Uint8Array(challenge), timeout: TIMEOUT_MS, userVerification: "required",
-    allowCredentials: usable.map(named),
-  });
+  return requestOptions(cfg, (await newChallenge(db, owner, purpose, tiedTo, now)).challenge, usable);
+}
+
+/** The same for a sign-in with a passkey alone (section 6.2). `at` null: with a challenge that nobody can use. */
+export async function passwordlessOptions(
+  cfg: AppConfig, at: { db: PoolClient; tenantId: string; interactionHash: Buffer } | null, now: Date,
+): Promise<PublicKeyCredentialRequestOptionsJSON> {
+  if (!at) return requestOptions(cfg, randomBytes(32));
+  return requestOptions(cfg, (await newChallenge(at.db, { tenantId: at.tenantId, userId: null }, "passwordless", at.interactionHash, now)).challenge);
+}
+
+/** Whose passkey, in this organisation, does a response name? */
+export async function findPasskeyOwner(db: PoolClient, tenantId: string, response: AuthenticationResponseJSON): Promise<{ id: string; status: string } | null> {
+  return (await db.query<{ id: string; status: string }>(
+    `SELECT u.id, u.status FROM webauthn_credentials c JOIN users u ON u.tenant_id = c.tenant_id AND u.id = c.user_id
+      WHERE c.tenant_id = $1 AND c.credential_id = $2`, [tenantId, Buffer.from(response.rawId, "base64url")])).rows.at(0) ?? null;
 }
 
 /** What a verified response says about the passkey, for recordPasskeyUse(). */
 export type PasskeyUse = { passkeyId: string; storedCount: number; newCount: number; backupState: boolean };
 /** A passkey that a check has just disabled: for the event and the email (http/guards.ts). */
 export type DisabledPasskey = {
-  passkeyId: string; userId: string; storedCount: number; receivedCount: number; via: "second_factor" | "step_up"; sessionsEnded: number;
+  passkeyId: string; userId: string; storedCount: number; receivedCount: number; via: "second_factor" | "passwordless" | "step_up"; sessionsEnded: number;
 };
-export type CheckedAssertion =
-  | { outcome: "right"; use: PasskeyUse }
-  | { outcome: "wrong"; reason: "bad_passkey" | "unknown_passkey" | "disabled_passkey" }
-  | { outcome: "wrong"; reason: "sign_count"; disabled: DisabledPasskey };
+/** `disabled` with `sign_count`. */
+export type WrongAssertion = { outcome: "wrong"; reason: "bad_passkey" | "unknown_passkey" | "disabled_passkey" | "sign_count"; disabled?: DisabledPasskey };
+export type CheckedAssertion = { outcome: "right"; use: PasskeyUse } | WrongAssertion;
 
 /**
  * Is this the response of one of the user's passkeys to this challenge? Run it under the user's

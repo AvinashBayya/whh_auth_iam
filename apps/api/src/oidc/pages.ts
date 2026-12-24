@@ -112,7 +112,24 @@ ${csrfField(v.csrf)}
 <label for="password">Password</label>
 <input type="password" id="password" name="password" autocomplete="current-password" required>
 <button type="submit">Sign in</button>
+</form>
+<form method="post" action="/interaction/${escapeHtml(v.uid)}/passkey/start">
+${csrfField(v.csrf)}
+<p>Or without a password:</p>
+<input type="text" name="org" value="${escapeHtml(v.org)}" title="Organisation" placeholder="Organisation" autocomplete="organization" required>
+<button type="submit">Use a passkey</button>
 </form>`);
+}
+
+/** Stage 4a contract section 6.2: a passkey page, where the browser signs in with a passkey the person picks. */
+export function passkeySignInPage(v: { uid: string; csrf: string; appName: string; org: string; options: object }): string {
+  return renderPage("Sign in with a passkey", `${intro(v.appName)}<p>Your browser will ask you for a passkey of ${escapeHtml(v.org)}.</p>
+<form method="post" action="/interaction/${escapeHtml(v.uid)}/passkey" data-passkey="get">
+${csrfField(v.csrf)}
+<input type="hidden" name="org" value="${escapeHtml(v.org)}">
+${passkeyFields(v.options)}
+<button type="submit">Continue</button>
+</form>`, PASSKEY_SCRIPT_TAG);
 }
 
 /**

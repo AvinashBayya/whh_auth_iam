@@ -90,7 +90,7 @@ const PUBLIC = [
   "POST /interaction/:uid/enroll/start", "POST /interaction/:uid/enroll/confirm", "POST /interaction/:uid/continue",
   // Stage 4a: a passkey on the enrollment page, and the passkey pages' script.
   "GET /signin/passkey.js", "POST /interaction/:uid/enroll/passkey/start", "POST /interaction/:uid/enroll/passkey",
-  "POST /t/:slug/auth/mfa/options",
+  "POST /t/:slug/auth/mfa/options", "POST /interaction/:uid/passkey/start", "POST /interaction/:uid/passkey",
 ];
 /** The routes that have opted in to an enroll_only session: who am I, sign out, and enrolling. */
 const ENROLL_ONLY_ALLOWED = ["GET /me", "POST /auth/logout", "GET /me/mfa", "POST /me/mfa/totp/start", "POST /me/mfa/totp/confirm",

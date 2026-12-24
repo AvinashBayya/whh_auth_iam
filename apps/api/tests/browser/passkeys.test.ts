@@ -57,6 +57,8 @@ async function serviceAt(host: string, env: Record<string, string | undefined> =
 }
 
 const PRODUCT: Client = { key: "passkey-product", redirect: "" };
+/** A product that asks for a second factor, whatever the organisation asks for. */
+const STRICT: Client = { key: "passkey-strict", redirect: "" };
 let shared: Shared;
 let chrome: Chromium;
 let A: App;
@@ -68,10 +70,13 @@ before(async () => {
   await owner.connect();
   const cfg = testConfig({ MIGRATION_DATABASE_URL: ownerUrl.toString() });
   shared = { blocklist: loadBlocklist(), dummyHash: await createDummyHash(cfg.argon2) };
-  PRODUCT.redirect = `${await website("Back at the product")}/cb`;
   await runKeysCommand(["init"], cfg);
-  await runAppCommand(["create", "--key", PRODUCT.key, "--name", "Product", "--type", "public", "--redirect-uri", PRODUCT.redirect], cfg);
-  await runAppCommand(["role", "add", "--app", PRODUCT.key, "--role", "member"], cfg);
+  for (const product of [PRODUCT, STRICT]) {
+    product.redirect = `${await website("Back at the product")}/cb`;
+    await runAppCommand(["create", "--key", product.key, "--name", "Product", "--type", "public", "--redirect-uri", product.redirect,
+      ...(product === STRICT ? ["--require-mfa"] : [])], cfg);
+    await runAppCommand(["role", "add", "--app", product.key, "--role", "member"], cfg);
+  }
   ({ app: A, sent: sentA, origin: ORIGIN } = await serviceAt("localhost"));
 });
 after(async () => {
@@ -607,7 +612,7 @@ test("20. a refused passkey after a correct password counts as a wrong code does
   assert.equal(await row(), 1);
   // That try used the newer challenge up: a right response to it is no longer compared, and not counted.
   wrongFactor(await verify(A, org.slug, ch, { passkey: await d.get(options) }));
-  assert.equal(await row(), 1);
+  assert.deepEqual(await counts(org.tenantId, s.userId), { window: 1, row: 1, blocked: false });
   // 18. Without user verification.
   await d.verifiesUser(false);
   wrongFactor(await verify(A, org.slug, ch, { passkey: await d.get({ ...await signOptions(org.slug, ch), userVerification: "discouraged" }) }));
@@ -942,17 +947,17 @@ test("step-up that meets another request: a passkey that was disabled in between
 const PASSKEY_CSP = "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; base-uri 'none'; frame-ancestors 'none'";
 const PAGE_CSP = "default-src 'none'; style-src 'self'; img-src 'self'; base-uri 'none'; frame-ancestors 'none'";
 
-/** The product, for the organisation and its owner. Gives the owner's id. */
-async function giveProduct(org: Org): Promise<string> {
-  await runAppCommand(["enable", "--slug", org.slug, "--app", PRODUCT.key], testConfig({ MIGRATION_DATABASE_URL: ownerUrl.toString() }));
+/** A product, for the organisation and its owner. Gives the owner's id. */
+async function giveProduct(org: Org, product = PRODUCT): Promise<string> {
+  await runAppCommand(["enable", "--slug", org.slug, "--app", product.key], testConfig({ MIGRATION_DATABASE_URL: ownerUrl.toString() }));
   const userId = await userIdByEmail(org.tenantId, org.ownerEmail);
   await rows(org.tenantId,
     "INSERT INTO user_application_roles (tenant_id, user_id, application_id, role_key) SELECT $1, $2, id, 'member' FROM applications WHERE key = $3",
-    [org.tenantId, userId, PRODUCT.key]);
+    [org.tenantId, userId, product.key]);
   return userId;
 }
 /** The browser follows the product's link to the sign-in page. */
-const toSignIn = (d: Device, over: Record<string, string> = {}) => d.page.goto(ORIGIN + new Browser(A, ORIGIN).authUrl(PRODUCT, over));
+const toSignIn = (d: Device, over: Record<string, string> = {}, product = PRODUCT) => d.page.goto(ORIGIN + new Browser(A, ORIGIN).authUrl(product, over));
 /** The owner's password on the sign-in page. */
 async function passwordOnPage(d: Device, org: Org) {
   await d.page.getByLabel("Organisation").fill(org.slug);
@@ -961,9 +966,9 @@ async function passwordOnPage(d: Device, org: Org) {
   return press(d, "Sign in");
 }
 /** The browser is back at the product: the tokens it gets there. */
-async function tokensAtProduct(d: Device) {
+async function tokensAtProduct(d: Device, product = PRODUCT) {
   assert.equal(await d.page.title(), "Back at the product");
-  return tokensFor(A, ORIGIN, PRODUCT, must(new URL(d.page.url()).searchParams.get("code")));
+  return tokensFor(A, ORIGIN, product, must(new URL(d.page.url()).searchParams.get("code")));
 }
 const refresh = (refreshToken: string | undefined): Promise<Res> =>
   tokenRequest(A, ORIGIN, PRODUCT, { grant_type: "refresh_token", refresh_token: must(refreshToken) });
@@ -1136,6 +1141,352 @@ test("the enrollment page's passkey forms: the password, the name, and what ever
 });
 
 // ---------- hygiene: the last test, over the whole run of this file ----------
+
+// ---------- signing in with a passkey alone (contract section 6.2) ----------
+
+const NOT_SIGNED_IN = "That passkey could not sign you in.";
+/** The passkey form of the sign-in page. */
+async function passkeyOnPage(d: Device, org: Org) {
+  await d.page.getByTitle("Organisation").fill(org.slug);
+  return press(d, "Use a passkey");
+}
+/** The options that a passkey page gives its script. */
+const pageOptions = (body: string): Json & { challenge: string } => {
+  const value = must(/id="options" value="([^"]*)"/.exec(body))[1];
+  return JSON.parse(value.replaceAll("&quot;", "\"").replaceAll("&amp;", "&")) as Json & { challenge: string };
+};
+
+/** One sign-in of its own at the two routes, so that a test can post what another device made. */
+async function alone(slug: string, over: { app?: App; b?: Browser; params?: Record<string, string> } = {}) {
+  const b = over.b ?? new Browser(over.app ?? A, ORIGIN);
+  const { uid, page } = await b.interaction(PRODUCT, over.params);
+  const csrf = csrfOf(page);
+  const start = (org = slug) => b.post(`/interaction/${uid}/passkey/start`, { csrf, org });
+  return {
+    b, uid, csrf, start,
+    options: async (org = slug): Promise<Json> => {
+      const res = await start(org);
+      assert.deepEqual([res.statusCode, titleOf(res)], [200, "Sign in with a passkey"], res.body);
+      return pageOptions(res.body);
+    },
+    finish: (passkey: Json | string, org = slug) =>
+      b.post(`/interaction/${uid}/passkey`, { csrf, org, passkey: typeof passkey === "string" ? passkey : JSON.stringify(passkey) }),
+  };
+}
+type Alone = Awaited<ReturnType<typeof alone>>;
+/** The sign-in page again, with the one sentence, no script and no session. Gives the page without what belongs to this sign-in alone. */
+function notSignedIn(x: Alone, res: Res): string {
+  assert.deepEqual([res.statusCode, titleOf(res), res.body.includes(NOT_SIGNED_IN)], [401, "Sign in", true], res.body);
+  assert.deepEqual([res.headers["content-security-policy"], res.headers["cache-control"], res.headers["set-cookie"]], [PAGE_CSP, "no-store", undefined]);
+  assert.doesNotMatch(res.body, /<script/);
+  return res.body.replaceAll(x.uid, "{uid}").replaceAll(x.csrf, "{csrf}").replace(/ value="pk-alone[a-z-]*"/g, " value=\"{org}\"");
+}
+/** Signs in with the device's passkey alone, at the routes. */
+async function signedInAlone(org: Org, d: Device, over: Parameters<typeof alone>[1] = {}): Promise<{ x: Alone; res: Res }> {
+  const x = await alone(org.slug, over);
+  const res = await x.finish(await d.get(await x.options()));
+  assert.equal(res.statusCode, 303, res.body);
+  return { x, res };
+}
+const reasonsOf = async (tenantId: string) =>
+  (await auditOf(tenantId)).filter((e) => e.action === "auth.passkey.login" && e.outcome === "failure").map((e) => e.metadata.reason);
+
+test("16, 21. a passkey alone signs in, also where a second factor is required; prompt=login and max_age accept it as a fresh sign-in", async () => {
+  const { org, s, passkey, d } = await passkeyOwner("pk-alone-page");
+  const userId = await giveProduct(org);
+  await giveProduct(org, STRICT);
+  wrongFactor(await verify(A, org.slug, await ownerPassword(org), { code: "000000" })); // a failure, to see it forgotten
+  const { last_login_at: lastLogin } = await userRow(org.tenantId, userId);
+
+  await toSignIn(d);
+  assert.doesNotMatch(await d.page.content(), /<script/);
+  const asked = await passkeyOnPage(d, org);
+  assert.equal(await d.page.title(), "Sign in with a passkey");
+  assert.deepEqual([asked.status, asked.headers["content-security-policy"], asked.headers["cache-control"], asked.body.match(/<script/g)?.length],
+    [200, PASSKEY_CSP, "no-store", 1]);
+  assert.ok(asked.body.includes(org.slug));
+  const { challenge, ...options } = pageOptions(asked.body);
+  assert.equal(Buffer.from(challenge, "base64url").length, 32);
+  assert.deepEqual(options, { rpId: "localhost", timeout: 300_000, userVerification: "required" }, "no passkey is named");
+
+  // Cancelled in the browser: the sign-in page, with the organisation kept.
+  await d.verifiesUser(false);
+  assert.equal((await press(d, "Continue")).status, 401);
+  assert.deepEqual([await d.page.title(), await d.page.getByText(NOT_SIGNED_IN).count()], ["Sign in", 1]);
+  assert.equal(await d.page.getByTitle("Organisation").inputValue(), org.slug);
+  await d.verifiesUser(true);
+  await passkeyOnPage(d, org);
+  await press(d, "Continue");
+  const first = await readIdToken(A, ORIGIN, (await tokensAtProduct(d)).id_token);
+  assert.deepEqual([first.claims.sub, first.claims.amr, first.claims.acr], [userId, ["hwk", "user", "mfa"], "urn:whh:acr:mfa"]);
+
+  const [signedIn] = await rows<{ id: string; scope: string; auth_methods: string[]; passkey_ids: string[]; checked: boolean; password: Date | null }>(org.tenantId,
+    `SELECT id, scope, auth_methods, passkey_ids, mfa_verified_at IS NOT NULL AS checked, password_verified_at AS password
+       FROM sessions WHERE user_id = $1 AND revoked_at IS NULL ORDER BY created_at DESC LIMIT 1`, [userId]);
+  const { id, ...rest } = signedIn;
+  assert.deepEqual(rest, { scope: "full", auth_methods: ["passkey"], passkey_ids: [passkey.id], checked: true, password: null });
+  const success = (await auditOf(org.tenantId)).filter((e) => e.action === "auth.passkey.login" && e.outcome === "success");
+  assert.deepEqual(success.map((e) => [e.resource_type, e.resource_id, e.actor_user_id, e.metadata]), [["session", id, userId, { passkey: passkey.id }]]);
+  const [row] = await stored(org.tenantId, userId);
+  assert.deepEqual([Number(row.sign_count), row.last_used_at !== null], [2, true]);
+  assert.deepEqual(await counts(org.tenantId, userId), { window: 0, row: 0, blocked: false }, "both counts start again");
+  assert.notDeepEqual((await userRow(org.tenantId, userId)).last_login_at, lastLogin);
+
+  // Asked to sign in again: the passkey sign-in on these pages is the fresh one.
+  for (const again of [{ prompt: "login" }, { max_age: "0" }] as Array<Record<string, string>>) {
+    advance(5);
+    await toSignIn(d, again);
+    await passkeyOnPage(d, org);
+    await press(d, "Continue");
+    const fresh = await readIdToken(A, ORIGIN, (await tokensAtProduct(d)).id_token);
+    assert.deepEqual(fresh.claims.amr, ["hwk", "user", "mfa"]);
+  }
+  // A product that asks for a second factor: this was one.
+  await d.context.clearCookies();
+  await toSignIn(d, {}, STRICT);
+  await passkeyOnPage(d, org);
+  await press(d, "Continue");
+  const strict = await readIdToken(A, ORIGIN, (await tokensAtProduct(d, STRICT)).id_token);
+  assert.deepEqual([strict.claims.sub, strict.claims.acr], [s.userId, "urn:whh:acr:mfa"]);
+  await d.close();
+});
+
+test("17, 18. every passkey that may not sign in gets the one generic answer; only one that was compared counts, and toward the window alone", async () => {
+  const { org, s, passkey, d } = await passkeyOwner("pk-alone");
+  const other = await passkeyOwner("pk-alone-b");
+  const elsewhere = await Device.open(chrome, await website("Another website"));
+  await d.copyTo(elsewhere, 100);
+  const set = (tenantId: string, text: string, id: string) => () => rows(tenantId, text, [id]);
+  const answers = new Map<string, string>();
+  const refused = async (name: string, slug: string, run: (x: Alone) => Promise<Res>) => {
+    const x = await alone(slug);
+    answers.set(name, notSignedIn(x, await run(x)));
+  };
+
+  // Nothing was compared.
+  await refused("no such organisation", "pk-alone-none", async (x) => x.finish(await d.get(await x.options())));
+  await refused("another organisation's passkey", org.slug, async (x) => x.finish(await other.d.get(await x.options())));
+  await refused("a sign-in that never asked", org.slug, async (x) => x.finish(await d.get(await (await alone(org.slug)).options())));
+  await refused("asked at another organisation", org.slug, async (x) => x.finish(await d.get(await x.options(other.org.slug))));
+  await refused("a challenge five minutes old", org.slug, async (x) => { const made = await d.get(await x.options()); advance(301); return x.finish(made); });
+  for (const nothing of ["", "not JSON", "{}", "null"]) await refused(`"${nothing}"`, org.slug, async (x) => { await x.options(); return x.finish(nothing); });
+  await rows(org.tenantId, "UPDATE users SET status = 'disabled' WHERE id = $1", [s.userId]);
+  await refused("a disabled user", org.slug, async (x) => x.finish(await d.get(await x.options())));
+  await refused("a disabled user, and not the right response either", org.slug, async (x) => x.finish(await elsewhere.get(await x.options())));
+  await rows(org.tenantId, "UPDATE users SET status = 'active' WHERE id = $1", [s.userId]);
+  assert.deepEqual(await counts(org.tenantId, s.userId), { window: 0, row: 0, blocked: false });
+
+  const suspend = (status: string) => pool.query("UPDATE tenants SET status = $1 WHERE id = $2", [status, other.org.tenantId]);
+  await suspend("suspended");
+  await refused("a suspended organisation", other.org.slug, async (x) => x.finish(await other.d.get(await x.options())));
+  await suspend("active");
+
+  // Compared, and refused.
+  await refused("not verified", org.slug, async (x) => {
+    await d.verifiesUser(false);
+    const made = await d.get({ ...await x.options(), userVerification: "discouraged" });
+    await d.verifiesUser(true);
+    return x.finish(made);
+  });
+  await refused("another website", org.slug, async (x) => x.finish(await elsewhere.get(await x.options())));
+  await refused("another sign-in's challenge", org.slug, async (x) => { const made = await d.get(await (await alone(org.slug)).options()); await x.options(); return x.finish(made); });
+  await refused("an earlier challenge, and then the same again", org.slug, async (x) => {
+    const made = await d.get(await x.options());
+    const newer = await d.get(await x.options());
+    notSignedIn(x, await x.finish(made));
+    return x.finish(newer); // its challenge went with that try
+  });
+  const disable = set(org.tenantId, "UPDATE webauthn_credentials SET disabled_at = now() WHERE id = $1", passkey.id);
+  await disable();
+  await refused("a disabled passkey", org.slug, async (x) => x.finish(await d.get(await x.options())));
+  await set(org.tenantId, "UPDATE webauthn_credentials SET disabled_at = NULL WHERE id = $1", passkey.id)();
+
+  assert.deepEqual([...answers].filter(([, body]) => body !== [...answers.values()][0]).map(([name]) => name), [], "all the same page");
+  assert.deepEqual(await reasonsOf(org.tenantId), ["unknown_passkey", "challenge_dead", "challenge_dead", "challenge_dead", "not_active", "not_active",
+    "bad_passkey", "bad_passkey", "bad_passkey", "bad_passkey", "challenge_dead", "disabled_passkey"]);
+  assert.deepEqual(await reasonsOf(other.org.tenantId), ["not_active"]);
+  const failures = (await auditOf(org.tenantId)).filter((e) => e.action === "auth.passkey.login");
+  for (const e of failures) {
+    const known = !["unknown_passkey", "challenge_dead"].includes(String(e.metadata.reason));
+    assert.deepEqual([e.actor_user_id, e.resource_type, e.resource_id], known ? [s.userId, "user", s.userId] : [null, "tenant", org.tenantId], String(e.metadata.reason));
+  }
+  assert.deepEqual(await counts(org.tenantId, s.userId), { window: 5, row: 0, blocked: false });
+  await A.backgroundIdle();
+  assert.equal(mailsTo(org.ownerEmail, "password_known"), 0, "no password was given");
+
+  // The page before it says as little.
+  const shown = new Set<string>();
+  await suspend("suspended");
+  for (const slug of [org.slug, other.org.slug, "pk-alone-none"]) {
+    const x = await alone(slug);
+    const res = await x.start();
+    assert.equal(res.statusCode, 200);
+    const { challenge } = pageOptions(res.body);
+    shown.add(res.body.replaceAll(x.uid, "{uid}").replaceAll(x.csrf, "{csrf}").replaceAll(slug, "{org}").replace(challenge, "{challenge}"));
+  }
+  await suspend("active");
+  assert.equal(shown.size, 1);
+
+  // And after all that, the passkey signs in.
+  await giveProduct(org);
+  await signedInAlone(org, d);
+  assert.equal((await counts(org.tenantId, s.userId)).window, 0);
+  for (const x of [d, other.d, elsewhere]) await x.close();
+});
+
+test("the passkey sign-in's forms: the form token, the Origin, and the limits per address and per account", async () => {
+  const { org, d } = await passkeyOwner("pk-alone-forms");
+  const x = await alone(org.slug);
+  for (const path of ["passkey/start", "passkey"]) {
+    for (const [form, headers] of [[{ csrf: "wrong" }, {}], [{ csrf: x.csrf }, { origin: "https://elsewhere.example" }]] as Array<[Record<string, string>, Record<string, string>]>) {
+      const res = await x.b.post(`/interaction/${x.uid}/${path}`, { org: org.slug, ...form }, headers);
+      assert.deepEqual([res.statusCode, titleOf(res)], [403, "Sign-in error"]);
+    }
+  }
+  const hostile = await x.start("\"><script>alert(1)</script>");
+  assert.equal(hostile.body.match(/<script/g)?.length, 1, "the organisation is escaped");
+
+  const tooMany = (res: Res) => { assert.deepEqual([res.statusCode, titleOf(res), res.headers["retry-after"] !== undefined], [429, "Too many requests", true], res.body); };
+  // Per address: the bucket of the password sign-in, for both steps.
+  const perAddress = (await makeApp(shared, { APP_ORIGIN: ORIGIN, RL_LOGIN_PER_IP_PER_MIN: "2" })).app;
+  await owner.query("DELETE FROM rate_limits WHERE bucket_key LIKE 'login:ip:%'");
+  const y = await alone(org.slug, { app: perAddress });
+  const made = await d.get(await y.options());
+  await y.options();
+  tooMany(await y.finish(made));
+  tooMany(await y.start());
+  await owner.query("DELETE FROM rate_limits WHERE bucket_key LIKE 'login:ip:%'");
+  // Per account: the bucket of the second factor.
+  const perAccount = (await makeApp(shared, { APP_ORIGIN: ORIGIN, RL_MFA_PER_ACCOUNT: "3" })).app;
+  await owner.query("DELETE FROM rate_limits WHERE bucket_key LIKE 'mfa:%'");
+  const z = await alone(org.slug, { app: perAccount });
+  for (let i = 0; i < 3; i++) {
+    const old = await d.get(await z.options());
+    await z.options();
+    notSignedIn(z, await z.finish(old));
+  }
+  tooMany(await z.finish(await d.get(await z.options())));
+  await d.close();
+});
+
+test("a passkey sign-in ends the session this browser held, and goes on for another person", async () => {
+  const org = await createOrg(A, sentA, { slug: "pk-alone-first", mfaRequired: false });
+  const { org: next, d } = await passkeyOwner("pk-alone-next");
+  await giveProduct(org);
+  const nextId = await giveProduct(next);
+  const b = new Browser(A, ORIGIN);
+  await b.signIn(PRODUCT, { org: org.slug, email: org.ownerEmail, password: org.ownerPassword });
+  const held = [must(b.jar.get("sid"))];
+  // Another person: the library's sign-in in this browser went with the session, so the same request is made again.
+  const { res } = await signedInAlone(next, d, { b, params: { prompt: "login" } });
+  const again = new URL(String(res.headers.location), ORIGIN);
+  assert.deepEqual([again.pathname, again.searchParams.has("prompt")], ["/oidc/auth", false]);
+  const to = (at: Res) => new URL(String(at.headers.location), ORIGIN);
+  let at = await b.resume(res);
+  while (at.statusCode === 303 && to(at).origin === ORIGIN) at = await b.resume(at);
+  const code = must(to(at).searchParams.get("code"));
+  assert.equal((await readIdToken(A, ORIGIN, (await tokensFor(A, ORIGIN, PRODUCT, code)).id_token)).claims.sub, nextId);
+  held.push(must(b.jar.get("sid")));
+  // The same person again.
+  await signedInAlone(next, d, { b, params: { prompt: "login" } });
+  for (const cookie of held) assert.equal(await isAlive(A, cookie), false);
+  assert.equal(await isAlive(A, must(b.jar.get("sid"))), true);
+  await d.close();
+});
+
+test("19. a count that does not go up, with the passkey alone: refused, disabled, its sessions ended, and the user told; a count that stays zero works", async () => {
+  const { org, s, passkey, d } = await passkeyOwner("pk-alone-count");
+  await giveProduct(org);
+  const thief = await device();
+  await d.copyTo(thief, 1);
+  const { x: used } = await signedInAlone(org, d);
+  const x = await alone(org.slug);
+  notSignedIn(x, await x.finish(await thief.get(await x.options())));
+  assert.equal(await isAlive(A, must(used.b.jar.get("sid"))), false);
+  const audit = await auditOf(org.tenantId);
+  assert.deepEqual(must(audit.find((e) => e.action === "mfa.passkey.disable")).metadata,
+    { reason: "sign_count", stored_count: 2, received_count: 2, via: "passwordless", sessions_ended: 2 });
+  assert.deepEqual(await reasonsOf(org.tenantId), ["sign_count"]);
+  assert.notEqual((await stored(org.tenantId, s.userId))[0].disabled_at, null);
+  assert.equal(mailsTo(org.ownerEmail, "passkey_disabled"), 1);
+
+  const zero = await device();
+  await d.copyTo(zero, -1);
+  await rows(org.tenantId, "UPDATE webauthn_credentials SET disabled_at = NULL, sign_count = 0 WHERE id = $1", [passkey.id]);
+  for (let i = 0; i < 2; i++) await signedInAlone(org, zero);
+  assert.equal(Number((await stored(org.tenantId, s.userId))[0].sign_count), 0);
+  for (const each of [d, thief, zero]) await each.close();
+});
+
+test("a passkey sign-in that meets another request: one response signs in once; a passkey or a user that changed in between is refused", async () => {
+  const { org, s, passkey, d } = await passkeyOwner("pk-alone-overlap");
+  await giveProduct(org);
+  const complete = /SELECT status FROM users .* FOR NO KEY UPDATE/;
+  const start = async () => { const x = await alone(org.slug); return { x, made: await d.get(await x.options()) }; };
+
+  const one = await start();
+  let held = holdStatement(complete);
+  let first = one.x.finish(one.made);
+  try { await held.reachedBy(first); notSignedIn(one.x, await one.x.finish(one.made)); } finally { held.release(); }
+  assert.equal((await first).statusCode, 303);
+
+  const [slow, quick] = [await start(), await start()];
+  held = holdStatement(complete);
+  first = slow.x.finish(slow.made);
+  try { await held.reachedBy(first); assert.equal((await quick.x.finish(quick.made)).statusCode, 303); } finally { held.release(); }
+  notSignedIn(slow.x, await first);
+  assert.deepEqual(await counts(org.tenantId, s.userId), { window: 1, row: 0, blocked: false });
+
+  for (const [change, back, id] of [
+    ["UPDATE webauthn_credentials SET disabled_at = now() WHERE id = $1", "UPDATE webauthn_credentials SET disabled_at = NULL WHERE id = $1", passkey.id],
+    ["UPDATE users SET status = 'disabled' WHERE id = $1", "UPDATE users SET status = 'active' WHERE id = $1", s.userId],
+  ] as const) {
+    const next = await start();
+    held = holdStatement(complete);
+    first = next.x.finish(next.made);
+    try { await held.reachedBy(first); await rows(org.tenantId, change, [id]); } finally { held.release(); }
+    notSignedIn(next.x, await first);
+    await rows(org.tenantId, back, [id]);
+  }
+  assert.deepEqual(await reasonsOf(org.tenantId), ["challenge_dead", "overtaken", "overtaken", "not_active"]);
+  await d.close();
+});
+
+test("20. refused passkeys without a password lock the account for a while, and never block it, however many there are", async () => {
+  const { org, s, d } = await passkeyOwner("pk-alone-many");
+  await giveProduct(org);
+  const strict = (await makeApp(shared, { APP_ORIGIN: ORIGIN, RL_LOGIN_FAILS_PER_ACCOUNT: "3" })).app;
+  const used = async () => Number((await stored(org.tenantId, s.userId))[0].sign_count);
+  for (const lockSeconds of [900, 1800, 3600, 7200]) {
+    for (let i = 0; i < 3; i++) {
+      const x = await alone(org.slug, { app: strict });
+      const old = await d.get(await x.options());
+      await x.options();
+      notSignedIn(x, await x.finish(old));
+    }
+    // Locked: a right one is not even compared.
+    const before = await used();
+    const x = await alone(org.slug, { app: strict });
+    notSignedIn(x, await x.finish(await d.get(await x.options())));
+    assert.equal(await used(), before);
+    const lock = must((await auditOf(org.tenantId)).findLast((e) => e.action === "auth.lockout"));
+    assert.equal(lock.metadata.lock_seconds, lockSeconds);
+    advance(lockSeconds + 1);
+  }
+  assert.deepEqual(await counts(org.tenantId, s.userId), { window: 12, row: 0, blocked: false });
+  assert.equal((await reasonsOf(org.tenantId)).filter((r) => r === "locked").length, 4);
+  await A.backgroundIdle();
+  assert.deepEqual(["password_known", "password_reset_required"].map((kind) => mailsTo(org.ownerEmail, kind)), [0, 0]);
+  await ownerPassword(org); // the password still works
+  await signedInAlone(org, d);
+
+  // A blocked account: ten refused after a correct password. The passkey alone does not open it either.
+  await rows(org.tenantId, "UPDATE users SET password_reset_required_at = now(), second_factor_failures = 10 WHERE id = $1", [s.userId]);
+  const x = await alone(org.slug);
+  notSignedIn(x, await x.finish(await d.get(await x.options())));
+  assert.equal((await reasonsOf(org.tenantId)).at(-1), "password_reset_required");
+  await d.close();
+});
 
 test("29, 30. every stage 4a route succeeded and is in the scanned log; nothing secret and nothing of a passkey is in the log, the audit trail or an email", async () => {
   const table = routeTable(A);

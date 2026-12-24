@@ -40,6 +40,11 @@ export type LoginOutcome =
   | { kind: "mfa_required"; challengeToken: string }
   | { kind: "authenticated"; session: CreatedSession; scope: "full" | "enroll_only"; replaced: "same_person" | "other_person" | null };
 
+/** The per-address limit of signing in, with a password or with a passkey alone. */
+export async function limitSignInByAddress(req: FastifyRequest, cfg: AppConfig): Promise<void> {
+  if (!(await rateLimitHit(`login:ip:${addressBucket(clientIp(req))}`, 60, cfg.rateLimits.loginPerIpPerMin))) throw rateLimited(60);
+}
+
 /**
  * Checks the password of `email` in the organisation `slug`. Every failure throws the one
  * generic answer (invalidCredentials) or, over the address limit, rateLimited. On success: a
@@ -53,10 +58,7 @@ export async function passwordLogin(
   const { config: cfg, dummyHash, clock } = deps;
   const ip = clientIp(req);
   const ua = clientUserAgent(req);
-  const ipKey = `login:ip:${addressBucket(ip)}`;
-  if (!(await rateLimitHit(ipKey, 60, cfg.rateLimits.loginPerIpPerMin))) {
-    throw rateLimited(60);
-  }
+  await limitSignInByAddress(req, cfg);
 
   const { email, password } = input;
   const normalizedEmail = email.toLowerCase();

@@ -669,7 +669,7 @@ test("13. a locked, blocked or disabled user and a suspended organisation cannot
   const userId = await userIdByEmail(org.tenantId, org.ownerEmail);
   const b = browser();
   await b.signIn(web(), who(org));
-  const generic = (body: string) => body.replace(/name="csrf" value="[^"]+"/, "").replace(/\/interaction\/[^/"]+\//, "/interaction/{uid}/");
+  const generic = (body: string) => body.replace(/name="csrf" value="[^"]+"/g, "").replace(/\/interaction\/[^/"]+\//g, "/interaction/{uid}/");
   // The answer to a wrong password, to compare with.
   const ref = await b.interaction(web(), { prompt: "login" });
   const wrongPw = await b.post(`/interaction/${ref.uid}/login`, { csrf: csrfOf(ref.page), org: org.slug, email: org.ownerEmail, password: "not-the-password-at-all" });

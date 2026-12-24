@@ -16,4 +16,7 @@ export const STAGE4A_ROUTES: readonly string[] = [
   // A passkey as the second factor, and at step-up (section 4).
   "POST /t/:slug/auth/mfa/options",
   "POST /auth/step-up/options",
+  // Signing in with a passkey alone (section 6.2).
+  "POST /interaction/:uid/passkey/start",
+  "POST /interaction/:uid/passkey",
 ];

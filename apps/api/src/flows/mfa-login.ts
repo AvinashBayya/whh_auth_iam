@@ -19,13 +19,13 @@ import {
   compareSecondFactor, consumeRecoveryCode, consumeTotpStep, countRecoveryCodes, hasSecondFactor,
   loadConfirmedEnrollment, matchTotpStep, openTotpSecret, PURPOSE_CONFIRMED,
 } from "../security/mfa.ts";
-import { assertionOptions, checkAssertion, recordPasskeyUse, useUpChallenge, type CheckedAssertion, type DisabledPasskey } from "../security/passkeys.ts";
+import { assertionOptions, checkAssertion, recordPasskeyUse, useUpChallenge, type CheckedAssertion, type DisabledPasskey, type WrongAssertion } from "../security/passkeys.ts";
 
 export type SecondFactorDeps = { config: AppConfig; mailer: FullMailer; clock: Clock };
 
 type VerifyFailureReason =
   | "bad_code" | "replayed_code" | "bad_recovery_code" | "challenge_dead" | "locked" | "not_active" | "wrong_tenant"
-  | "password_reset_required" | Extract<CheckedAssertion, { outcome: "wrong" }>["reason"] | "overtaken";
+  | "password_reset_required" | WrongAssertion["reason"] | "overtaken";
 
 /**
  * Whether a failure counts toward the account lockout (guards.ts, CountedAttempt): `count` to
@@ -40,12 +40,14 @@ const countedAttempt = (userId: string, counts: Counts) =>
     : counts === "count" ? { userId, factor: "overtaken" as const }
     : { userId, factor: "second_factor" as const, counted: counts };
 
-export type SecondFactorOutcome = {
+export type SignedIn = {
   session: Awaited<ReturnType<typeof createSession>>;
-  /** Recovery codes left, when one was used. */
-  remaining: number | null;
   /** Whose session the browser held, when the new session ended it (endReplacedSession()). */
   replaced: "same_person" | "other_person" | null;
+};
+export type SecondFactorOutcome = SignedIn & {
+  /** Recovery codes left, when one was used. */
+  remaining: number | null;
   email: string;
   slug: string;
 };
@@ -88,6 +90,28 @@ export async function secondFactorOptions(
   if (tenant?.id !== ch.tenantId) throw refused("wrong_tenant");
   if (tenant.status !== "active") throw refused("not_active");
   return withTenant(ch.tenantId, (db) => usableFactors(db, deps.config, ch, "second_factor", ch.id, deps.clock()));
+}
+
+/**
+ * What every completed sign-in with a second factor does, a passkey alone included, in the
+ * caller's transaction and under the user's row lock: the full session, the end of the one the
+ * browser held, and both failure counts start again.
+ */
+export async function completeSecondFactorSignIn(
+  req: FastifyRequest, db: PoolClient, cfg: AppConfig, owner: { tenantId: string; userId: string },
+  how: { authMethods: string[]; passkeyIds: string[] }, replaces: string | undefined, now: Date,
+): Promise<SignedIn> {
+  const at = { ip: clientIp(req), userAgent: clientUserAgent(req) };
+  const session = await createSession(db, {
+    // When the password was checked, if it was, is not kept. Not known is never fresh: if this
+    // account ever has no second factor again, a new enrollment on this session asks for the password.
+    ...owner, ...how, ...at, scope: "full", mfaVerifiedAt: now, passwordVerifiedAt: null, policy: await loadPolicy(db, owner.tenantId, cfg),
+  });
+  const replaced = await endReplacedSession(db, { id: session.id, ...owner }, replaces, at);
+  // The one place where the count of wrong second factors starts again.
+  await secondFactorSignInCompletedInTx(db, owner.tenantId, owner.userId);
+  await db.query("UPDATE users SET last_login_at = now() WHERE id = $1 AND tenant_id = $2", [owner.userId, owner.tenantId]);
+  return { session, replaced };
 }
 
 /**
@@ -156,7 +180,7 @@ export async function secondFactorLogin(
     // Nothing to verify against: the second factor was reset or removed after the challenge was issued.
     if (attempt.outcome === "void") throw failure("challenge_dead", null);
     if (attempt.outcome === "wrong") {
-      if (checked?.outcome === "wrong") throw failure(checked.reason, attempt.result, checked.reason === "sign_count" ? checked.disabled : null);
+      if (checked?.outcome === "wrong") throw failure(checked.reason, attempt.result, checked.disabled);
       throw failure(input.code !== undefined ? "bad_code" : "bad_recovery_code", attempt.result);
     }
     const use = checked?.outcome === "right" ? checked.use : null;
@@ -203,18 +227,8 @@ export async function secondFactorLogin(
         method = "recovery";
       }
 
-      const policy = await loadPolicy(db, ch.tenantId, cfg);
-      const session = await createSession(db, {
-        tenantId: ch.tenantId, userId: ch.userId, scope: "full", authMethods: ["pwd", method], passkeyIds: use ? [use.passkeyId] : [],
-        // The password was checked when the challenge was issued, not now, and that moment
-        // is not kept. Not known is never fresh: if this account ever has no second factor
-        // again, a new enrollment on this session asks for the password.
-        mfaVerifiedAt: now, passwordVerifiedAt: null, ip, userAgent: ua, policy,
-      });
-      const replaced = await endReplacedSession(db, { id: session.id, tenantId: ch.tenantId, userId: ch.userId }, input.replaces, { ip, userAgent: ua });
-      // The one place where the count of wrong second factors starts again.
-      await secondFactorSignInCompletedInTx(db, ch.tenantId, ch.userId);
-      await db.query("UPDATE users SET last_login_at = now() WHERE id = $1 AND tenant_id = $2", [ch.userId, ch.tenantId]);
+      const { session, replaced } = await completeSecondFactorSignIn(
+        req, db, cfg, owner, { authMethods: ["pwd", method], passkeyIds: use ? [use.passkeyId] : [] }, input.replaces, now);
 
       if (method === "recovery") {
         await auditInTx(db, ch.tenantId, {
