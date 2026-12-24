@@ -1033,3 +1033,4 @@ The owner decided each open review finding. What changed in this document:
 | B-3: recovery codes are kept when a factor is added or replaced, and go with the last factor | 2.8 there; 3 here |
 | An administrator's reset and the owner recovery remove every kind of factor | 7 there; 7 here |
 | A passkey is a third way to complete a sign-in, and a second way to step up | 4 there; 4, 5 here |
+| A user with a passkey can remove their password; it ends what a change ends | 5.1 there; 6 here |

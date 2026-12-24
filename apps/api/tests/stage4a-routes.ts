@@ -19,4 +19,7 @@ export const STAGE4A_ROUTES: readonly string[] = [
   // Signing in with a passkey alone (section 6.2).
   "POST /interaction/:uid/passkey/start",
   "POST /interaction/:uid/passkey",
+  // Accounts without a password (section 5).
+  "DELETE /me/password",
+  "POST /t/:slug/invitations/accept/options",
 ];

@@ -135,6 +135,17 @@ export const stepUpBodySchema = z
 
 export const passkeyNameSchema = z.string().trim().min(1, "must be 1 to 64 characters").max(64, "must be 1 to 64 characters").default("Passkey");
 
+// Accepting an invitation: a password, or a passkey and its name.
+export const invitationTokenBodySchema = z.strictObject({ token: z.string().min(1, "is required").max(512) });
+export const acceptInvitationBodySchema = z
+  .strictObject({
+    token: z.string().min(1, "is required").max(512),
+    password: z.string().min(1, "is required").max(1024).optional(),
+    passkey: registrationResponseSchema.optional(),
+    name: passkeyNameSchema,
+  })
+  .refine((b) => (b.password === undefined) !== (b.passkey === undefined), "send exactly one of password or passkey");
+
 export const registerPasskeyBodySchema = z.strictObject({ name: passkeyNameSchema, passkey: registrationResponseSchema });
 
 /** The same as JSON text, in a page's form field. */

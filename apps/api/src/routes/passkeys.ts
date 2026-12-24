@@ -1,5 +1,6 @@
 // A user's own passkeys on the JSON API. Contract: docs/api/stage-4a-contract.md section 3.
 import type { FastifyPluginAsyncZod } from "fastify-type-provider-zod";
+import { shownSession } from "../db/sessions.ts";
 import type { EnrollDeps } from "../flows/enroll.ts";
 import { finishPasskeyRegistration, startPasskeyRegistration } from "../flows/passkeys.ts";
 import { sessionCookieHeader } from "../http/cookies.ts";
@@ -39,11 +40,7 @@ export function passkeyRoutes(deps: EnrollDeps): FastifyPluginAsyncZod {
       return reply.status(201).send({
         passkey: shown(done.passkey),
         ...(done.recoveryCodes ? { recovery_codes: done.recoveryCodes } : {}),
-        ...(done.session ? { session: {
-          scope: done.session.scope,
-          idle_expires_at: done.session.idleExpiresAt.toISOString(),
-          absolute_expires_at: done.session.absoluteExpiresAt.toISOString(),
-        } } : {}),
+        ...(done.session ? { session: shownSession(done.session) } : {}),
       });
     });
   };

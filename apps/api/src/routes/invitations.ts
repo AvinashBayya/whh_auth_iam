@@ -1,21 +1,27 @@
 import { randomBytes, randomUUID } from "node:crypto";
+import type { RegistrationResponseJSON } from "@simplewebauthn/server";
+import type { FastifyRequest } from "fastify";
 import type { FastifyPluginAsyncZod } from "fastify-type-provider-zod";
+import type { PoolClient } from "pg";
 import type { AppConfig } from "../../../../packages/core/src/config.ts";
 import { hashToken } from "../db/auth-context.ts";
 import { auditInTx, findTenantBySlug, rateLimitHit, withTenant } from "../db/tenant-db.ts";
-import type { FullMailer } from "../email/mailer.ts";
-import { alreadyMember, invalidToken, notFound, quotaExceeded, rateLimited, weakPassword } from "../http/errors.ts";
+import { notify, type FullMailer } from "../email/mailer.ts";
+import { alreadyMember, invalidToken, mfaVerificationFailed, notFound, quotaExceeded, rateLimited, weakPassword } from "../http/errors.ts";
 import {
-  addressBucket, auditWriteFailed, clientIp, clientUserAgent, confirmCurrentPassword, PRIVILEGED_ROLES, requireAllowedOrigin,
+  addressBucket, AuditedFailure, auditWriteFailed, clientIp, clientUserAgent, confirmCurrentPassword, PRIVILEGED_ROLES, requireAllowedOrigin,
   requireFreshCheck, runWithAuth, settleFailures,
 } from "../http/guards.ts";
 import {
+  acceptInvitationBodySchema,
   createInvitationBodySchema,
+  invitationTokenBodySchema,
   pathSlugParamsSchema,
   uuidParamsSchema,
-  verifyBodySchema,
 } from "../http/schemas.ts";
 import type { Clock } from "../security/clock.ts";
+import { replaceRecoveryCodes } from "../security/mfa.ts";
+import { invitationOptions, storePasskey, useUpInvitationChallenge, verifyRegistration } from "../security/passkeys.ts";
 import { hashPassword, validatePasswordPolicy } from "../security/passwords.ts";
 
 export type InvitationDeps = {
@@ -239,78 +245,105 @@ export function invitationRoutes(deps: InvitationDeps): FastifyPluginAsyncZod {
       },
     );
 
+    /** The organisation of an accept route, after the checks that both make. */
+    async function invitedTo(req: FastifyRequest, slug: string) {
+      requireAllowedOrigin(req, cfg);
+      if (!(await rateLimitHit(`redeem:ip:${addressBucket(clientIp(req))}`, 60, cfg.rateLimits.loginPerIpPerMin))) throw rateLimited(60);
+      const tenant = await findTenantBySlug(slug);
+      if (!tenant || tenant.status !== "active") throw invalidToken();
+      return tenant;
+    }
+
+    /** The open invitation of this token, locked. Its address has no account yet. */
+    async function openInvitation(db: PoolClient, tenantId: string, token: string): Promise<{ id: string; email: string; role: string }> {
+      const inv = (await db.query<{ id: string; email: string; role: string; expires_at: Date; accepted_at: Date | null }>(
+        `SELECT id, email, role, expires_at, accepted_at
+           FROM invitations
+          WHERE tenant_id = $1 AND token_hash = $2
+          FOR UPDATE`,
+        [tenantId, hashToken(token)],
+      )).rows.at(0);
+      if (!inv || inv.accepted_at !== null || inv.expires_at.getTime() <= clock().getTime()) throw invalidToken();
+      // The address may have become a user since the invitation was sent. That account is
+      // not touched, and above all its password is not replaced.
+      const existing = await db.query("SELECT 1 FROM users WHERE tenant_id = $1 AND email = $2", [tenantId, inv.email.toLowerCase()]);
+      if (existing.rowCount) throw new AlreadyMember(inv.id);
+      return inv;
+    }
+
+    const recordsAlreadyMember = (req: FastifyRequest): NonNullable<Parameters<typeof withTenant>[2]> => ({
+      // No email address is stored: the invitation id names it.
+      auditOnFailure: (err) => err instanceof AlreadyMember
+        ? {
+            action: "user.activated", resourceType: "invitation", resourceId: err.invitationId,
+            outcome: "failure", ip: clientIp(req), userAgent: clientUserAgent(req), metadata: { reason: "already_member" },
+          }
+        : null,
+      onAuditError: (event, err) => { auditWriteFailed(req.log, event.action, err); },
+    });
+
+    const passkeyFailure = (tenantId: string, invitationId: string, reason: "not_pending" | "attestation" | "bad_passkey" | "duplicate") =>
+      new AuditedFailure(mfaVerificationFailed(), tenantId, {
+        action: "mfa.passkey.register", resourceType: "invitation", resourceId: invitationId, outcome: "failure", metadata: { reason },
+      });
+
+    /** The passkey that the browser made for this invitation. Its challenge is used up, committed, before it is verified. */
+    async function invitedPasskey(req: FastifyRequest, tenantId: string, token: string, response: RegistrationResponseJSON) {
+      const { inv, asked } = await withTenant(tenantId, async (db) => {
+        const open = await openInvitation(db, tenantId, token);
+        return { inv: open, asked: await useUpInvitationChallenge(db, tenantId, open.id, clock()) };
+      }, recordsAlreadyMember(req));
+      if (!asked) throw passkeyFailure(tenantId, inv.id, "not_pending");
+      const verified = await verifyRegistration(cfg, response, asked.challenge);
+      if (typeof verified === "string") throw passkeyFailure(tenantId, inv.id, verified);
+      return { userId: asked.newUserId, verified };
+    }
+
+    /** An address that has an account already: recorded after the rollback, and said to whoever holds the invitation. */
+    const saysAlreadyMember = (err: unknown): never => { throw err instanceof AlreadyMember ? alreadyMember() : err; };
+
+    app.post(
+      "/t/:slug/invitations/accept/options",
+      { schema: { params: pathSlugParamsSchema, body: invitationTokenBodySchema } },
+      async (req, reply) => {
+        const tenant = await invitedTo(req, req.params.slug);
+        const options = await withTenant(tenant.id, async (db) => {
+          const inv = await openInvitation(db, tenant.id, req.body.token);
+          return invitationOptions(db, cfg, { tenantId: tenant.id, id: inv.id, email: inv.email, org: tenant.name }, clock());
+        }).catch(saysAlreadyMember);
+        return reply.status(200).send({ passkey_options: options });
+      },
+    );
+
     app.post(
       "/t/:slug/invitations/accept",
-      { schema: { params: pathSlugParamsSchema, body: verifyBodySchema } },
+      { schema: { params: pathSlugParamsSchema, body: acceptInvitationBodySchema } },
       async (req, reply) => {
-        requireAllowedOrigin(req, cfg);
-
+        const tenant = await invitedTo(req, req.params.slug);
         const ip = clientIp(req);
         const ua = clientUserAgent(req);
-        const ipKey = `redeem:ip:${addressBucket(ip)}`;
-        if (!(await rateLimitHit(ipKey, 60, cfg.rateLimits.loginPerIpPerMin))) {
-          throw rateLimited(60);
-        }
+        const { token, password, passkey, name } = req.body;
 
-        const tenant = await findTenantBySlug(req.params.slug);
-        if (!tenant || tenant.status !== "active") {
-          throw invalidToken();
-        }
+        const done = await settleFailures(req, deps, async () => {
+          const made = passkey ? await invitedPasskey(req, tenant.id, token, passkey) : null;
+          return withTenant(tenant.id, async (db) => {
+            const inv = await openInvitation(db, tenant.id, token);
 
-        const { token, password } = req.body;
-        const tokenHash = hashToken(token);
-
-        try {
-          await withTenant(tenant.id, async (db) => {
-            const invRes = await db.query<{
-              id: string;
-              email: string;
-              role: string;
-              expires_at: Date;
-              accepted_at: Date | null;
-            }>(
-              `SELECT id, email, role, expires_at, accepted_at
-                 FROM invitations
-                WHERE tenant_id = $1 AND token_hash = $2
-                FOR UPDATE`,
-              [tenant.id, tokenHash],
-            );
-            const inv = invRes.rows.at(0);
-            if (!inv || inv.accepted_at !== null || inv.expires_at.getTime() <= clock().getTime()) {
-              throw invalidToken();
+            let pwHash: string | null = null;
+            if (password !== undefined) {
+              const policyFailure = validatePasswordPolicy(password, { email: inv.email, slug: tenant.slug, orgName: tenant.name }, blocklist);
+              if (policyFailure) throw weakPassword(policyFailure);
+              pwHash = await hashPassword(password, cfg.argon2);
             }
 
-            // The address may have become a user since the invitation was sent. That account is
-            // not touched, and above all its password is not replaced.
-            const existing = await db.query(
-              "SELECT 1 FROM users WHERE tenant_id = $1 AND email = $2",
-              [tenant.id, inv.email.toLowerCase()],
-            );
-            if (existing.rowCount) {
-              throw new AlreadyMember(inv.id);
-            }
-
-            const policyFailure = validatePasswordPolicy(
-              password,
-              { email: inv.email, slug: tenant.slug, orgName: tenant.name },
-              blocklist,
-            );
-            if (policyFailure) {
-              throw weakPassword(policyFailure);
-            }
-
-            const pwHash = await hashPassword(password, cfg.argon2);
-            const userId = randomUUID();
-
+            const userId = made?.userId ?? randomUUID();
             const upd = await db.query(
               `UPDATE invitations
                   SET accepted_at = now()
                 WHERE id = $1 AND tenant_id = $2 AND accepted_at IS NULL`,
               [inv.id, tenant.id],
             );
-            if (upd.rowCount !== 1) {
-              throw invalidToken();
-            }
+            if (upd.rowCount !== 1) throw invalidToken();
 
             await db.query(
               `INSERT INTO users (id, tenant_id, email, email_verified_at, password_hash, role, status)
@@ -321,6 +354,17 @@ export function invitationRoutes(deps: InvitationDeps): FastifyPluginAsyncZod {
               throw isDuplicateUserEmail(err) ? new AlreadyMember(inv.id) : err;
             });
 
+            let recoveryCodes: string[] | null = null;
+            if (made) {
+              const user = { tenantId: tenant.id, userId };
+              const added = await storePasskey(db, user, name, made.verified);
+              if (!added) throw passkeyFailure(tenant.id, inv.id, "duplicate");
+              recoveryCodes = await replaceRecoveryCodes(db, user, cfg.keys);
+              await auditInTx(db, tenant.id, {
+                actorUserId: userId, action: "mfa.passkey.register", resourceType: "passkey", resourceId: added.id,
+                outcome: "success", ip, userAgent: ua, metadata: { first: true, via: "invitation" },
+              });
+            }
             await auditInTx(db, tenant.id, {
               actorUserId: userId,
               action: "user.activated",
@@ -329,23 +373,14 @@ export function invitationRoutes(deps: InvitationDeps): FastifyPluginAsyncZod {
               outcome: "success",
               ip,
               userAgent: ua,
+              ...(made ? { metadata: { method: "passkey" } } : {}),
             });
-          }, {
-            // Recorded after the rollback. No email address is stored: the invitation id names it.
-            auditOnFailure: (err) => err instanceof AlreadyMember
-              ? {
-                  action: "user.activated", resourceType: "invitation", resourceId: err.invitationId,
-                  outcome: "failure", ip, userAgent: ua, metadata: { reason: "already_member" },
-                }
-              : null,
-            onAuditError: (event, err) => { auditWriteFailed(req.log, event.action, err); },
-          });
-        } catch (err) {
-          if (err instanceof AlreadyMember) throw alreadyMember();
-          throw err;
-        }
+            return { email: inv.email, recoveryCodes };
+          }, recordsAlreadyMember(req));
+        }).catch(saysAlreadyMember);
 
-        return reply.status(200).send({ status: "accepted" });
+        if (done.recoveryCodes) notify(req.log, "passkey_added", () => mailer.sendPasskeyAdded(done.email, tenant.slug));
+        return reply.status(200).send({ status: "accepted", ...(done.recoveryCodes ? { recovery_codes: done.recoveryCodes } : {}) });
       },
     );
   };

@@ -23,6 +23,10 @@ export async function loadPolicy(db: PoolClient, tenantId: string, cfg: AppConfi
 }
 
 export type NewSession = { id: string; rawToken: string; scope: SessionScope; idleExpiresAt: Date; absoluteExpiresAt: Date };
+/** A new session as an answer shows it. */
+export const shownSession = (s: NewSession) => ({
+  scope: s.scope, idle_expires_at: s.idleExpiresAt.toISOString(), absolute_expires_at: s.absoluteExpiresAt.toISOString(),
+});
 
 export type CreateSessionInput = {
   tenantId: string;
@@ -166,14 +170,14 @@ export type RotatableSession = {
  * must then refuse the request. A session that has been ended never comes back as a new one.
  *
  * The new session keeps the old one's password-check time, unless `passwordVerifiedAt` says the
- * password has just been verified again. It keeps what the old one recorded about how it was signed
+ * password has just been verified again, or, with null, that there is none any more. It keeps what the old one recorded about how it was signed
  * in, and adds `used`, a second factor that this request has just checked.
  */
 export async function rotateSession(
   db: PoolClient, current: RotatableSession, cfg: AppConfig,
   next: {
     scope: SessionScope; mfaVerifiedAt: Date | null; ip: string | null; userAgent: string | null;
-    passwordVerifiedAt?: Date; used?: SecondFactor;
+    passwordVerifiedAt?: Date | null; used?: SecondFactor;
   },
 ): Promise<NewSession | null> {
   const policy = await loadPolicy(db, current.tenantId, cfg);
@@ -192,7 +196,7 @@ export async function rotateSession(
     tenantId: current.tenantId, userId: current.userId, policy, ...rest,
     authMethods: [...new Set([...methods, ...method])],
     passkeyIds: typeof used === "object" ? [...passkeyIds, used.passkeyId] : passkeyIds,
-    passwordVerifiedAt: passwordVerifiedAt ?? old.rows[0].password_verified_at,
+    passwordVerifiedAt: passwordVerifiedAt === undefined ? old.rows[0].password_verified_at : passwordVerifiedAt,
     rotatedFrom: { id: current.sessionId, authTime: current.authTime, absoluteExpiresAt: current.absoluteExpiresAt },
   });
 }

@@ -77,7 +77,8 @@ before(async () => {
       ...(product === STRICT ? ["--require-mfa"] : [])], cfg);
     await runAppCommand(["role", "add", "--app", product.key, "--role", "member"], cfg);
   }
-  ({ app: A, sent: sentA, origin: ORIGIN } = await serviceAt("localhost"));
+  // This file makes more authorizations in a minute, all from one address, than the default allows.
+  ({ app: A, sent: sentA, origin: ORIGIN } = await serviceAt("localhost", { RL_OIDC_AUTHORIZE_PER_IP_PER_MIN: "6000" }));
 });
 after(async () => {
   for (const s of servers) s.close();
@@ -778,16 +779,14 @@ test("a passkey sign-in that meets another request: one response signs in once, 
   const one = await start();
   let held = holdStatement(complete);
   let first = send(one);
-  await held.reachedBy(first);
-  try { wrongFactor(await send(one)); } finally { held.release(); }
+  try { await held.reachedBy(first); wrongFactor(await send(one)); } finally { held.release(); }
   assert.equal((await first).statusCode, 200);
 
   // A later use of the same passkey finishes first.
   const [slow, quick] = [await start(), await start()];
   held = holdStatement(complete);
   first = send(slow);
-  await held.reachedBy(first);
-  try { assert.equal((await send(quick)).statusCode, 200); } finally { held.release(); }
+  try { await held.reachedBy(first); assert.equal((await send(quick)).statusCode, 200); } finally { held.release(); }
   wrongFactor(await first);
   assert.deepEqual(await counts(org.tenantId, s.userId), { window: 1, row: 0, blocked: false }, "counted toward the window only");
 
@@ -800,8 +799,7 @@ test("a passkey sign-in that meets another request: one response signs in once, 
     const x = await start();
     held = holdStatement(complete);
     first = send(x);
-    await held.reachedBy(first);
-    try { await remove(); } finally { held.release(); }
+    try { await held.reachedBy(first); await remove(); } finally { held.release(); }
     wrongFactor(await first);
     assert.equal(must((await auditOf(org.tenantId)).findLast((e) => e.action === "auth.mfa.verify")).metadata.reason, reason);
   }
@@ -934,8 +932,7 @@ test("step-up that meets another request: a passkey that was disabled in between
   const made = await d.get(must((await stepUpOptions(s)).passkey_options));
   const held = holdStatement(/SELECT 1 FROM users .* FOR NO KEY UPDATE/);
   const waiting = stepUpWith(s, made);
-  await held.reachedBy(waiting);
-  try { await rows(org.tenantId, "UPDATE webauthn_credentials SET disabled_at = now() WHERE id = $1", [passkey.id]); } finally { held.release(); }
+  try { await held.reachedBy(waiting); await rows(org.tenantId, "UPDATE webauthn_credentials SET disabled_at = now() WHERE id = $1", [passkey.id]); } finally { held.release(); }
   wrongFactor(await waiting);
   expectError(await regenerate(s), 403, "step_up_required");
   assert.equal(countAudit(await auditOf(org.tenantId), "auth.step_up", "failure", "overtaken"), 1);
@@ -1486,6 +1483,271 @@ test("20. refused passkeys without a password lock the account for a while, and 
   notSignedIn(x, await x.finish(await d.get(await x.options())));
   assert.equal((await reasonsOf(org.tenantId)).at(-1), "password_reset_required");
   await d.close();
+});
+
+// ---------- accounts without a password (contract section 5) ----------
+
+const removePassword = (s: Signed, csrf = true): Promise<Res> =>
+  A.inject({ method: "DELETE", url: "/me/password", headers: csrf ? sess(s, false) : { cookie: `sid=${s.cookie}`, origin: ORIGIN } });
+/** The token of the last link of this kind sent to an address. */
+const linkTo = (to: string, kind: string): string => must(must(sentA.findLast((m) => m.kind === kind && m.to === to)).token);
+async function resetLink(org: Org): Promise<string> {
+  const res = await A.inject({ method: "POST", url: `/t/${org.slug}/auth/password/forgot`, headers: json, payload: { email: org.ownerEmail } });
+  assert.equal(res.statusCode, 202, res.body);
+  await A.backgroundIdle();
+  return linkTo(org.ownerEmail, "password_reset");
+}
+const reset = (org: Org, token: string, password: string): Promise<Res> =>
+  A.inject({ method: "POST", url: `/t/${org.slug}/auth/password/reset`, headers: json, payload: { token, password } });
+
+test("23. removing the password needs a passkey that works and a fresh step-up; then no password signs in, and the other sessions have ended", async () => {
+  // An app alone is not enough: nothing would be left to sign in with.
+  const app = await orgWithEnrolledOwner(A, sentA, "pk-remove-app");
+  advance(301);
+  expectError(await removePassword(app.owner.session), 409, "passkey_required");
+  assert.equal(countAudit(await auditOf(app.org.tenantId), "auth.password.remove", "failure", "passkey_required"), 1);
+
+  const { org, s, passkey, d } = await passkeyOwner("pk-remove");
+  await giveProduct(org);
+  const disabled = (at: string) => rows(org.tenantId, `UPDATE webauthn_credentials SET disabled_at = ${at} WHERE id = $1`, [passkey.id]);
+  await disabled("now()");
+  expectError(await removePassword(s), 409, "passkey_required");
+  await disabled("NULL");
+  expectError(await removePassword(s, false), 403, "csrf_failed");
+  advance(301);
+  expectError(await removePassword(s), 403, "step_up_required");
+  assert.equal((await list(s)).password_set, true);
+  assert.deepEqual(must((await auditOf(org.tenantId)).findLast((e) => e.action === "auth.step_up.required")).metadata, { action: "auth.password.remove" });
+
+  // What is open when it goes: another session with a product, a link, a sign-in half done.
+  await toSignIn(d, { scope: "openid offline_access", prompt: "consent" });
+  await passkeyOnPage(d, org);
+  await press(d, "Continue");
+  const tokens = await tokensAtProduct(d);
+  const link = await resetLink(org);
+  const half = await ownerPassword(org);
+  await d.page.goto(`${ORIGIN}/healthz`);
+  assert.equal((await stepUpWith(s, await d.get(must((await stepUpOptions(s)).passkey_options)))).statusCode, 200);
+  const before = await sessionRow(org.tenantId, s.sessionId);
+
+  const res = await removePassword(s);
+  assert.equal(res.statusCode, 200, res.body);
+  const { status, session } = res.json<{ status: string } & Pick<SessionAnswer, "session">>();
+  assert.deepEqual([status, session.scope, session.absolute_expires_at], ["password_removed", "full", before.absolute_expires_at.toISOString()]);
+  const next = await whoAmI(A, must(cookieFrom(res.headers["set-cookie"], "sid")));
+  const after = await sessionRow(org.tenantId, next.sessionId);
+  for (const kept of ["auth_methods", "passkey_ids", "mfa_verified_at", "auth_time", "absolute_expires_at"] as const) assert.deepEqual(after[kept], before[kept], kept);
+  const [{ password }] = await rows<{ password: Date | null }>(org.tenantId, "SELECT password_verified_at AS password FROM sessions WHERE id = $1", [next.sessionId]);
+  assert.equal(password, null);
+  assert.equal((await userRow(org.tenantId, s.userId)).password_hash, null);
+  assert.deepEqual([(await list(next)).password_set, (await list(next)).passkeys.length], [false, 1]);
+  await A.backgroundIdle();
+  assert.equal(mailsTo(org.ownerEmail, "password_removed"), 1);
+
+  assert.equal(await isAlive(A, s.cookie), false);
+  const others = await rows<{ revoked_reason: string }>(org.tenantId, "SELECT revoked_reason FROM sessions WHERE user_id = $1 AND revoked_reason = 'password_removed'", [s.userId]);
+  assert.equal((await refresh(tokens.refresh_token)).json<OAuthError>().error, "invalid_grant");
+  assert.deepEqual(must((await auditOf(org.tenantId)).findLast((e) => e.action === "auth.password.remove")).metadata, { sessions_revoked: others.length });
+  assert.ok(others.length >= 1);
+  expectError(await reset(org, link, "A-New-Password-42!"), 400, "invalid_token");
+  wrongFactor(await askChoices(org.slug, half));
+
+  // The password signs in nowhere, with the answer of a wrong one.
+  const refused = await login(A, org.slug, org.ownerEmail, org.ownerPassword);
+  const wrong = await login(A, org.slug, org.ownerEmail, "not-the-password-at-all");
+  assert.deepEqual([refused.statusCode, refused.body], [401, wrong.body]);
+  await d.context.clearCookies();
+  await toSignIn(d);
+  assert.equal((await passwordOnPage(d, org)).status, 401);
+  assert.equal(await d.page.getByText("The organisation, email or password is not right.").count(), 1);
+  expectError(await removePassword(next), 409, "password_not_set");
+  // The passkey does.
+  await passkeyOnPage(d, org);
+  await press(d, "Continue");
+  assert.deepEqual((await readIdToken(A, ORIGIN, (await tokensAtProduct(d)).id_token)).claims.amr, ["hwk", "user", "mfa"]);
+  await d.close();
+});
+
+test("24. a reset link gives an account without a password one, and its next sign-in still needs the passkey or a recovery code", async () => {
+  const { org, s, codes, d } = await passkeyOwner("pk-reset");
+  await giveProduct(org);
+  assert.equal((await removePassword(s)).statusCode, 200);
+  const password = "A-New-Password-42!";
+  seen.passwords.add(password);
+  assert.equal((await reset(org, await resetLink(org), password)).statusCode, 200);
+  const ch = await passwordStep(A, org.slug, org.ownerEmail, password); // no session yet
+  assert.equal((await verify(A, org.slug, ch, { passkey: await d.get(await signOptions(org.slug, ch)) })).statusCode, 200);
+  assert.equal((await verify(A, org.slug, await passwordStep(A, org.slug, org.ownerEmail, password), { recovery_code: codes[0] })).statusCode, 200);
+  await signedInAlone(org, d);
+  await d.close();
+});
+
+test("removing the password when the session ends in between: nothing is changed", async () => {
+  const { org, s, d } = await passkeyOwner("pk-remove-overlap");
+  const held = holdStatement(/SET revoked_at = now\(\), revoked_reason = 'rotated'/);
+  const waiting = removePassword(s);
+  try {
+    await held.reachedBy(waiting);
+    assert.equal((await A.inject({ method: "POST", url: "/auth/logout", headers: sess(s, false) })).statusCode, 204);
+  } finally { held.release(); }
+  expectError(await waiting, 401, "unauthenticated");
+  await ownerPassword(org);
+  assert.equal(mailsTo(org.ownerEmail, "password_removed"), 0);
+  await d.close();
+});
+
+/** Invites an address, and gives the token of the emailed link. */
+async function invite(s: Signed, email: string, role = "member"): Promise<string> {
+  const res = await A.inject({ method: "POST", url: "/invitations", headers: sess(s), payload: { email, role } });
+  assert.equal(res.statusCode, 201, res.body);
+  await A.backgroundIdle();
+  return linkTo(email, "invite");
+}
+const askAccept = (slug: string, token: string, app = A, headers: Record<string, string> = json): Promise<Res> =>
+  app.inject({ method: "POST", url: `/t/${slug}/invitations/accept/options`, headers, payload: { token } });
+const acceptOptions = async (slug: string, token: string): Promise<Options["passkey_options"]> => {
+  const res = await askAccept(slug, token);
+  assert.equal(res.statusCode, 200, res.body);
+  return res.json<Options>().passkey_options;
+};
+const accept = (slug: string, body: Json): Promise<Res> => A.inject({ method: "POST", url: `/t/${slug}/invitations/accept`, headers: json, payload: body });
+
+test("25. an invitation completed with a passkey: no password, one passkey, 10 recovery codes, and a sign-in with the passkey alone", async () => {
+  const { org, owner: o } = await orgWithEnrolledOwner(A, sentA, "pk-invite");
+  const email = "new@pk-invite.test";
+  const token = await invite(o.session, email, "auditor");
+  const d = await device();
+  const options = await acceptOptions(org.slug, token);
+  const { challenge, user, ...rest } = options;
+  assert.equal(Buffer.from(challenge, "base64url").length, 32);
+  assert.deepEqual([user.name, Buffer.from(String(user.id), "base64url").length], [email, 16]);
+  assert.deepEqual({ ...await optionsOf(o.session), challenge, user, excludeCredentials: [] }, { ...rest, challenge, user }, "as for a person who adds one");
+  const res = await accept(org.slug, { token, passkey: await d.create(options), name: "My phone" });
+  assert.equal(res.statusCode, 200, res.body);
+  const { status, recovery_codes: codes, ...nothing } = res.json<{ status: string } & RecoveryCodes>();
+  assert.deepEqual([status, codes.length, new Set(codes).size, nothing, res.headers["set-cookie"]], ["accepted", 10, 10, {}, undefined]);
+
+  const [account] = await rows<{ id: string; role: string; status: string; password: boolean; verified: boolean }>(org.tenantId,
+    "SELECT id, role, status, password_hash IS NOT NULL AS password, email_verified_at IS NOT NULL AS verified FROM users WHERE tenant_id = $1 AND email = $2", [org.tenantId, email]);
+  assert.deepEqual(account, { id: account.id, role: "auditor", status: "active", password: false, verified: true });
+  assert.deepEqual(uuidBytes(account.id), Buffer.from(String(user.id), "base64url"), "the id the passkey was made for");
+  const kept = await stored(org.tenantId, account.id);
+  assert.deepEqual(kept.map((p) => [p.name, p.user_verified, p.disabled_at]), [["My phone", true, null]]);
+  const events = (await auditOf(org.tenantId)).filter((e) => e.actor_user_id === account.id);
+  assert.deepEqual(events.map((e) => [e.action, e.resource_type, e.resource_id, e.outcome, e.metadata]), [
+    ["mfa.passkey.register", "passkey", kept[0].id, "success", { first: true, via: "invitation" }],
+    ["user.activated", "user", account.id, "success", { method: "passkey" }],
+  ]);
+  await A.backgroundIdle();
+  assert.equal(mailsTo(email, "passkey_added"), 1);
+
+  // The link is used up, and there is no password to sign in with.
+  expectError(await askAccept(org.slug, token), 400, "invalid_token");
+  expectError(await accept(org.slug, { token, password: ALT_PW }), 400, "invalid_token");
+  expectError(await login(A, org.slug, email, ALT_PW), 401, "invalid_credentials");
+  await giveProduct(org);
+  await rows(org.tenantId, "INSERT INTO user_application_roles (tenant_id, user_id, application_id, role_key) SELECT $1, $2, id, 'member' FROM applications WHERE key = $3",
+    [org.tenantId, account.id, PRODUCT.key]);
+  await toSignIn(d);
+  await passkeyOnPage(d, org);
+  await press(d, "Continue");
+  assert.equal((await readIdToken(A, ORIGIN, (await tokensAtProduct(d)).id_token)).claims.sub, account.id);
+  await d.close();
+});
+
+test("an invitation's passkey that is refused leaves the invitation as it was; one that cannot be used gets no options", async () => {
+  const { org, owner: o } = await orgWithEnrolledOwner(A, sentA, "pk-invite-no");
+  const other = await createOrg(A, sentA, { slug: "pk-invite-other", mfaRequired: false });
+  const d = await device();
+  const email = "guest@pk-invite-no.test";
+  const token = await invite(o.session, email);
+  const second = await invite(o.session, "second@pk-invite-no.test");
+  // The virtual authenticator has room for three passkeys that are kept on it.
+  const refused = async (passkey: Json) => {
+    expectError(await accept(org.slug, { token, passkey }), 401, "mfa_verification_failed");
+    await d.cdp.send("WebAuthn.clearCredentials", { authenticatorId: d.authenticatorId });
+  };
+
+  // Never asked; another invitation's; older than five minutes; replaced by a newer one; used once.
+  await refused(await d.create(await acceptOptions(org.slug, second)));
+  const late = await d.create(await acceptOptions(org.slug, token));
+  advance(301);
+  await refused(late);
+  const old = await d.create(await acceptOptions(org.slug, token));
+  const newer = await d.create(await acceptOptions(org.slug, token));
+  await refused(old);
+  await refused(newer);
+  // Without user verification, and with an attestation.
+  const plain = await device({ transport: "usb", hasUserVerification: false, isUserVerified: false });
+  await refused(await plain.create({ ...await acceptOptions(org.slug, token), authenticatorSelection: { residentKey: "discouraged", userVerification: "discouraged" } }));
+  await plain.close();
+  await refused(await d.create({ ...await acceptOptions(org.slug, token), attestation: "direct" }));
+  // A credential id that the organisation has already.
+  const twin = await d.create(await acceptOptions(org.slug, token));
+  await fill(org.tenantId, o.userId, 1, Buffer.from(twin.rawId, "base64url"));
+  await refused(twin);
+  const failures = (await auditOf(org.tenantId)).filter((e) => e.action === "mfa.passkey.register");
+  assert.deepEqual(failures.map((e) => e.metadata.reason), ["not_pending", "not_pending", "bad_passkey", "not_pending", "bad_passkey", "attestation", "duplicate"]);
+  const [{ id }] = await rows<{ id: string }>(org.tenantId, "SELECT id FROM invitations WHERE tenant_id = $1 AND email = $2", [org.tenantId, email]);
+  for (const e of failures) assert.deepEqual([e.actor_user_id, e.resource_type, e.resource_id, e.outcome], [null, "invitation", id, "failure"]);
+
+  // The request's form.
+  const passkey = await d.create(await acceptOptions(org.slug, token));
+  for (const body of [{ token }, { token, passkey, password: ALT_PW }, { token, passkey: { ...passkey, response: {} } }, { token, passkey, name: "x".repeat(65) }]) {
+    expectError(await accept(org.slug, body), 400, "invalid_request");
+  }
+  // No invitation to answer: a made-up token, another organisation's page, a suspended organisation, an expired link, a new account.
+  expectError(await askAccept(org.slug, "no-such-token"), 400, "invalid_token");
+  expectError(await accept(org.slug, { token: "no-such-token", passkey }), 400, "invalid_token");
+  expectError(await askAccept(other.slug, token), 400, "invalid_token");
+  expectError(await askAccept(org.slug, token, A, { ...json, origin: "https://elsewhere.example" }), 403, "csrf_failed");
+  const suspend = (status: string) => pool.query("UPDATE tenants SET status = $1 WHERE id = $2", [status, org.tenantId]);
+  await suspend("suspended");
+  expectError(await askAccept(org.slug, token), 400, "invalid_token");
+  await suspend("active");
+  await rows(org.tenantId, "UPDATE invitations SET expires_at = $2 WHERE id = $1", [id, clock()]);
+  expectError(await askAccept(org.slug, token), 400, "invalid_token");
+  await rows(org.tenantId, "UPDATE invitations SET expires_at = $2 WHERE id = $1", [id, new Date(clock().getTime() + 3_600_000)]);
+  const strict = (await makeApp(shared, { APP_ORIGIN: ORIGIN, RL_LOGIN_PER_IP_PER_MIN: "1" })).app;
+  await owner.query("DELETE FROM rate_limits WHERE bucket_key LIKE 'redeem:ip:%'");
+  assert.equal((await askAccept(org.slug, token, strict)).statusCode, 200);
+  expectError(await askAccept(org.slug, token, strict), 429, "rate_limited");
+  await owner.query("DELETE FROM rate_limits WHERE bucket_key LIKE 'redeem:ip:%'");
+
+  // The same invitation still works, with a passkey.
+  const last = await d.create(await acceptOptions(org.slug, token));
+  const done = await accept(org.slug, { token, passkey: last });
+  assert.equal(done.statusCode, 200, done.body);
+  await rows(org.tenantId, "UPDATE invitations SET accepted_at = NULL WHERE id = $1", [id]);
+  expectError(await askAccept(org.slug, token), 409, "already_member");
+  expectError(await accept(org.slug, { token, passkey: last }), 409, "already_member");
+  assert.equal(countAudit(await auditOf(org.tenantId), "user.activated", "failure", "already_member"), 1, "asking for options is not recorded");
+  await d.close();
+});
+
+test("an invitation that meets another request: it is accepted once, and an address that got an account in between keeps it", async () => {
+  const { org, owner: o } = await orgWithEnrolledOwner(A, sentA, "pk-invite-overlap");
+  const locked = /FROM invitations[^]*FOR UPDATE/;
+  for (const [n, [between, status, code]] of ([
+    [(token: string) => accept(org.slug, { token, password: ALT_PW }), 400, "invalid_token"],
+    [(_token: string, email: string) => rows(org.tenantId, "INSERT INTO users (tenant_id, email, role, status) VALUES ($1, $2, 'member', 'active')", [org.tenantId, email]), 409, "already_member"],
+  ] as const).entries()) {
+    const email = `both-${String(n)}@pk-invite-overlap.test`;
+    const token = await invite(o.session, email);
+    const d = await device();
+    const passkey = await d.create(await acceptOptions(org.slug, token));
+    const held = holdStatement(locked);
+    const waiting = accept(org.slug, { token, passkey });
+    try { await held.reachedBy(waiting); await between(token, email); } finally { held.release(); }
+    expectError(await waiting, status, code);
+    assert.equal(countAudit(await auditOf(org.tenantId), "user.activated", "failure", "already_member"), n);
+    const users = await rows<{ id: string }>(org.tenantId, "SELECT id FROM users WHERE tenant_id = $1 AND email = $2", [org.tenantId, email]);
+    assert.equal(users.length, 1);
+    assert.equal((await stored(org.tenantId, users[0].id)).length, 0);
+    await A.backgroundIdle();
+    assert.equal(mailsTo(email, "passkey_added"), 0);
+    await d.close();
+  }
 });
 
 test("29, 30. every stage 4a route succeeded and is in the scanned log; nothing secret and nothing of a passkey is in the log, the audit trail or an email", async () => {

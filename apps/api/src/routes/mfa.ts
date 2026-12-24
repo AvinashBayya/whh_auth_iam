@@ -2,7 +2,7 @@
 // Contract: docs/api/stage-2-contract.md sections 3 and 5.
 import type { FastifyPluginAsyncZod } from "fastify-type-provider-zod";
 import type { AppConfig } from "../../../../packages/core/src/config.ts";
-import { endSecondFactorOfSessions, endSessionsThatUsed, loadPolicy } from "../db/sessions.ts";
+import { endSecondFactorOfSessions, endSessionsThatUsed, loadPolicy, shownSession } from "../db/sessions.ts";
 import { auditInTx } from "../db/tenant-db.ts";
 import { confirmTotpEnrollment, startTotpEnrollment } from "../flows/enroll.ts";
 import { notify, type FullMailer } from "../email/mailer.ts";
@@ -67,11 +67,7 @@ export function mfaRoutes(deps: MfaDeps): FastifyPluginAsyncZod {
       return reply.status(200).send({
         status: "enrolled",
         ...(done.recoveryCodes ? { recovery_codes: done.recoveryCodes } : {}),
-        session: {
-          scope: done.session.scope,
-          idle_expires_at: done.session.idleExpiresAt.toISOString(),
-          absolute_expires_at: done.session.absoluteExpiresAt.toISOString(),
-        },
+        session: shownSession(done.session),
       });
     });
 

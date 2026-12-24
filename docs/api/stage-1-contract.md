@@ -385,6 +385,9 @@ email and role, the password hash, `email_verified_at` and status `active`. No s
 An invitation is valid for 7 days. Its expiry is judged by the service's clock, when it is
 created, listed, counted against the quota and accepted.
 
+Since stage 4a a passkey can take the password's place (`docs/api/stage-4a-contract.md` section
+5.3); with a password the route is unchanged.
+
 If the invited address already has an account in the organisation (it became a user after the
 invitation was sent): `409 already_member`. The existing account is not changed, the password in
 the request is not stored, and the invitation stays as it was.

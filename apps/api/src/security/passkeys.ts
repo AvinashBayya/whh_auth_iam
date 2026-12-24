@@ -1,7 +1,7 @@
 // Passkeys (WebAuthn): the only file that calls the WebAuthn library, @simplewebauthn/server, which
 // makes the options and verifies every response (docs/api/stage-4a-contract.md section 2.2). This
 // file decides the parameters and keeps the challenges and the passkeys in the database.
-import { randomBytes } from "node:crypto";
+import { randomBytes, randomUUID } from "node:crypto";
 import type { PoolClient } from "pg";
 import {
   generateAuthenticationOptions, generateRegistrationOptions, verifyAuthenticationResponse, verifyRegistrationResponse,
@@ -30,37 +30,50 @@ const named = (c: Named) => ({ id: c.credential_id.toString("base64url"), ...(c.
 // ---------- challenges (section 2.6) ----------
 
 /** The column that ties a challenge of each purpose to what the browser already proves. */
-const TIED_BY = { register: "session_id", step_up: "session_id", second_factor: "login_challenge_id", passwordless: "interaction_hash" } as const;
+const TIED_BY = { register: "session_id", step_up: "session_id", second_factor: "login_challenge_id", passwordless: "interaction_hash", invitation: "invitation_id" } as const;
 type Purpose = keyof typeof TIED_BY;
+
+async function useUp(db: PoolClient, tenantId: string, purpose: Purpose, tiedTo: string | Buffer, now: Date) {
+  return (await db.query<{ challenge: Buffer; new_user_id: string | null }>(
+    `UPDATE webauthn_challenges SET used_at = $4
+      WHERE tenant_id = $1 AND purpose = $2 AND ${TIED_BY[purpose]} = $3 AND used_at IS NULL AND expires_at > $4
+     RETURNING challenge, new_user_id`,
+    [tenantId, purpose, tiedTo, now],
+  )).rows.at(0);
+}
 
 /**
  * Use up the live challenge of this purpose, whatever comes of the response: a challenge is good
  * for one verification. Run it in a transaction of its own that commits before the response is
  * verified. Null when there is none: used, expired or never made.
  */
-export async function useUpChallenge(db: PoolClient, tenantId: string, purpose: Purpose, tiedTo: string | Buffer, now: Date): Promise<Buffer | null> {
-  const r = await db.query<{ challenge: Buffer }>(
-    `UPDATE webauthn_challenges SET used_at = $4
-      WHERE tenant_id = $1 AND purpose = $2 AND ${TIED_BY[purpose]} = $3 AND used_at IS NULL AND expires_at > $4
-     RETURNING challenge`,
-    [tenantId, purpose, tiedTo, now],
-  );
-  return r.rows.at(0)?.challenge ?? null;
+export async function useUpChallenge(
+  db: PoolClient, tenantId: string, purpose: Exclude<Purpose, "invitation">, tiedTo: string | Buffer, now: Date,
+): Promise<Buffer | null> {
+  return (await useUp(db, tenantId, purpose, tiedTo, now))?.challenge ?? null;
+}
+
+/** The same for an invitation, with the id that the new account's passkey was made for. */
+export async function useUpInvitationChallenge(
+  db: PoolClient, tenantId: string, invitationId: string, now: Date,
+): Promise<{ challenge: Buffer; newUserId: string } | null> {
+  const used = await useUp(db, tenantId, "invitation", invitationId, now);
+  return used?.new_user_id ? { challenge: used.challenge, newUserId: used.new_user_id } : null;
 }
 
 /**
  * A new challenge. It replaces an earlier one of the same purpose that is tied to the same thing.
- * No user while nobody knows who is signing in.
+ * No user while nobody knows who is signing in, or the account does not exist yet.
  */
 async function newChallenge(
-  db: PoolClient, owner: { tenantId: string; userId: string | null }, purpose: Purpose, tiedTo: string | Buffer, now: Date,
+  db: PoolClient, owner: { tenantId: string; userId: string | null; newUserId?: string }, purpose: Purpose, tiedTo: string | Buffer, now: Date,
 ): Promise<{ challenge: Buffer; expiresAt: Date }> {
-  await useUpChallenge(db, owner.tenantId, purpose, tiedTo, now);
+  await useUp(db, owner.tenantId, purpose, tiedTo, now);
   const challenge = randomBytes(32);
   const expiresAt = new Date(now.getTime() + CHALLENGE_TTL_SECONDS * 1000);
   await db.query(
-    `INSERT INTO webauthn_challenges (tenant_id, purpose, challenge, user_id, ${TIED_BY[purpose]}, expires_at) VALUES ($1, $2, $3, $4, $5, $6)`,
-    [owner.tenantId, purpose, challenge, owner.userId, tiedTo, expiresAt],
+    `INSERT INTO webauthn_challenges (tenant_id, purpose, challenge, user_id, new_user_id, ${TIED_BY[purpose]}, expires_at) VALUES ($1, $2, $3, $4, $5, $6, $7)`,
+    [owner.tenantId, purpose, challenge, owner.userId, owner.newUserId ?? null, tiedTo, expiresAt],
   );
   return { challenge, expiresAt };
 }
@@ -73,6 +86,18 @@ export async function countPasskeys(db: PoolClient, owner: Owner): Promise<numbe
   return r.rows[0].n;
 }
 
+/** The browser's creation options for a new passkey of `user`, who has the passkeys `has`. */
+const creationOptions = (
+  cfg: AppConfig, challenge: Buffer, user: { id: string; email: string; org: string }, has: Named[],
+): Promise<PublicKeyCredentialCreationOptionsJSON> =>
+  generateRegistrationOptions({
+    rpName: user.org, rpID: relyingParty(cfg).id,
+    userID: new Uint8Array(Buffer.from(user.id.replaceAll("-", ""), "hex")), userName: user.email, userDisplayName: `${user.email} (${user.org})`,
+    challenge: new Uint8Array(challenge), timeout: TIMEOUT_MS, attestationType: "none", supportedAlgorithmIDs: ALGORITHMS,
+    authenticatorSelection: { residentKey: "required", userVerification: "required" },
+    excludeCredentials: has.map(named),
+  });
+
 /** The browser's creation options, with a new `register` challenge for this session. */
 export async function registrationOptions(
   db: PoolClient, cfg: AppConfig, owner: Owner & { sessionId: string }, now: Date,
@@ -84,14 +109,16 @@ export async function registrationOptions(
   const has = (await db.query<Named>(
     "SELECT credential_id, transports FROM webauthn_credentials WHERE tenant_id = $1 AND user_id = $2 ORDER BY created_at, id", p)).rows;
   const { challenge, expiresAt } = await newChallenge(db, owner, "register", owner.sessionId, now);
-  const options = await generateRegistrationOptions({
-    rpName: who.org, rpID: relyingParty(cfg).id,
-    userID: new Uint8Array(Buffer.from(owner.userId.replaceAll("-", ""), "hex")), userName: who.email, userDisplayName: `${who.email} (${who.org})`,
-    challenge: new Uint8Array(challenge), timeout: TIMEOUT_MS, attestationType: "none", supportedAlgorithmIDs: ALGORITHMS,
-    authenticatorSelection: { residentKey: "required", userVerification: "required" },
-    excludeCredentials: has.map(named),
-  });
-  return { options, expiresAt };
+  return { options: await creationOptions(cfg, challenge, { id: owner.userId, ...who }, has), expiresAt };
+}
+
+/** The same for the account that an invitation will make: its id is chosen here, and kept with the challenge. */
+export async function invitationOptions(
+  db: PoolClient, cfg: AppConfig, inv: { tenantId: string; id: string; email: string; org: string }, now: Date,
+): Promise<PublicKeyCredentialCreationOptionsJSON> {
+  const newUserId = randomUUID();
+  const { challenge } = await newChallenge(db, { tenantId: inv.tenantId, userId: null, newUserId }, "invitation", inv.id, now);
+  return creationOptions(cfg, challenge, { id: newUserId, email: inv.email, org: inv.org }, []);
 }
 
 /** What a verified registration says, as it is stored. */
@@ -228,6 +255,12 @@ export async function recordPasskeyUse(db: PoolClient, owner: Owner, use: Passke
     [owner.tenantId, owner.userId, use.passkeyId, use.storedCount, use.newCount, use.backupState, now],
   );
   return r.rowCount === 1;
+}
+
+/** Can this user sign in with a passkey: do they have one that is not disabled? */
+export async function hasUsablePasskey(db: PoolClient, owner: Owner): Promise<boolean> {
+  return (await db.query(
+    "SELECT 1 FROM webauthn_credentials WHERE tenant_id = $1 AND user_id = $2 AND disabled_at IS NULL LIMIT 1", [owner.tenantId, owner.userId])).rowCount === 1;
 }
 
 // ---------- the list ----------

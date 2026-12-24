@@ -132,7 +132,8 @@ Verification:
   the user's row lock.
 - **Removing** any factor needs fresh step-up. Removing the last one is refused while the
   organisation's policy requires MFA (`403 mfa_required_by_policy`). An account with no password
-  keeps at least one passkey (`409 passkey_required`). An administrator's MFA reset and the owner
+  keeps at least one passkey that is not disabled (`409 passkey_required`): a disabled one signs
+  nobody in (decision 135). An administrator's MFA reset and the owner
   recovery remove every kind (section 7).
 
 ### 2.4 What a session records (audit B-2)
@@ -290,7 +291,7 @@ JSON codes:
 | HTTP | code | Meaning |
 |---|---|---|
 | 409 | `passkey_limit` | The user already has 10 passkeys |
-| 409 | `passkey_required` | Removing the password of an account with no passkey, or the last passkey of an account with no password |
+| 409 | `passkey_required` | Removing the password of an account with no passkey that works, or the last one that works of an account with no password |
 | 409 | `password_not_set` | Removing the password of an account that has none |
 
 Existing codes with new uses: `401 mfa_verification_failed` (any refused passkey response,
@@ -499,8 +500,8 @@ Authenticated. Scope `full`. Fresh step-up.
 
 Order of checks, under the user's row lock, as `DELETE /me/mfa`: the passkey is the caller's
 (`404 not_found`); if it is the last second factor and the policy requires MFA,
-`403 mfa_required_by_policy`; if it is the last passkey and the account has no password,
-`409 passkey_required`; fresh step-up (`403 step_up_required`).
+`403 mfa_required_by_policy`; if the account has no password and no other passkey that is not
+disabled, `409 passkey_required`; fresh step-up (`403 step_up_required`).
 
 Response `204`. Effects, in one transaction: the passkey and its open challenges are deleted;
 sessions as section 2.4; the recovery codes, if it was the last factor (section 2.8). Then the
@@ -630,7 +631,8 @@ unchanged); `auth.step_up` (failure, with the reasons added in section 8); `mfa.
 Authenticated. Scope `full`. Fresh step-up. No body.
 
 Order of checks, under the user's row lock: the account has a password (`409 password_not_set`);
-it has at least one passkey (`409 passkey_required`); fresh step-up (`403 step_up_required`).
+it has at least one passkey that is not disabled (`409 passkey_required`); fresh step-up
+(`403 step_up_required`).
 
 Response `200`, with `Set-Cookie` for the new session:
 
@@ -713,7 +715,8 @@ Errors added: `401 mfa_verification_failed`.
 
 Audit: `user.activated` (success, `metadata.method` `passkey`; the password case unchanged);
 `mfa.passkey.register` (success, `metadata.via` `invitation`, `metadata.first` true);
-`mfa.passkey.register` (failure, the reasons of section 3).
+`mfa.passkey.register` (failure, resource the invitation, since there is no user yet;
+`not_pending`, `bad_passkey`, `attestation` or `duplicate`, as in section 3).
 
 Signup of a new organisation (`POST /signup`) still requires a password. Unchanged.
 
@@ -872,7 +875,7 @@ Added. Names may be added, never renamed or reused (stage 3 section 9).
 | Action | Chains | Outcomes | Resource | Metadata and reasons | The brief's event |
 |---|---|---|---|---|---|
 | `mfa.passkey.start` | organisation | success, failure | user | success: `first`; failure: `limit` | registration started |
-| `mfa.passkey.register` | organisation | success, failure | passkey (success), user (failure) | success: `first`, `via` (`account` or `invitation`); failure: `not_pending`, `bad_passkey`, `attestation`, `duplicate`, `limit` | registered, failed |
+| `mfa.passkey.register` | organisation | success, failure | passkey (success), user or invitation (failure) | success: `first`, `via` (`account` or `invitation`); failure: `not_pending`, `bad_passkey`, `attestation`, `duplicate`, `limit` | registered, failed |
 | `auth.passkey.login` | organisation, log | success, failure | session (success), user or organisation (failure) | success: `passkey`; failure: `challenge_dead`, `unknown_passkey`, `not_active`, `disabled_passkey`, `bad_passkey`, `sign_count`, `locked`, `password_reset_required`, `overtaken` | passkey sign-in succeeded, failed |
 | `mfa.passkey.disable` | organisation | failure | passkey | `reason` `sign_count`, `stored_count`, `received_count`, `via` (`second_factor`, `passwordless`, `step_up`), `sessions_ended` | credential disabled for a sign-count problem |
 | `mfa.passkey.rename` | organisation | success | passkey | — | passkey renamed |
@@ -1152,4 +1155,8 @@ Each is also recorded in `docs/DECISIONS.md` (126 to 130).
 - **P-4.** A passkey with a self attestation is refused (section 2.2). Proposal: if a real device
   is refused with reason `attestation`, accept the format `packed` when it holds no certificate: it
   is verified with the passkey's own key, and nothing is fetched.
+- **P-5.** A password that is blocked (ten wrong second factors, stage 2) can be removed on a live
+  session, and the block stays: a passkey alone is refused too, until a reset link gives the
+  account a password again (sections 2.7, 5.1). Nobody is locked out for good. Proposal: removing
+  the password lifts the block, since the password it was about is gone.
 - A browser without the WebAuthn JSON functions cannot use passkeys on the pages (section 2.9).

@@ -3,6 +3,7 @@
 // 5, docs/api/stage-4a-contract.md section 4.
 import type { FastifyPluginAsyncZod } from "fastify-type-provider-zod";
 import type { AppConfig } from "../../../../packages/core/src/config.ts";
+import { shownSession } from "../db/sessions.ts";
 import type { FullMailer } from "../email/mailer.ts";
 import { limitSecondFactorByAddress, secondFactorLogin, secondFactorOptions } from "../flows/mfa-login.ts";
 import { stepUp, stepUpOptions } from "../flows/step-up.ts";
@@ -30,11 +31,7 @@ export function mfaAuthRoutes(deps: MfaAuthDeps): FastifyPluginAsyncZod {
         ]);
         return reply.status(200).send({
           status: "authenticated",
-          session: {
-            scope: done.session.scope,
-            idle_expires_at: done.session.idleExpiresAt.toISOString(),
-            absolute_expires_at: done.session.absoluteExpiresAt.toISOString(),
-          },
+          session: shownSession(done.session),
           ...(done.remaining !== null ? { recovery_codes_remaining: done.remaining } : {}),
         });
       },

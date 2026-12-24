@@ -1,5 +1,5 @@
-// Forgotten password, password reset, password change.
-// Contract: docs/api/stage-2-contract.md section 6.
+// Forgotten password, password reset, password change (docs/api/stage-2-contract.md section 6), and
+// an account without a password (docs/api/stage-4a-contract.md section 5.1).
 //
 // Nothing in this file touches mfa_enrollments, mfa_pending_enrollments, recovery_codes or
 // tenant_policies. A password reset can never remove, weaken or bypass the second factor.
@@ -7,11 +7,12 @@ import { randomBytes } from "node:crypto";
 import type { FastifyPluginAsyncZod } from "fastify-type-provider-zod";
 import type { AppConfig } from "../../../../packages/core/src/config.ts";
 import { hashToken } from "../db/auth-context.ts";
-import { consumeUserChallenges, revokeUserSessions, rotateSession } from "../db/sessions.ts";
+import { consumeUserChallenges, revokeUserSessions, shownSession } from "../db/sessions.ts";
 import { auditInTx, findTenantBySlug, rateLimitHit, withTenant } from "../db/tenant-db.ts";
 import { notify, type FullMailer } from "../email/mailer.ts";
+import { endOldPassword, removePassword } from "../flows/password.ts";
 import { sessionCookieHeader } from "../http/cookies.ts";
-import { invalidCredentials, invalidToken, rateLimited, unauthenticated, weakPassword } from "../http/errors.ts";
+import { invalidCredentials, invalidToken, rateLimited, weakPassword } from "../http/errors.ts";
 import {
   addressBucket, AuditedFailure, auditWriteFailed, clientIp, clientUserAgent, lockOwnAccount, recordFailure, requireAllowedOrigin,
   requireFreshStepUp, runWithAuth, settleFailures, sha256Hex,
@@ -307,21 +308,8 @@ export function passwordRoutes(deps: PasswordDeps): FastifyPluginAsyncZod {
           if (upd.rowCount !== 1) throw invalidCredentials();
           await clearAuthFailuresInTx(db, ctx2.tenantId, ctx2.userId);
 
-          await db.query(
-            "DELETE FROM password_reset_tokens WHERE tenant_id = $1 AND user_id = $2 AND used_at IS NULL",
-            [ctx2.tenantId, ctx2.userId],
-          );
-          await consumeUserChallenges(db, ctx2.tenantId, ctx2.userId, now);
-
-          const revoked = await revokeUserSessions(db, ctx2.tenantId, ctx2.userId, "password_changed", ctx2.sessionId);
-          // Same person, same second-factor state, new token.
-          const session = await rotateSession(db, ctx2, cfg, {
-            scope: ctx2.scope, mfaVerifiedAt: ctx2.mfaVerifiedAt,
-            // The current password was verified by this request.
-            passwordVerifiedAt: now, ip, userAgent: ua,
-          });
-          // This session was ended while the request was running: the password stays as it was.
-          if (!session) throw unauthenticated();
+          // The current password was verified by this request.
+          const { session, revoked } = await endOldPassword(req, db, cfg, ctx2, "password_changed", now, now);
 
           await auditInTx(db, ctx2.tenantId, {
             actorUserId: ctx2.userId, action: "auth.password.change", resourceType: "user", resourceId: ctx2.userId,
@@ -334,14 +322,13 @@ export function passwordRoutes(deps: PasswordDeps): FastifyPluginAsyncZod {
       notify(req.log, "password_changed", () => mailer.sendPasswordChanged(done.email, done.slug));
 
       reply.header("Set-Cookie", sessionCookieHeader(cfg.session.cookieName, done.session.rawToken));
-      return reply.status(200).send({
-        status: "password_changed",
-        session: {
-          scope: done.session.scope,
-          idle_expires_at: done.session.idleExpiresAt.toISOString(),
-          absolute_expires_at: done.session.absoluteExpiresAt.toISOString(),
-        },
-      });
+      return reply.status(200).send({ status: "password_changed", session: shownSession(done.session) });
+    });
+
+    app.delete("/me/password", async (req, reply) => {
+      const session = await removePassword(req, deps, true);
+      reply.header("Set-Cookie", sessionCookieHeader(cfg.session.cookieName, session.rawToken));
+      return reply.status(200).send({ status: "password_removed", session: shownSession(session) });
     });
   };
 }

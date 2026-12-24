@@ -64,6 +64,8 @@ export const mfaNotEnrolled = () =>
 export const enrollmentNotPending = () =>
   new HttpError(409, "enrollment_not_pending", "There is no pending enrollment to confirm. Start again.");
 
+export const passkeyRequired = () => new HttpError(409, "passkey_required", "This account needs a passkey that works to stay without a password.");
+export const passwordNotSet = () => new HttpError(409, "password_not_set", "This account has no password.");
 export const passkeyLimit = () =>
   new HttpError(409, "passkey_limit", "You already have 10 passkeys.");
 

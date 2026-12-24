@@ -15,9 +15,9 @@ Last updated: 2026-12-24, Claude Opus 5.6 in Claude Code (VS Code extension).
 | Brief | `docs/stage-4a-prompt.md` (the owner's file; untracked, never committed, like `docs/prompts/`) |
 | Phase | 2 (build), started on 24 December 2026 with the owner's answers to the Phase 1 report (approvals 17 to 21). Items and their state: "Phase 2 items" below. Phase 1: the contract, `0873abc`. Phase 0: built and answered (approval 14) |
 | Branch | `stage-4a`, from `main` at `f0ff5c3` |
-| Last commit | The commit that adds this version: Phase 2 item 5 (sign-in with a passkey alone), with approval 22. Before it: `b5451d2` (item 4), `e79819f` (item 3), `f62682c` (item 2), `7d67c2b` (item 1); the commits between change this file only |
+| Last commit | The commit that adds this version: Phase 2 item 6 (removing the password, and an invitation completed with a passkey). Before it: `6c88271` (item 5), `b5451d2` (item 4), `e79819f` (item 3), `f62682c` (item 2), `7d67c2b` (item 1); the commits between change this file only |
 | Pushed? | With this commit |
-| Tests on last commit | Run on 24 December on this commit's content (a copy of it; only this file differs): `npm test` exit 0 (no-outside-calls 61 files, 9 runtime dependencies); `npm run test:db:coverage`, both suites, 286/286 pass, lines 97.28%, branches 89.15% (gate 96.23 / 86.64), 6 SQL tests pass, catalogue 59 pairs; the superuser run 247/247; `npm run test:browser` with a superuser owner 39/39; `npx eslint .` and `npx knip` clean |
+| Tests on last commit | Run on 24 December on this commit's content (a copy of it; only this file differs): `npm test` exit 0 (no-outside-calls 62 files, 9 runtime dependencies); `npm run test:db:coverage`, both suites, 292/292 pass, lines 97.37%, branches 89.55% (gate 96.23 / 86.64), 6 SQL tests pass, catalogue 60 pairs; the superuser run 247/247; `npm run test:browser` with a superuser owner 45/45; `npx eslint .` and `npx knip` clean |
 
 ## Phase 0 baseline (21-22 December 2026)
 
@@ -30,6 +30,12 @@ Last updated: 2026-12-24, Claude Opus 5.6 in Claude Code (VS Code extension).
   by our code.
 
 ## CI on this branch (latest read in full)
+
+CI 51573557049 on `6c88271` (item 5), its results read on 24 December (not every line): the first
+attempt failed in the test runner, not in a test (last section); the second passed in all three jobs.
+623 tests in all its runs, none failed; coverage lines 97.58%, branches 89.27%; catalogue 59 pairs;
+gitleaks 106 commits, no leaks; OSV nothing High or Critical; Semgrep 74 rules on 68 files, 0
+findings; `npm audit` the same four moderate.
 
 CI 51562180113 on `b5451d2` (item 4), its results read on 24 December (not every line): all three jobs
 passed. 609 tests in all its runs, none failed; coverage lines 97.53%, branches 89.05%; catalogue 58
@@ -108,15 +114,15 @@ In the brief's order (contract `docs/api/stage-4a-contract.md`), each test first
 | 2 | `user_has_second_factor()` and its six call sites (section 2.3), sessions and recovery codes (2.4, 2.8) | Done, `f62682c`. Seven tests in `stage4a.passkeys.test.ts`, written first and seen failing, except the enrollment page's (written after the code; its page is new). 16 breaks of the code each caught. Existing test changed: `stage2.acceptance.test.ts` test 3 (approval 18). Stage 2 contract section 15 points to the changes. That a product grant of a passkey session still refreshes after the app is removed (B-2) is tested in the browser with item 4 |
 | 3 | `@simplewebauthn/server` 14.2.1 (decision 134), registration on the JSON API and the enrollment page (sections 2.2, 2.6, 2.9, 3, 6.1); the `WEBAUTHN_*` settings removed (approval 10) | Done, this commit. 15 tests in `browser/passkeys.test.ts` with Chromium's own virtual authenticator, 13 written first and seen failing on the committed code, for the missing routes; two written after the code (the enrollment page's forms; an authenticator that names no model). 33 breaks of the code: 30 caught. One (an AAGUID of zeros kept) led to the test on it. Two are caught only by tests that come with item 4: a session that ends between the account's lock and its replacement, and a first passkey added during a sign-in with `prompt=login`. Firefox cannot run them (decision 133); the coverage run now includes the browser suite, and CI runs it under both owners. Lists that gained entries (permission 1): `stage1.followup.test.ts` `PUBLIC`, `ENROLL_ONLY_ALLOWED`, and the routes its tour leaves to another file (`stage4a-routes.ts`), which `browser/passkeys.test.ts` checks the same way. For the report: a self attestation is refused (contract section 15, P-4) |
 | 4 | A passkey as the second factor and at step-up | Done, `b5451d2`. 13 tests, written first and seen failing, and two that close item 3's two gaps, written after the code. 43 breaks of the code: 42 caught. The other (a dead challenge counted toward the window lock) got past an assertion that read only one of the two counts; the assertion is tightened, and shown to catch it, in item 5's commit. The app is still offered as before; `flows/step-up.ts` is moved out of `routes/mfa-auth.ts` |
-| 5 | Password-less sign-in | Done, this commit. Tests written first and seen failing. Existing test changed: `stage3.acceptance.test.ts` line 672 (approval 22). 27 breaks: 25 caught; the other two (a disabled user's check, the time of the last sign-in) each led to a tighter test, shown to catch it |
-| 6 | Password removal; invitation completed with a passkey | Written, tests first; its own tests pass (decision 135). 30 breaks, all caught. Commit follows |
+| 5 | Password-less sign-in | Done, `6c88271`. Tests written first and seen failing. Existing test changed: `stage3.acceptance.test.ts` line 672 (approval 22). 27 breaks: 25 caught; the other two (a disabled user's check, the time of the last sign-in) each led to a tighter test, shown to catch it |
+| 6 | Password removal; invitation completed with a passkey | Done, this commit. Written, tests first; its own tests pass (decision 135). 30 breaks, all caught. |
 | 7 | Management pages | Written, tests first (JSON routes, account pages, step-up page, test 26); its own tests pass. Acceptance test 4 (an app and three passkeys side by side) was missing and is written after the code, shown to catch a break. 45 breaks: 42 caught; two (a colleague's passkey, an app replacement only started) each led to a new check, written after the code and shown to catch it; one changes nothing that can be seen (the step-up page gives every other refusal again by itself). Commit follows |
 | 8 | Emails and events | Written, test first: five stage 2 emails reworded where they were true only of an account with an app and no passkey (contract 2.12), the owner-recovery runbook and command name both kinds; each old wording is caught by the test. The message of `step_up_required` no longer asks for a one-time code. The new emails and events came with their items; the contract's events, the catalogue and `docs/events.md` agree. Commit follows |
 | 9 | Integration guide | Written (contract section 10). Commit follows |
 
 ## Uncommitted work
 
-Items 6 to 9 of Phase 2 are parked, one commit each, on the local branch
+Items 7 to 9 of Phase 2 are parked, one commit each, on the local branch
 `parked/stage-4a-items-5-9` (not pushed), and are also in the working tree. Each is committed on
 `stage-4a` when its own full check has passed. All together were checked on 24 December: `npm test`,
 `npx eslint .` and `npx knip` clean; coverage run 307 of 307, lines 97.5%, branches 89.99%, 6 SQL
@@ -248,4 +254,8 @@ first-party applications, the unused `oidc_clients` table (A-5), and the M-3 rou
 - The audit export's hash has no key (decision 105; signed exports in stage 6).
 - Mutations that survived: M10 (item 9) and N1 (item 10), decisions 104 and 105.
 - The guide's Python example and the headless-Chrome check were run locally only (decisions 107, 108).
-- Test runner: one `DROP DATABASE ... WITH (FORCE)` permission error seen once; a rerun passed.
+- Test runner: `DROP DATABASE ... WITH (FORCE)` in `scripts/db-test.mjs` fails now and then with
+  "permission denied to terminate process". Seen once in Stage 3, and in CI 51573557049 on `6c88271`
+  (between two test files; the 217 tests before it had passed). The owner role can end its own and the service's
+  connections, so another process was connected, most likely PostgreSQL's own clean-up; its log does
+  not name it. Proposal, not built: try the drop again a few times on that one error (42501).
